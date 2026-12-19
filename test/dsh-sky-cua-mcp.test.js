@@ -4,7 +4,10 @@ const { EventEmitter } = require("node:events");
 const { PassThrough } = require("node:stream");
 const { existsSync } = require("node:fs");
 const path = require("node:path");
-const { createCuaMcp } = require("../plugins/dsh-sky/cua-mcp.mjs");
+const {
+  createCuaMcp,
+  prepareCuaMcp,
+} = require("../plugins/dsh-sky/cua-mcp.mjs");
 
 const exe = "D:\\测试 桌面\\DeepSeek Harness.exe";
 const program = {
@@ -21,7 +24,7 @@ const hello = {
   capabilities: { tools: { listChanged: false } },
 };
 const sample = [{ type: "text", text: "中文\n" }];
-function fixture(t, options = {}) {
+function fixture(t, options = {}, create = createCuaMcp) {
   const task = new AbortController();
   const calls = [],
     starts = [];
@@ -59,7 +62,7 @@ function fixture(t, options = {}) {
     });
     return child;
   };
-  const mcp = createCuaMcp({
+  const mcp = create({
     signal: task.signal,
     confirm: async () => false,
     executable: exe,
@@ -70,6 +73,79 @@ function fixture(t, options = {}) {
   t.after(() => mcp.close());
   return f;
 }
+
+test("preparing a palette only negotiates MCP and the first task takes exclusive ownership", async (t) => {
+  const f = fixture(t, {}, prepareCuaMcp);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    f.calls.map((c) => c.method),
+    ["initialize", "notifications/initialized", "tools/list"],
+  );
+  assert.equal(f.mcp.run, undefined);
+  const checks = [];
+  const opts = {
+    signal: f.task.signal,
+    beforeRun: () => checks.push("guard"),
+    confirm: async (_prompt, name) => {
+      checks.push(name);
+      return true;
+    },
+  };
+  const client = f.mcp.claim(opts);
+  t.after(() => client.close());
+  assert.throws(() => f.mcp.claim(opts));
+  await f.mcp.close();
+  await client.ready();
+  assert.equal(f.starts.length, 1);
+  assert.deepEqual(checks, []);
+  elicit(f, askApp());
+  assert.deepEqual(await client.run("inspect(1)"), sample);
+  assert.deepEqual(checks, ["guard", "示例应用"]);
+  f.task.abort();
+  await assert.rejects(client.run("inspect(2)"), { name: "AbortError" });
+  assert.equal(f.calls.filter((c) => c.method === "tools/call").length, 1);
+});
+
+test("a warm handoff requires all three task gates, and abandoned negotiation is terminal", async (t) => {
+  for (const missing of ["signal", "confirm", "beforeRun"]) {
+    const f = fixture(t, {}, prepareCuaMcp);
+    f.handle = () => true;
+    const scope = {
+      signal: f.task.signal,
+      confirm: () => true,
+      beforeRun() {},
+    };
+    assert.throws(() => f.mcp.claim({ ...scope, [missing]: undefined }));
+    await f.mcp.close();
+    assert.throws(() => f.mcp.claim(scope));
+    assert.equal(existsSync(f.starts[0][2].env.DSH_HOME), false);
+    assert.deepEqual(
+      f.calls.map((c) => c.method),
+      ["initialize"],
+    );
+  }
+});
+
+test("a failed background handshake surfaces at handoff and cannot fall back to another process", async (t) => {
+  const f = fixture(t, {}, prepareCuaMcp);
+  f.handle = ({ id }) => {
+    f.receive({ id, result: { ...hello, serverInfo: { name: "other" } } });
+    return true;
+  };
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.throws(
+    () =>
+      f.mcp.claim({
+        signal: f.task.signal,
+        confirm: () => true,
+        beforeRun() {},
+      }),
+    /响应异常/,
+  );
+  await f.mcp.close();
+  assert.equal(f.starts.length, 1);
+  assert.equal(existsSync(f.starts[0][2].env.DSH_HOME), false);
+});
 
 test("one private lazy connection carries only DSH CUA programs and is removed on close", async (t) => {
   let checks = 0;

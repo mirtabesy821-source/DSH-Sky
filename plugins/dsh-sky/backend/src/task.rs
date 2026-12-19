@@ -30,6 +30,7 @@ pub struct Task {
     model_used: bool,
     route: Vec<Destination>,
     cursor: usize,
+    reconsidering: bool,
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -424,6 +425,7 @@ impl Task {
             model_used: false,
             route: vec![],
             cursor: 0,
+            reconsidering: false,
         }
     }
     pub fn ordered_click(&self) -> bool {
@@ -457,6 +459,7 @@ impl Task {
                 self.history.push(self.last.clone());
                 if self.phase == Phase::Executing && !self.route.is_empty() {
                     let previous = &self.route[self.cursor].app;
+                    self.reconsidering = false;
                     self.cursor += 1;
                     if let Some(Destination { app, .. }) = self.route.get(self.cursor) {
                         if !previous.eq_ignore_ascii_case(app) {
@@ -471,10 +474,14 @@ impl Task {
         }
     }
     fn observe(&mut self, req: &Value) -> Reply {
-        self.app = small(&req["app"], 128)?.to_string();
+        let app = small(&req["app"], 128)?;
         let nodes = req["nodes"].as_array().ok_or(INVALID)?;
         let fast = flag(req, "fast")?;
         self.visual = flag(req, "visual")?;
+        if self.reconsidering && (self.visual || app != self.app || nodes != &self.nodes) {
+            return Err("重新核对时窗口或控件已变化，未点击。");
+        }
+        self.app = app.to_string();
         if (nodes.is_empty() && !self.visual) || nodes.len() > 512 {
             return Err("窗口没有可用控件或控件过多，请缩小操作范围。");
         }
@@ -523,10 +530,11 @@ impl Task {
             // visible navigation button. Neither app order nor completion is
             // model-controlled, and a missing literal is never guessed.
             if *by_meaning {
-                let goal = format!(
-                    "只选择当前窗口中{}，仅返回一次普通导航按钮的点击。不确定就停止。",
-                    label
-                );
+                let goal = if self.reconsidering {
+                    format!("这一步尚未执行。重新核对{}，只选一个匹配项。", label)
+                } else {
+                    format!("选择当前窗口中{}。", label)
+                };
                 let input =
                     json!({"goal":goal,"app":self.app,"steps":[],"elements":menu,"remaining":1})
                         .to_string();
@@ -568,6 +576,19 @@ impl Task {
         self.phase = Phase::Plan;
         Ok(json!({"kind":"plan","input":input,"count":self.history.len()}))
     }
+    // A semantic match is a veto check only. A model must still select the
+    // correct index before we can dispatch anything.
+    fn navigation_button(&self) -> Option<usize> {
+        let step = self.route.get(self.cursor)?;
+        let intended = step.label.strip_prefix("表示")?.strip_suffix("的按钮")?;
+        let meaning = navigation_intent(&normalized(intended))?;
+        unique(&self.nodes, |node| {
+            node["role"] == "Button"
+                && node["name"]
+                    .as_str()
+                    .is_some_and(|name| navigation_intent(&normalized(name)) == Some(meaning))
+        })
+    }
     fn propose(&mut self, req: &Value) -> Reply {
         let reply = req["reply"]
             .as_str()
@@ -576,6 +597,19 @@ impl Task {
         let obj: Value =
             serde_json::from_str(reply).map_err(|_| "模型没有返回有效的操作指令，已停止。")?;
         if !self.route.is_empty() && obj["action"] != "click" {
+            // An obsolete whole-task completion is not a dispatch. Re-read
+            // exactly once, without advancing history or replaying an action.
+            if !self.visual
+                && !self.reconsidering
+                && obj["action"] == "done"
+                && obj.as_object().is_some_and(|v| v.len() == 2)
+                && small(&obj["message"], 400).is_ok()
+                && self.navigation_button().is_some()
+            {
+                self.reconsidering = true;
+                self.phase = Phase::Observe;
+                return Ok(json!({"kind":"observe"}));
+            }
             return Err("模型未确定当前导航按钮，跨应用任务未完成。");
         }
         self.validate(&obj)
@@ -644,11 +678,8 @@ impl Task {
             self.last = format!("切换 {app}");
             return Ok(json!({"kind":"switch","app":app}));
         }
-        let index = obj["node"].as_u64().ok_or(INVALID)?;
-        let target = self
-            .nodes
-            .get(usize::try_from(index).map_err(|_| INVALID)?)
-            .ok_or(UNSAFE)?;
+        let index = usize::try_from(obj["node"].as_u64().ok_or(INVALID)?).map_err(|_| INVALID)?;
+        let target = self.nodes.get(index).ok_or(UNSAFE)?;
         let role = normalized(target["role"].as_str().ok_or(UNSAFE)?);
         let name = target["name"].as_str().ok_or(UNSAFE)?.trim();
         let label = normalized(name);
@@ -708,28 +739,10 @@ impl Task {
                         | "zoomin"
                         | "zoomout"
                 );
-                if let Some(step) = self.route.get(self.cursor).filter(|step| step.by_meaning) {
-                    let intended = step
-                        .label
-                        .strip_prefix("表示")
-                        .and_then(|s| s.strip_suffix("的按钮"))
-                        .ok_or(INVALID)?;
-                    let meaning = navigation_intent(&normalized(intended));
-                    if risky
-                        || !nav
-                        || role != "button"
-                        || meaning.is_none()
-                        || navigation_intent(&label) != meaning
-                        || unique(&self.nodes, |n| {
-                            n["role"] == "Button"
-                                && n["name"]
-                                    .as_str()
-                                    .is_some_and(|s| navigation_intent(&normalized(s)) == meaning)
-                        })
-                        .is_none()
-                    {
-                        return Err("无法唯一确认指定的普通导航按钮，已停止。");
-                    }
+                if self.route.get(self.cursor).is_some_and(|s| s.by_meaning)
+                    && (risky || !nav || self.navigation_button() != Some(index))
+                {
+                    return Err("无法唯一确认指定的普通导航按钮，已停止。");
                 }
                 if risky || !nav {
                     prompt = Some(format!(
@@ -837,10 +850,60 @@ mod tests {
         assert_eq!(result["action"]["id"], "next");
         assert_eq!(t.step(json!({"op":"acted"})).unwrap()["app"], "B.exe");
         t.step(json!({"op":"switched"})).unwrap();
-        t.step(json!({"op":"seen","fast":true,"app":"B.exe","nodes":[{"id":"a","role":"Button","name":"Back"}]})).unwrap();
+        let again = json!({"op":"seen","fast":true,"app":"B.exe","nodes":[{"id":"a","role":"Button","name":"Back"}]});
+        t.step(again.clone()).unwrap();
+        let recheck = t
+            .step(json!({"op":"propose","reply":r#"{"action":"done","message":"完成"}"#}))
+            .unwrap();
+        assert_eq!(recheck["kind"], "observe");
+        assert_eq!(t.step(again).unwrap()["kind"], "plan");
         assert!(t
             .step(json!({"op":"propose","reply":r#"{"action":"done","message":"完成"}"#}))
             .is_err());
+    }
+
+    #[test]
+    fn reconsideration_never_accepts_changed_or_ambiguous_targets() {
+        let view = json!({"op":"seen","fast":true,"app":"A.exe","nodes":[
+            {"id":"one","role":"Button","name":"Back"},
+            {"id":"two","role":"Button","name":"Expand"}
+        ]});
+        let start = |v: Value| {
+            let mut t = Task::new();
+            t.step(json!({"op":"start","goal":"在 A.exe 点击表示展开的按钮，切到 B.exe 点击表示返回的按钮"})).unwrap();
+            t.step(json!({"op":"switched"})).unwrap();
+            assert_eq!(t.step(v).unwrap()["kind"], "plan");
+            t
+        };
+        let done = json!({"op":"propose","reply":r#"{"action":"done","message":"完成"}"#});
+        let mut t = start(view.clone());
+        assert_eq!(t.step(done.clone()).unwrap()["kind"], "observe");
+        let mut changed = view.clone();
+        changed["nodes"][1]["id"] = json!("new");
+        assert!(t.step(changed).is_err());
+        let mut duplicate = view.clone();
+        duplicate["nodes"][0]["name"] = json!("展开");
+        assert!(start(duplicate).step(done.clone()).is_err());
+        let mut visual = view.clone();
+        visual["visual"] = json!(true);
+        assert!(start(visual).step(done.clone()).is_err());
+        for raw in [
+            r#"{"action":"stop"}"#,
+            r#"{"action":"click","node":0}"#,
+            r#"{"action":"done","message":"完成","node":1}"#,
+        ] {
+            assert!(start(view.clone())
+                .step(json!({"op":"propose","reply":raw}))
+                .is_err());
+        }
+        let mut task = start(view.clone());
+        task.step(done).unwrap();
+        task.step(view).unwrap();
+        assert_eq!(
+            task.step(json!({"op":"propose","reply":r#"{"action":"click","node":1}"#}))
+                .unwrap()["action"]["id"],
+            "two"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 import { createVision } from "./vision.mjs";
 import { runControl } from "./control.mjs";
+import { prepareCuaMcp } from "./cua-mcp.mjs";
 import { parseLaunch, launch, checkTarget } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
 import { infer, resolveModel } from "./inference.mjs";
@@ -56,7 +57,7 @@ function diagnostic(error) {
       : "未完成操作，请检查 Harness 服务和默认模型。";
 }
 
-export function createWake(worker, engine, vision, control) {
+export function createWake(worker, engine, vision, control, prepare) {
   let state = worker ? "starting" : "unsupported",
     closed = false,
     desk,
@@ -65,7 +66,13 @@ export function createWake(worker, engine, vision, control) {
     approval,
     lease;
   const polls = new Set();
-  let expiry;
+  let expiry, prepared, warmExpiry;
+  function discardPrepared() {
+    clearTimeout(warmExpiry);
+    // Once claimed, only the controlling task can close its connection.
+    prepared?.close();
+    prepared = undefined;
+  }
   function touch() {
     clearTimeout(expiry);
     expiry = setTimeout(() => close(), 600000);
@@ -97,6 +104,7 @@ export function createWake(worker, engine, vision, control) {
     const old = job;
     job = null;
     old?.ctl.abort();
+    discardPrepared();
     approval?.(false);
     idle();
     clearTimeout(lease);
@@ -122,6 +130,11 @@ export function createWake(worker, engine, vision, control) {
     desk = { id: randomUUID(), voice: "off" };
     palette("open");
     notify("open", { id: desk.id, quick });
+    prepared = prepare?.();
+    if (prepared) {
+      warmExpiry = setTimeout(discardPrepared, 25000);
+      warmExpiry.unref();
+    }
     return true;
   }
   function renew() {
@@ -246,6 +259,7 @@ export function createWake(worker, engine, vision, control) {
       reasoning = 0;
     const answer = await control({
       text,
+      prepared,
       signal: task.ctl.signal,
       confirm: (prompt, options) => confirm(task, prompt, options),
       onTiming: ({ stepMs, modelMs }) => {
@@ -272,6 +286,7 @@ export function createWake(worker, engine, vision, control) {
   }
   function begin(mode, text) {
     if (job || !desk) return;
+    if (mode !== "control" && mode !== "controlMic") discardPrepared();
     touch();
     const task = (job = {
       id: randomUUID(),
@@ -549,8 +564,12 @@ export function installWake(ctx) {
         () => scope.get("agentDefaultModel")?.currentSelection(),
         (id) => wake.describe(id),
       );
-      const wake = createWake(worker, engine, vision, (options) =>
-        runControl(scope, options),
+      const wake = createWake(
+        worker,
+        engine,
+        vision,
+        (options) => runControl(scope, options),
+        prepareCuaMcp,
       );
       const unregister = [];
       function dispose() {

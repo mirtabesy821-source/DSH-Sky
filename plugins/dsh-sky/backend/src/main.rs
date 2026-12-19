@@ -72,6 +72,7 @@ fn verify(guard: Option<Activity>, current: Option<Activity>) -> Result<(), &'st
 struct Guard {
     armed: Option<Activity>,
     transfer: Option<(usize, Instant)>,
+    foreground_until: Option<Instant>,
     vacancy: Option<Instant>,
     offered: bool,
 }
@@ -87,12 +88,20 @@ impl Guard {
         sample: Option<Activity>,
         is_child: impl Fn(usize, usize) -> bool,
     ) -> Result<(), &'static str> {
-        if let (Some((target, until)), Some(prev), Some(now)) = (self.transfer, self.armed, sample)
-        {
+        // In a foreground Invoke the approved root must stay the same.
+        // Only a child of that root may appear briefly, never a missing HWND.
+        let allowed = self
+            .transfer
+            .or_else(|| Some((self.armed?.window, self.foreground_until?)));
+        if let (Some((target, until)), Some(prev), Some(now)) = (allowed, self.armed, sample) {
             if now.tick == prev.tick
                 && now.window != prev.window
                 && now.window != target
-                && (now.window == 0 || is_child(now.window, target))
+                && (if now.window == 0 {
+                    self.transfer.is_some()
+                } else {
+                    is_child(now.window, target)
+                })
             {
                 let at = Instant::now();
                 let first = *self.vacancy.get_or_insert(at);
@@ -129,6 +138,11 @@ impl Guard {
         if live.window == hwnd && hwnd != 0 {
             self.armed = Some(live);
             self.transfer = None;
+            if ordered && !self.offered {
+                self.offered = true;
+                self.vacancy = None;
+                self.foreground_until = Some(Instant::now() + Duration::from_secs(3));
+            }
         } else if ordered
             && !self.offered
             && self.armed == Some(live)
@@ -164,6 +178,7 @@ fn dispatch(req: Value, task: &mut Task, guard: &mut Guard) -> Reply {
                 return Err(STOP);
             }
             let result = task.step(req)?;
+            guard.foreground_until = None;
             guard.offered = false;
             Ok(result)
         }
@@ -223,6 +238,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreground_invoke_tolerates_its_own_brief_button_focus_but_no_input() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let child = |hwnd, root| hwnd == 20 && root == 12;
+        let mut g = Guard::default();
+        g.arm(sample(7, 12), 12, false).unwrap();
+        assert!(g.poll_with(sample(7, 20), child).is_err());
+        g.arm(sample(7, 12), 12, true).unwrap();
+        g.poll_with(sample(7, 20), child).unwrap();
+        assert!(g.check(sample(7, 20)).is_err());
+        assert!(g.poll_with(sample(7, 20), |_, _| false).is_err());
+        assert!(g.poll_with(sample(8, 20), child).is_err());
+        assert!(g.poll_with(sample(7, 0), child).is_err());
+        g.poll_with(sample(7, 12), child).unwrap();
+        g.vacancy = Some(Instant::now() - Duration::from_millis(52));
+        assert!(g.poll_with(sample(7, 20), child).is_err());
+    }
     #[test]
     fn a_button_child_is_only_a_transient_of_its_approved_destination() {
         let sample = |tick, window| Some(Activity { tick, window });

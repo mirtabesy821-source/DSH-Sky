@@ -4,7 +4,7 @@
 
 [安装和使用](plugins/dsh-sky/README.md) · [架构与验证](docs/dsh-sky-plugin.md) · [权限与隐私](SECURITY.md#dsh-sky-native-plugin) · [MIT](LICENSE)
 
-DSH-Sky 0.9.0-beta.1 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
+DSH-Sky 0.9.0-beta.2 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
 
 ## 跨应用连续点击（测试版）
 

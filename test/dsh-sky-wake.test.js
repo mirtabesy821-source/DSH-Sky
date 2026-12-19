@@ -4,7 +4,7 @@ const { EventEmitter } = require("node:events");
 const { createWake, isDesktop } = require("../plugins/dsh-sky/wake.mjs");
 const { connectWake } = require("../plugins/dsh-sky/src/wake.js");
 
-function fixture(ask = async ({ text }) => text, control) {
+function fixture(ask = async ({ text }) => text, control, prepare) {
   const worker = new EventEmitter();
   const sent = [];
   let cleared = 0;
@@ -25,6 +25,7 @@ function fixture(ask = async ({ text }) => text, control) {
       },
     },
     control,
+    prepare,
   );
   function fetch(
     path,
@@ -96,8 +97,8 @@ test("never install global shortcuts for a CLI, test or another app", () => {
     assert.equal(isDesktop({ ...p, ...patch }), false);
 });
 
-function start(t, ask, control) {
-  const f = fixture(ask, control);
+function start(t, ask, control, prepare) {
+  const f = fixture(ask, control, prepare);
   t.after(() => f.host.dispose());
   f.emit("ready");
   return f;
@@ -123,6 +124,76 @@ async function openControl(t, control, voice = "local") {
     action: (action, text) => f.emit("action", { id: open.id, action, text }),
   };
 }
+test("opening the palette reserves a blank CUA connection only for its next control task", async (t) => {
+  const created = [],
+    used = [],
+    closed = [];
+  const f = start(
+    t,
+    undefined,
+    async ({ prepared }) => {
+      used.push(prepared);
+      return "完成";
+    },
+    () => {
+      const item = { close: () => closed.push(item) };
+      created.push(item);
+      return item;
+    },
+  );
+  const open = () => {
+    f.emit("wake");
+    return f.sent.at(-1).id;
+  };
+  const action = (id, action) => f.emit("action", { action, id, text: "目标" });
+  assert.equal(created.length, 0);
+  const first = open();
+  assert.equal(created.length, 1);
+  assert.deepEqual(used, []);
+  action(first, "control");
+  await flush();
+  action(first, "control");
+  await flush();
+  assert.deepEqual(used, [created[0], undefined]);
+  action(first, "close");
+  const second = open();
+  action(second, "send");
+  await flush();
+  assert.ok(closed.includes(created[1]));
+  action(second, "control");
+  await flush();
+  assert.equal(used[2], undefined);
+  action(second, "close");
+  open();
+  f.emit("suspend");
+  assert.ok(closed.includes(created[2]));
+});
+
+test("an unused handshake expires after 25 seconds without closing the palette", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let closed = 0;
+  const calls = [];
+  const f = start(
+    t,
+    undefined,
+    async ({ prepared }) => {
+      calls.push(prepared);
+      return "完成";
+    },
+    () => ({ close: () => closed++ }),
+  );
+  f.emit("wake");
+  const id = f.sent.at(-1).id;
+  t.mock.timers.tick(24999);
+  assert.equal(closed, 0);
+  t.mock.timers.tick(1);
+  assert.equal(closed, 1);
+  f.emit("action", { id, action: "control", text: "目标" });
+  await flush();
+  assert.deepEqual(calls, [undefined]);
+  assert.equal(closed, 1);
+});
+
 test("typed native control is independent of speech and the ordinary ask route", async (t) => {
   const calls = [];
   const { f, channel, events, action } = await openControl(

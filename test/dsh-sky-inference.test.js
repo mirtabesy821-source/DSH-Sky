@@ -96,6 +96,26 @@ test("the isolated action planner sees only bounded structured text on the confi
   assert.equal(state.calls.length, 1);
 });
 
+test("semantic button selection cannot plan completion, typing or switching", async () => {
+  const { scope, state } = host();
+  const model = await resolveModel(scope);
+  const options = {
+    model,
+    text: "选择表示展开的按钮",
+    control: true,
+    navigation: true,
+  };
+  await infer(scope, options);
+  assert.match(state.calls[0].system, /"click"/);
+  assert.match(state.calls[0].system, /"stop"/);
+  assert.doesNotMatch(state.calls[0].system, /"done"|"type"|"switch"/);
+  await assert.rejects(
+    infer(scope, { ...options, visual: true, frames: [frame] }),
+  );
+  await assert.rejects(infer(scope, { ...options, control: false }));
+  assert.equal(state.calls.length, 1);
+});
+
 test("only control requests choose the fastest supported effort and one approved visual frame", async () => {
   const { state, scope, services } = host();
   state.choice.reasoningEffort = "high";

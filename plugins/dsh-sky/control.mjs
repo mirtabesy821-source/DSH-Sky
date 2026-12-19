@@ -56,7 +56,7 @@ const production = {
 // session, a chat API or a remote "approve" command.
 export async function runControl(
   scope,
-  { text, signal: outer, confirm, caption, onTiming },
+  { text, signal: outer, confirm, caption, onTiming, prepared },
   deps = production,
 ) {
   outer.throwIfAborted();
@@ -378,7 +378,7 @@ export async function runControl(
   async function run() {
     desktop = deps.desktop();
     rust = deps.backend({ signal, onStop: (error) => local.abort(error) });
-    client = deps.mcp({
+    const gates = {
       signal,
       confirm: grant,
       async beforeRun() {
@@ -386,7 +386,8 @@ export async function runControl(
         if (invokePoint)
           await request({ op: "arm", hwnd: Number(current.target.hwnd) });
       },
-    });
+    };
+    client = prepared ? prepared.claim(gates) : deps.mcp(gates);
     // A cached model can resolve before Rust replies. Its pipe accepts one
     // request at a time, so even the first arm must wait for start.
     const started = request({ op: "start", goal: text });
@@ -423,12 +424,13 @@ export async function runControl(
             model,
             text: next.input,
             control: true,
+            navigation: ordered && !current.visual,
             signal,
             visual: current.visual,
             frames: current.visual ? [frame] : [],
             beforeSubmit: () => verify(),
           });
-          modelMs = performance.now() - start;
+          modelMs += performance.now() - start;
           await verify();
           next = await request({ op: "propose", reply });
           break;
@@ -449,6 +451,14 @@ export async function runControl(
               invokePoint = current.view.buttonCenter(next.action);
               if (!invokePoint) throw Error("无法核对后台按钮，已停止。");
               await verify();
+            } else if (
+              ordered &&
+              !current.visual &&
+              next.action.kind === "click"
+            ) {
+              // A foreground UIA invocation can transiently focus the button
+              // HWND too. Arm only for an observed ordinary navigation button.
+              invokePoint = current.view.buttonCenter?.(next.action);
             }
             result = await current.view.act(next.action, signal, {
               invokeOnly: !!foregroundGuard,

@@ -118,10 +118,17 @@ function application(params) {
 
 // One stdio connection belongs to one task. Only the trusted UI adapter
 // supplies programs, never model-generated text or a renderer request.
-export function createCuaMcp({
-  signal,
-  confirm,
-  beforeRun,
+export function createCuaMcp(options) {
+  return createSession(options).claim(options);
+}
+
+// This handle can negotiate a blank session but cannot execute any program.
+// Only the native control path can bind the task's actual gates and signal.
+export function prepareCuaMcp(options = {}) {
+  return createSession(options).prepare();
+}
+
+function createSession({
   executable = process.execPath,
   spawn = spawnProcess,
   timeoutMs = 35000,
@@ -129,6 +136,7 @@ export function createCuaMcp({
   const parent = resolve(tmpdir());
   const ended = Promise.withResolvers();
   const life = new AbortController();
+  let owner;
   let child, root, opening, pending, cleanup, timer;
   let busy = false,
     exited = false,
@@ -167,7 +175,7 @@ export function createCuaMcp({
       console.warn("DSH-Sky: could not clear temporary CUA profile."),
     );
     life.abort(error);
-    signal?.removeEventListener("abort", cancel);
+    owner?.signal?.removeEventListener("abort", cancel);
     const active = pending;
     pending = undefined;
     if (active) {
@@ -219,7 +227,8 @@ export function createCuaMcp({
     const name = application(params);
     const prompt =
       "允许本次任务按需启动、查看并操作「" + name + "」吗？仅本次有效。";
-    const ok = name && prompt.length <= 90 && (await confirm?.(prompt, name));
+    const ok =
+      name && prompt.length <= 90 && (await owner.confirm?.(prompt, name));
     if (cleanup || call !== pending) return;
     if (ok !== true) {
       write({ id, result: { action: "decline" } });
@@ -316,7 +325,7 @@ export function createCuaMcp({
     const init = await request("initialize", {
       protocolVersion: protocol,
       capabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "dsh-sky", version: "0.9.0-beta.1" },
+      clientInfo: { name: "dsh-sky", version: "0.9.0-beta.2" },
     });
     if (
       init.protocolVersion !== protocol ||
@@ -347,6 +356,7 @@ export function createCuaMcp({
     life.signal.throwIfAborted();
   }
   async function checkBeforeDispatch() {
+    const { beforeRun } = owner;
     if (!beforeRun) return;
     const gate = Promise.withResolvers();
     const abort = () => gate.reject(life.signal.reason);
@@ -407,7 +417,29 @@ export function createCuaMcp({
       actionSignal?.removeEventListener("abort", cancel);
     }
   }
-  if (signal?.aborted) cancel();
-  else signal?.addEventListener("abort", cancel, { once: true });
-  return { ready, run, close };
+  function claim({ signal, confirm, beforeRun }) {
+    life.signal.throwIfAborted();
+    if (owner) throw Error(invalid);
+    owner = { signal, confirm, beforeRun };
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+    return { ready, run, close };
+  }
+  function prepare() {
+    // stop records a handshake failure on life.signal for a later claim.
+    void ready().catch(stop);
+    return {
+      claim(task) {
+        if (
+          !(task?.signal instanceof AbortSignal) ||
+          typeof task.confirm !== "function" ||
+          typeof task.beforeRun !== "function"
+        )
+          throw Error(invalid);
+        return claim(task);
+      },
+      close: () => (owner ? undefined : close()),
+    };
+  }
+  return { claim, prepare };
 }

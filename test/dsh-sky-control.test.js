@@ -88,6 +88,64 @@ test(
     assert.equal(f.connections, 1);
   },
 );
+test(
+  "early done gets a second decision on the same unexecuted navigation step",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    f.options.text =
+      "在 Example.exe 点击表示搜索的按钮，切到记事本点击表示搜索的按钮";
+    const view = f.deps.window;
+    f.deps.window = (...args) => {
+      const v = view(...args);
+      return {
+        ...v,
+        async observe(...args) {
+          const screen = await v.observe(...args);
+          screen.nodes[0].id = "search";
+          return screen;
+        },
+      };
+    };
+    f.outputs.push(
+      done,
+      { action: "click", node: 0 },
+      { action: "click", node: 0 },
+    );
+    assert.match(await f.run(), /已投递 2/);
+    assert.deepEqual(
+      f.submissions.map((s) => s.app),
+      ["Example.exe", "Example.exe", "Notepad.exe"],
+    );
+    assert.deepEqual(
+      f.execute.map((a) => a.app),
+      ["Example.exe", "Notepad.exe"],
+    );
+    assert.equal(f.reviews.length, 2);
+    assert.equal(f.observation, 4);
+    assert.ok(f.submissions.every((s) => s.navigation));
+  },
+);
+test(
+  "a refreshed control identity, user takeover or denial vetoes reconsideration",
+  windows,
+  async (t) => {
+    for (const scenario of ["identity", "input", "denied", "declined"]) {
+      const f = crossApp(t);
+      f.options.text =
+        "在 Example.exe 点击表示搜索的按钮，切到记事本点击表示搜索的按钮";
+      f.outputs.push(scenario === "declined" ? { action: "stop" } : done);
+      f.onModel = () => {
+        if (scenario === "input") f.takeover();
+        if (scenario === "denied") f.denied = true;
+      };
+      await assert.rejects(f.run(), /变化|接管|拒绝|禁止|未确定/);
+      assert.equal(f.execute.length, 0);
+      assert.equal(f.submissions.length, 1);
+      assert.equal(f.observation, scenario === "identity" ? 2 : 1);
+    }
+  },
+);
 function backgroundPair(t) {
   const f = crossApp(t);
   const desktop = f.deps.desktop();
@@ -323,6 +381,7 @@ function harness(t) {
       assert.ok(view.elements.length);
       (f.submissions ??= []).push({
         app: view.app,
+        ...(params.navigation ? { navigation: true } : {}),
         visual: params.visual,
         frames: params.frames.length,
       });
