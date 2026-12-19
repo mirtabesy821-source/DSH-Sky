@@ -44,7 +44,17 @@ Opensky can click and type in apps with your desktop permissions. A model can mi
 | Gemini Live · Google AI Studio | Google receives your microphone audio and updates from your primary screen throughout a listening session. |
 | Gemini Live · OpenRouter | OpenRouter and Google receive the same kinds of audio and screen updates. |
 
+### Opensky native plugin
+
+The [native plugin](plugins/opensky/README.md) runs inside the current Harness desktop session. It has no API credential store or independent network endpoint. Clicking the microphone starts a bounded recording. The panel identifies the configured local or cloud recognizer before capture. Cloud recognition sends audio to DeepSeek. Even with local recognition, the submitted text and authorized application views can reach the session's model. The plugin does not record on load or grant access to applications.
+
+The optional immediate-send switch applies only to newly recorded speech in an empty, idle panel. Closing the panel resets it. Switching sessions, losing focus during capture, a changed recognition route or a failed receipt will not trigger an automatic retry. Once Harness accepts a request, use its stop control to interrupt the turn. Closing the panel alone leaves accepted work running.
+
+An Opensky request identifier only adds tool restrictions to that turn. It cannot grant approvals. A follow-up sent through Opensky may narrow the rest of an existing turn. Harness controls the computer-use runtime, its sandbox and its application grants. Its code execution environment and the applications it controls may have broad access. Keep system input and persistent permissions limited, check windows before granting access, and inspect results before repeating a cancelled action.
+
 ### DeepSeek Harness on Windows
+
+The remainder of this section describes the standalone Opensky application.
 
 This fork starts the installed desktop runtime for a single task. Use a trusted installation. An explicit `OPENSKY_DSH_EXE` selects the executable. Opensky checks its layout, the reviewed desktop version and the SDK handshake. These checks cannot authenticate a modified installation. The runtime receives local profile and proxy settings and uses its own account. Opensky does not read the account token, forward provider API keys or submit a task when you select the connection.
 

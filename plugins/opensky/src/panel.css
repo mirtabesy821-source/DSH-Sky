@@ -1,0 +1,193 @@
+.osky-trigger,
+.osky-card button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: transparent;
+  border-radius: 9px;
+  transition: background 0.12s ease;
+}
+.osky-trigger {
+  height: 28px;
+  width: 28px;
+  padding: 0;
+  color: var(--dsw-alias-label-secondary, #65728b);
+}
+.osky-trigger[aria-expanded="true"],
+.osky-trigger:hover {
+  background: #4269ff18;
+  color: #5274ee;
+}
+.osky-card {
+  --tone: #3159dc;
+  --ink: var(--dsw-alias-label-primary, #1a263e);
+  --dim: var(--dsw-alias-label-secondary, #606c85);
+  --line: var(--dsw-alias-border-l1, #dce3ef);
+  --surface: #fff;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  position: fixed;
+  top: clamp(48px, 10vh, 105px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(412px, calc(100vw - 32px));
+  max-height: calc(100vh - 105px);
+  overflow: auto;
+  z-index: 100;
+  padding: 16px 18px;
+  box-shadow:
+    0 15px 64px #17264f28,
+    0 3px 8px #17264f0a;
+  font:
+    13px/1.5 system-ui,
+    "Microsoft YaHei",
+    sans-serif;
+  text-align: left;
+}
+.osky-card,
+.osky-card * {
+  box-sizing: border-box;
+}
+.osky-card :is(header, footer, .osky-actions, label) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.osky-card header {
+  margin-bottom: 14px;
+}
+.osky-card strong {
+  font-size: 16px;
+  letter-spacing: -0.35px;
+  font-weight: 650;
+}
+.osky-logo {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  background: #3159dc;
+  color: white;
+  border-radius: 10px;
+}
+.osky-tag {
+  font-size: 11px;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 2px 8px;
+}
+.osky-card button {
+  padding: 7px 12px;
+  white-space: nowrap;
+  font-weight: 550;
+}
+.osky-card button:hover:not(:disabled) {
+  background: #8799bb1c;
+}
+.osky-card button:disabled {
+  opacity: 0.46;
+  cursor: default;
+}
+.osky-card .osky-close {
+  margin-left: auto;
+  padding: 6px;
+}
+.osky-card textarea {
+  display: block;
+  resize: vertical;
+  max-height: 26vh;
+  min-height: 68px;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #7e91ac0c;
+  color: inherit;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+}
+.osky-card :focus-visible,
+.osky-trigger:focus-visible {
+  outline: 2px solid var(--tone, #3159dc);
+  outline-offset: 2px;
+}
+.osky-status {
+  color: var(--dim);
+  font-size: 12px;
+  margin: 9px 0 12px;
+  overflow-wrap: anywhere;
+}
+.osky-card meter {
+  width: 100%;
+  height: 6px;
+  display: block;
+  margin-bottom: 10px;
+}
+.osky-card .osky-actions {
+  flex-wrap: wrap;
+}
+.osky-card .osky-voice {
+  background: #557cff16;
+  color: var(--tone);
+}
+.osky-card .osky-stop {
+  color: #cd4249;
+}
+.osky-card .osky-send {
+  margin-left: auto;
+  background: #3159dc;
+  color: white;
+}
+.osky-card .osky-send:hover:not(:disabled) {
+  background: #234cc5;
+}
+.osky-card footer {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 10px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.osky-card footer button {
+  padding: 0;
+  font-size: 11px;
+  white-space: normal;
+  text-align: left;
+  color: var(--dim);
+  font-weight: 400;
+}
+.osky-card footer button:hover:not(:disabled) {
+  text-decoration: underline;
+  background: transparent;
+}
+.osky-card label {
+  color: var(--dim);
+  font-size: 11px;
+  margin-top: 8px;
+  cursor: pointer;
+}
+.osky-card input {
+  accent-color: var(--tone);
+  margin: 0;
+}
+@media (prefers-color-scheme: dark) {
+  .osky-card {
+    --surface: #212630;
+    --tone: #a9bfff;
+    --ink: #fafbfe;
+    --dim: #b0bbcf;
+    --line: #434b5e;
+  }
+  .osky-card .osky-stop {
+    color: #ff9297;
+  }
+}

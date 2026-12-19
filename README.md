@@ -1,8 +1,15 @@
-# Opensky × DeepSeek Harness
+# Opensky · DeepSeek Harness 原生插件
 
-这是基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2) 的 Windows 开发版。用语音或文字提交任务，确认后由本机 DeepSeek Harness 桌面版执行。使用 Harness 账号，无需在 Opensky 粘贴 API 密钥。
+**[打开插件目录与安装说明](plugins/opensky/README.md)** · Windows x64 · Harness Desktop 0.3.0-rc.4
 
-**[中文启动说明、权限范围和测试方法](docs/deepseek-harness.md)** · [本分支的安全说明](SECURITY.md#deepseek-harness-on-windows)
+在 Harness 新建「标准模式」会话。点击输入栏里的波形图标，或在窗口内按 **Ctrl + Alt + Space**，即可用语音或文字操作电脑。插件沿用当前会话、模型和应用授权，可以中途补充指令或停止。无需启动独立应用。
+
+| 目录 | 用途 |
+| --- | --- |
+| [plugins/opensky](plugins/opensky/) | 当前推荐的 Cordis 插件，附可直接加载的客户端 |
+| [app](app/) | 保留的独立版，基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2)，见[独立版说明](docs/deepseek-harness.md) |
+
+插件使用 Harness 自带语音服务。界面会在录音前标明本地或云端转写。独立版使用本地 Whisper。阅读[两种运行方式的权限说明](SECURITY.md#opensky-native-plugin)。
 
 本分支暂未发布安装包。下方是上游项目介绍，其中的下载链接提供上游版本，不包含这次改动。
 

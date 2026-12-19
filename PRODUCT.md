@@ -244,7 +244,15 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 **From before 0.9.** If someone connected Ollama, MonstarX Studio or MiniCPM Live in 0.8, it keeps working. New connections to Ollama and Studio go through **Connect your own server**. MiniCPM Live can’t be chosen any more.
 
-**DeepSeek Harness on Windows (this fork).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
+**Native plugin for Harness.** The [Opensky plugin](plugins/opensky/README.md) adds a control to the current Harness session. Use a Standard session to speak or type a desktop request, steer a running turn, or stop it. The native plugin uses the user's active model and the optional Harness recognizer. Its toolbar button leaves the native microphone intact. It does not start a second client.
+
+| Rule | What must stay true |
+| --- | --- |
+| **PLUGIN-1** | Show where audio goes before capture. Only a user action can start recording. New speech goes to a draft unless the user has explicitly opted into immediate sending for that panel. |
+| **PLUGIN-2** | Use the same retained main session after waits. Never send a recording to a different recognizer, replace the regular draft, retry an uncertain submission or silently queue a steering instruction. |
+| **PLUGIN-3** | The host may narrow tools for a marked turn. All existing permission checks still apply. Stop interrupts the running turn and does not undo inputs. |
+
+**DeepSeek Harness on Windows (standalone application).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
 
 | Rule | What must stay true |
 | --- | --- |
