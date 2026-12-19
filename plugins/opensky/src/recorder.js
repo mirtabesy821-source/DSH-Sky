@@ -4,6 +4,7 @@ const threshold = 0.012;
 const silent = "没听到声音，请再试一次。";
 const tooLong = "录音过长，请缩短指令。";
 const interrupted = "录音中断，请检查麦克风。";
+const noEchoCancellation = "麦克风未启用回声消除，请更换设备或关闭双工打断。";
 
 function rms(samples) {
   let sum = 0;
@@ -23,6 +24,10 @@ function wave(audio, maxSeconds) {
     for (let i = 0; i < mono.length; i++)
       mono[i] += channel[i] / audio.numberOfChannels;
   }
+  return encodePcm(mono);
+}
+
+function encodePcm(mono) {
   // Check the final recording too. A timer may miss a short command or
   // observe a loud input while the recorder itself delivers silence.
   let loud = 0;
@@ -63,19 +68,32 @@ function wave(audio, maxSeconds) {
 }
 
 async function captureVoice(
-  { signal, onLevel, onReady, stop, handsFree = false, maxSeconds = 30 },
+  {
+    signal,
+    onLevel,
+    onReady,
+    onVoice,
+    duplex,
+    stop,
+    handsFree = false,
+    maxSeconds = 30,
+  },
   browser = globalThis,
 ) {
   signal.throwIfAborted();
   if (!Number.isFinite(maxSeconds) || maxSeconds <= 0 || maxSeconds > 120)
     throw Error("录音时限无效。");
   const devices = browser.navigator?.mediaDevices;
-  if (!devices?.getUserMedia || !browser.AudioContext || !browser.MediaRecorder)
+  if (
+    !devices?.getUserMedia ||
+    !browser.AudioContext ||
+    (!duplex && !browser.MediaRecorder)
+  )
     throw Error("当前窗口无法录音。");
 
   const result = Promise.withResolvers();
   const chunks = [];
-  let stream, context, recorder, meter, deadline;
+  let stream, context, recorder, meter, deadline, processor;
   let closed = false;
   let stopping = false;
   let heard = false;
@@ -83,6 +101,11 @@ async function captureVoice(
   function release() {
     clearInterval(meter);
     clearTimeout(deadline);
+    if (processor) {
+      processor.onaudioprocess = null;
+      processor.disconnect();
+      processor = undefined;
+    }
     for (const track of stream?.getTracks() ?? []) {
       track.removeEventListener("ended", lost);
       track.stop();
@@ -117,11 +140,72 @@ async function captureVoice(
     return wave(audio, maxSeconds);
   }
 
+  // Read PCM directly from the renderer's audio graph. MediaRecorder chunks
+  // cannot be independently decoded after discarding the container header.
+  function startDuplex(source) {
+    if (context.sampleRate !== sampleRate || !context.createScriptProcessor)
+      return result.reject(Error("当前窗口不支持实时录音，请关闭双工打断。"));
+    const size = 512; // 32 ms at 16 kHz
+    const frames = [];
+    let loud = 0,
+      quiet = 0,
+      elapsed = 0,
+      ready = false;
+    const limit = maxSeconds * sampleRate;
+    processor = context.createScriptProcessor(size, 1, 1);
+    processor.onaudioprocess = ({ inputBuffer, outputBuffer }) => {
+      try {
+        // Keep the graph running without routing mic audio to the speakers.
+        outputBuffer.getChannelData(0).fill(0);
+        if (closed || signal.aborted || stopping) return;
+        clearTimeout(deadline);
+        deadline = setTimeout(lost, 5000);
+        const frame = inputBuffer.getChannelData(0).slice();
+        const level = rms(frame);
+        const playing = duplex.playing();
+        frames.push(frame);
+        // Keep the onset including the 128 ms used to confirm a barge-in.
+        if (!heard && frames.length > 12) frames.shift();
+        if (!ready) {
+          ready = true;
+          duplex.onReady();
+        }
+        onLevel?.(Math.min(1, level * 5));
+        if (!heard) {
+          if (!playing && (elapsed += size) >= limit)
+            return result.reject(
+              Object.assign(Error(silent), { code: "NO_SPEECH" }),
+            );
+          loud = level >= (playing ? 0.028 : threshold) ? loud + 1 : 0;
+          if (loud < (playing ? 4 : 3)) return;
+          heard = true;
+          onVoice?.();
+        }
+        if (frames.length * size > limit) return result.reject(Error(tooLong));
+        quiet = level < threshold ? quiet + 1 : 0;
+        if (quiet < 18) return;
+        stopping = true;
+        release();
+        // Leave a short trailing margin after speech, not the entire pause.
+        const mono = new Float32Array((frames.length - 12) * size);
+        for (let i = 0; i < mono.length; i += size)
+          mono.set(frames[i / size], i);
+        result.resolve(encodePcm(mono));
+      } catch {
+        lost();
+      }
+    };
+    deadline = setTimeout(lost, 5000);
+    source.connect(processor);
+    processor.connect(context.destination);
+  }
+
   async function start() {
     const input = await devices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
+        echoCancellation: duplex ? { exact: true } : true,
+        ...(duplex ? { autoGainControl: false } : {}),
         noiseSuppression: true,
       },
       video: false,
@@ -134,16 +218,23 @@ async function captureVoice(
     stream = input;
     const track = stream.getAudioTracks()[0];
     if (!track || track.readyState === "ended") return lost();
+    if (
+      duplex &&
+      ![true, "all"].includes(track.getSettings?.().echoCancellation)
+    )
+      return result.reject(Error(noEchoCancellation));
     track.addEventListener("ended", lost);
     context = new browser.AudioContext({ sampleRate });
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 512;
-    context.createMediaStreamSource(stream).connect(analyser);
     // A suspended browser may defer resume even after granting access.
     deadline = setTimeout(lost, 5000);
     await context.resume();
     clearTimeout(deadline);
     if (closed || signal.aborted) return;
+    const source = context.createMediaStreamSource(stream);
+    if (duplex) return startDuplex(source);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
 
     recorder = new browser.MediaRecorder(stream);
     recorder.ondataavailable = ({ data }) => {
@@ -171,7 +262,10 @@ async function captureVoice(
         onLevel?.(Math.min(1, level * 5));
         if (level >= threshold) {
           quiet = 0;
-          if (++loud >= 3) heard = true;
+          if (++loud >= 3 && !heard) {
+            heard = true;
+            onVoice?.();
+          }
         } else {
           loud = 0;
           if (handsFree && heard && ++quiet >= 32) finish();
@@ -186,6 +280,8 @@ async function captureVoice(
   signal.addEventListener("abort", abort, { once: true });
   try {
     start().catch((error) => {
+      if (duplex && error.name === "OverconstrainedError")
+        return result.reject(Error(noEchoCancellation));
       const message =
         error.name === "NotAllowedError"
           ? "请允许访问麦克风。"

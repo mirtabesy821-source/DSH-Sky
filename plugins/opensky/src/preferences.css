@@ -1,0 +1,175 @@
+.osky-preferences {
+  --pref-ink: var(--dsw-alias-label-primary, #202839);
+  --pref-muted: var(--dsw-alias-label-secondary, #566279);
+  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);
+  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);
+  --pref-accent: #315ddd;
+  --pref-warning: #9c5208;
+  container-type: inline-size;
+  color: var(--pref-ink);
+  width: 100%;
+  min-width: 0;
+  padding: 8px 0;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.osky-preferences,
+.osky-preferences * {
+  box-sizing: border-box;
+}
+.osky-preferences :is(h2, h3, strong) {
+  margin: 0;
+  font-weight: 550;
+  color: var(--pref-ink);
+}
+.osky-preferences h2 {
+  font-size: 18px;
+  line-height: 28px;
+}
+.osky-pref-links,
+.osky-preferences h3,
+.osky-pref-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.osky-pref-links,
+.osky-preferences h3 {
+  flex-wrap: wrap;
+}
+.osky-pref-links span {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--pref-muted);
+}
+.osky-pref-links span[data-cloud="false"] {
+  color: var(--pref-accent);
+}
+.osky-pref-links span[data-cloud="true"],
+.osky-preferences p[role="alert"] {
+  color: var(--pref-warning);
+}
+.osky-pref-links button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--pref-line);
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: var(--pref-ink);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+}
+.osky-pref-links button:hover {
+  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));
+}
+.osky-preferences :is(p, small, h3 span) {
+  color: var(--pref-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+.osky-preferences p {
+  margin: 8px 0 0;
+}
+.osky-preferences section {
+  margin: 18px 0 0;
+  padding: 12px 16px 0;
+  border: 1px solid var(--pref-line);
+  border-radius: var(--dsw-radius-xl, 14px);
+  background: var(--pref-fill);
+}
+.osky-preferences h3 {
+  justify-content: space-between;
+  font-size: 14px;
+  line-height: 22px;
+}
+.osky-pref-row {
+  justify-content: space-between;
+  padding: 12px 0;
+  gap: 20px;
+  cursor: pointer;
+}
+.osky-pref-row + .osky-pref-row {
+  border-top: 1px solid var(--pref-line);
+}
+.osky-pref-row strong {
+  font-size: 14px;
+  font-weight: 450;
+}
+.osky-pref-row small {
+  display: block;
+  margin-top: 3px;
+}
+.osky-pref-row input {
+  appearance: none;
+  cursor: pointer;
+  margin: 0;
+  width: 34px;
+  height: 20px;
+  padding: 3px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: none;
+  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);
+}
+.osky-pref-row input::after {
+  content: "";
+  display: block;
+  background: white;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px #0002;
+}
+.osky-pref-row input:checked {
+  background: var(--pref-accent);
+}
+.osky-pref-row input:checked::after {
+  transform: translateX(14px);
+}
+.osky-pref-row:has(input:disabled),
+.osky-pref-row input:disabled {
+  cursor: not-allowed;
+}
+.osky-pref-row input:disabled {
+  opacity: 0.45;
+}
+.osky-preferences :is(input, button):focus-visible {
+  outline: 2px solid var(--pref-accent);
+  outline-offset: 3px;
+}
+@container (width < 390px) {
+  .osky-pref-links span {
+    width: calc(100% - 102px);
+  }
+  .osky-preferences section {
+    padding: 10px 12px 0;
+  }
+  .osky-pref-row {
+    gap: 12px;
+  }
+}
+@media (prefers-color-scheme: dark) {
+  .osky-preferences {
+    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);
+    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);
+    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);
+    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);
+    --pref-accent: #779bff;
+    --pref-warning: #f9bb71;
+  }
+}
+@media (forced-colors: active) {
+  .osky-pref-row input {
+    appearance: auto;
+  }
+  .osky-pref-row input::after {
+    display: none;
+  }
+}

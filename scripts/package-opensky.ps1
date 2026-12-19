@@ -25,6 +25,8 @@ if ($LASTEXITCODE -ne 0) { throw 'The generated client is out of date.' }
 $files = @(
   'LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'icon.svg',
   'index.mjs', 'native.mjs', 'package.json', 'wake.mjs',
+  'capture.mjs', 'overlay.mjs', 'vision.mjs', 'view-worker.mjs', 'src/view.js',
+  'src/preferences.js', 'src/preferences.css',
   'src/live.js', 'src/panel.css', 'src/panel.js', 'src/recorder.js',
   'src/session.js', 'src/turn.js', 'src/wake.js'
 )

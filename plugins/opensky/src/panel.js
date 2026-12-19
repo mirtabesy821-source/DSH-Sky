@@ -1,11 +1,19 @@
-const settings = "@deepseek-ai/dsh-experimental-voice-input-bundle";
 function makePlugin(
   React,
   ReactDOM,
   createBridge,
   captureVoice,
-  { watchTurn, readReply, converse, connectWake },
+  {
+    watchTurn,
+    readReply,
+    converse,
+    connectWake,
+    openView,
+    observe,
+    installPreferences,
+  },
   css,
+  preferencesCSS,
 ) {
   const {
     createElement: h,
@@ -40,6 +48,12 @@ function makePlugin(
   function apply(ctx) {
     const buttons = new Map();
     const controls = new Map();
+    const preferences = installPreferences(
+      ctx,
+      React,
+      preferencesCSS,
+      () => controls.get(target())?.voice() ?? null,
+    );
     function target() {
       const targets = [...buttons].filter(
         ([button, id]) =>
@@ -111,12 +125,18 @@ function makePlugin(
       const [desktopInfo, setDesktopInfo] = useState("");
       const [notice, report] = useState("");
       const [level, meter] = useState(0);
-      const [direct, setDirect] = useState(false);
+      const prefs = useSyncExternalStore(
+        preferences.subscribe,
+        preferences.getSnapshot,
+      );
+      const { background, readOut, duplex, motion } = prefs;
+      const direct = prefs.direct && prefs.directId === sessionId;
+      const quick = prefs.quick?.sessionId === sessionId ? prefs.quick : null;
+      const [camera, setCamera] = useState(false);
+      const [visual, setVisual] = useState("");
+      const confirmed = useRef(null);
       const [live, setLive] = useState(false);
       const [lastReply, setReply] = useState("");
-      const [readOut, setReadOut] = useState(false);
-      const [background, setBackground] = useState(true);
-      const [quick, setQuick] = useState(null);
       const [activation, activate] = useState(0);
       const [line, setLine] = useState("");
       const native = useSyncExternalStore(wake.subscribe, wake.getSnapshot);
@@ -166,7 +186,8 @@ function makePlugin(
         activate(0);
         setPhase("idle");
         show(false);
-        setDirect(false);
+        setCamera(false);
+        setVisual("");
         setProvider(null);
         report("");
         meter(0);
@@ -175,25 +196,32 @@ function makePlugin(
         close();
         edit("");
         setReply("");
-        setQuick(null);
+        confirmed.current = null;
         setLine("");
-        setReadOut(false);
-        setBackground(true);
         const button = trigger.current;
         buttons.set(button, sessionId);
         return () => {
           buttons.delete(button);
+          if (
+            preferences.getSnapshot().quick?.sessionId === sessionId ||
+            preferences.getSnapshot().directId === sessionId
+          )
+            preferences.resetQuick();
           abort();
         };
       }, [bridge, sessionId]);
       useLayoutEffect(() => {
         const button = trigger.current;
         controls.set(button, {
+          voice: () =>
+            confirmed.current
+              ? { sessionId, provider: confirmed.current }
+              : null,
           open() {
             if (work.current?.live) return finishLive(true);
             if (work.current) return;
             show(true);
-            if (quick) activate(Date.now());
+            if (quick && !camera) activate(Date.now());
             else draft.current?.focus();
           },
           stop(action) {
@@ -264,19 +292,33 @@ function makePlugin(
         setSpeechInfo("正在检查语音输入…");
         setDesktopInfo("正在检查电脑操作…");
         setProvider(null);
+        const previous = confirmed.current;
+        confirmed.current = null;
         bridge
           .voice(signal)
           .then((value) => {
             if (signal.aborted) return;
+            if (
+              previous &&
+              (previous.id !== value.id ||
+                previous.language !== value.language ||
+                previous.cloud !== value.cloud)
+            ) {
+              preferences.resetQuick();
+              activate(0);
+              report("转写服务已改变，请重新确认本次会话的发送和开麦偏好。");
+            }
             setProvider(value);
+            confirmed.current = value;
             setSpeechInfo(
-              value.cloud
-                ? "云端转写 · 录音将发送至 DeepSeek，可能计费"
-                : "本地转写 · 录音留在本机",
+              value.cloud ? "DeepSeek 云端转写 · 可能计费" : "本机转写",
             );
           })
           .catch((error) => {
-            if (!signal.aborted) setSpeechInfo(error.message);
+            if (!signal.aborted) {
+              preferences.resetQuick();
+              setSpeechInfo(error.message);
+            }
           });
         bridge
           .desktop(signal)
@@ -314,17 +356,21 @@ function makePlugin(
                 .status("idle")
                 .catch(() => report("浮条连接已断开，请检查 Harness。"));
             work.current = null;
+            token.controller.abort();
             if (continuous) setLive(false);
             meter(0);
             setPhase("idle");
           });
       }
-      function beginLive() {
+      function beginLive(mode = "voice") {
+        const sharing = mode !== "voice",
+          auto = mode === "auto";
         if (
-          !provider ||
+          (!auto && !provider) ||
+          (sharing && (!ready || (!auto && !background))) ||
           !idle ||
           running ||
-          text ||
+          (!auto && text) ||
           desktopInfo ||
           canSend === false ||
           work.current
@@ -335,10 +381,11 @@ function makePlugin(
         setPhase("preparing");
         setReply("");
         setLine("");
-        setDirect(false);
+        setVisual(sharing ? mode : "");
         run(
-          true,
+          !auto,
           async (token, signal) => {
+            token.background = sharing || token.background;
             function check() {
               if (access.current === false)
                 throw Error("当前会话不允许发送指令。");
@@ -352,7 +399,7 @@ function makePlugin(
             }
             // Use an independent expiry so a missing permission reply or host
             // response cannot leave an unattended session running forever.
-            const expiry = setTimeout(() => {
+            let expiry = setTimeout(() => {
               if (work.current === token)
                 finishLive(false, "连续对话已达 10 分钟，请重新开启。");
             }, 600000);
@@ -370,24 +417,65 @@ function makePlugin(
               clearTimeout(expiry);
             };
             signal.addEventListener("abort", clear, { once: true });
+            let view;
+            const own = (turn) => {
+              token.turn = turn;
+            };
             try {
+              if (sharing) {
+                view = await openView({
+                  sessionId,
+                  bridge,
+                  signal,
+                  motion,
+                  check,
+                  stage: setPhase,
+                  indicator: (value) => wake.status(value),
+                  fail: (error) => {
+                    if (work.current === token)
+                      finishLive(false, error.message);
+                  },
+                });
+                clearTimeout(expiry);
+                signal.throwIfAborted();
+                expiry = setTimeout(() => {
+                  if (work.current === token)
+                    finishLive(false, "共享已达 2 分钟，已自动停止。");
+                }, 119000);
+              }
+              if (auto) {
+                await observe({
+                  view,
+                  signal,
+                  watch: watchTurn,
+                  check,
+                  own,
+                  reply: setReply,
+                  stage: setPhase,
+                  topic: text.trim(),
+                  speak: readOut ? readReply : undefined,
+                });
+                if (!signal.aborted)
+                  report("已完成 8 轮画面解说，共享已停止。");
+                return;
+              }
               await converse({
                 signal,
-                bridge,
+                bridge: view?.bridge ?? bridge,
                 provider,
                 watch: watchTurn,
                 check,
-                own: (turn) => {
-                  token.turn = turn;
-                },
-                capture: (cancel, maxSeconds, heard) =>
+                own,
+                duplex: readOut && duplex,
+                capture: (cancel, maxSeconds, heard, channel) =>
                   captureVoice({
                     signal: cancel,
                     handsFree: true,
                     maxSeconds,
+                    onVoice: heard,
+                    duplex: channel,
                     onLevel: (value) => {
                       if (cancel.aborted) return;
-                      if (value >= 0.06) heard();
                       meter(value);
                     },
                   }),
@@ -397,8 +485,18 @@ function makePlugin(
                   setPhase(value);
                   meter(0);
                 },
-                indicator: (value) =>
-                  token.indicator ? wake.status(value) : Promise.resolve(),
+                indicator: (value) => {
+                  if (!token.indicator) return Promise.resolve();
+                  if (value === "speaking" && duplex && readOut)
+                    return wake.status(sharing ? "sharingDuplex" : "duplex");
+                  return wake.status(
+                    sharing
+                      ? value === "listening"
+                        ? "seeing"
+                        : "sharing"
+                      : value,
+                  );
+                },
                 draft: (value) => {
                   if (value) setLine(value);
                   edit(value);
@@ -407,6 +505,7 @@ function makePlugin(
               });
               if (!signal.aborted) report("已结束连续对话。");
             } finally {
+              view?.close();
               clear();
               signal.removeEventListener("abort", clear);
             }
@@ -437,7 +536,7 @@ function makePlugin(
             provider.cloud !== quick.cloud ||
             provider.language !== quick.language
           ) {
-            setQuick(null);
+            preferences.resetQuick();
             report("语音设置已改变，请重新确认快捷启动。");
             return;
           }
@@ -542,26 +641,63 @@ function makePlugin(
             report("已请求停止当前任务，已执行的操作不会撤销。");
         });
       }
-      function navigate(kind) {
-        const nav = ctx.get("pluginNavigation");
-        if (!nav) return report("请在 Harness 侧栏打开插件设置。");
-        close();
-        if (kind === "voice") nav.openBundle(settings);
-        else nav.openItem("ui-cua");
-      }
       const action = () => run(false, (_, signal) => send(text, signal));
-      const cannotSend =
-        !idle || !text.trim() || !!desktopInfo || canSend === false;
+      const cannotSend = !idle || !!desktopInfo || canSend === false;
       const stage = {
-        listening: "正在听 · 说完停顿即可发送",
-        working: "正在执行 · 请留意对话中的授权请求",
-        speaking: "正在本机朗读回复…",
-        preparing: "正在连接麦克风…",
-        recording: "正在听，说完停顿即可",
+        readback: "正在朗读最后一轮",
+        listening: "正在听",
+        working: visual ? "正在分析" : "正在执行",
+        speaking:
+          readOut && duplex && visual !== "auto"
+            ? "边听边读 · 说话打断"
+            : "正在朗读",
+        preparing: "正在准备…",
+        recording: "正在听 · 停顿结束",
         transcribing: "正在转写…",
         sending: "正在提交…",
         stopping: "正在停止…",
+        analyzing: "正在解说",
+        observing: "等待画面变化",
       };
+      function button(label, path, onClick, disabled = false, style = "") {
+        return h(
+          "button",
+          {
+            type: "button",
+            title: label,
+            "aria-label": label,
+            onClick,
+            disabled,
+            className: style,
+          },
+          icon(path, 18),
+        );
+      }
+      function openSettings() {
+        const shell = ctx.slots
+          .entries?.("sidebar.settings")?.[0]
+          ?.store?.create?.();
+        if (!shell?.actions?.openSection)
+          return report("请打开 Harness 系统设置 → Opensky。");
+        close();
+        shell.actions.openSection("opensky");
+      }
+      const endIcon = "M6 6h12v12H6z";
+      const closeIcon = "M6 6l12 12M6 18 18 6";
+      const status = idle ? notice || desktopInfo : stage[phase] || phase;
+      const sharing = camera && !live && !running;
+      const blocked = cannotSend || running;
+      const info = sharing
+        ? "确认后发至会话模型 · 图片留在会话 · 最多 8 轮，可能计费"
+        : !live && quick
+          ? "Ctrl + Alt + J 已设为开麦"
+          : !live && direct
+            ? "空白指令将自动发送"
+            : null;
+      const meterOn =
+        recording ||
+        phase === "listening" ||
+        (phase === "speaking" && duplex && visual !== "auto");
       return h(
         React.Fragment,
         null,
@@ -587,266 +723,195 @@ function makePlugin(
             h(
               "section",
               {
-                className: "osky-card",
+                className: "osky-card" + (live ? " osky-active" : ""),
                 role: "region",
                 "aria-label": "Opensky 电脑操作",
               },
               h(
-                "header",
-                null,
-                h("span", { className: "osky-logo" }, icon(wave, 22)),
-                h("strong", null, "Opensky"),
-                h(
-                  "span",
-                  { className: "osky-tag" },
-                  live ? "连续对话中" : running ? "正在执行" : "当前会话",
-                ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "osky-close",
-                    title: "收起面板，保留正在执行的任务",
-                    "aria-label": "收起面板",
-                    onClick: close,
-                  },
-                  icon("M6 6l12 12M6 18 18 6", 16),
-                ),
-              ),
-              live &&
-                h(
-                  "div",
-                  { className: "osky-turn", "aria-live": "polite" },
-                  line && h("div", null, h("b", null, "你"), line),
-                  lastReply &&
-                    h(
-                      "div",
-                      null,
-                      h("b", null, "回复"),
-                      lastReply.slice(0, 600),
-                    ),
-                  !line &&
-                    !lastReply &&
-                    "试试说「打开记事本」。说「结束对话」即可停止。",
-                ),
-              !live &&
-                h("textarea", {
-                  ref: draft,
-                  rows: 2,
-                  maxLength: 2000,
-                  value: text,
-                  disabled: !idle,
-                  placeholder: running
-                    ? "补充要求，例如「只修改标题」"
-                    : "试试「在记事本里写下会议提纲」",
-                  "aria-label": "电脑操作指令",
-                  onChange: (e) => edit(e.target.value),
-                  onKeyDown: (e) => {
-                    if (
-                      e.key === "Enter" &&
-                      !e.shiftKey &&
-                      !e.nativeEvent.isComposing
-                    ) {
-                      e.preventDefault();
-                      if (!cannotSend) action();
-                    }
-                  },
-                }),
-              h(
                 "div",
-                { className: "osky-status", "aria-live": "polite" },
-                stage[phase] ||
-                  notice ||
-                  desktopInfo ||
-                  "只操作已授权的应用。请在对话中核对结果。",
-              ),
-              (recording || phase === "listening") &&
-                h("meter", {
-                  min: 0,
-                  max: 1,
-                  value: level,
-                  "aria-label": "录音音量",
-                }),
-              live
-                ? h(
-                    "div",
-                    { className: "osky-actions" },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "osky-stop osky-end",
-                        onClick: () => finishLive(true),
-                      },
-                      "结束对话",
-                    ),
-                    h(
+                { className: "osky-row" },
+                live
+                  ? h(
                       "span",
-                      { className: "osky-hint" },
-                      ready
-                        ? "Ctrl + Alt + J 或连按两次 Esc"
-                        : "在窗口里连按两次 Esc",
+                      { className: "osky-logo", title: "Opensky" },
+                      icon(wave, 20),
+                    )
+                  : button(
+                      "Opensky 设置",
+                      wave,
+                      openSettings,
+                      !idle,
+                      "osky-logo",
                     ),
-                  )
-                : h(
-                    "div",
-                    { className: "osky-actions" },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "osky-voice",
-                        disabled: !provider || (!idle && !recording),
-                        onClick: listen,
-                      },
-                      icon(recording ? "M6 6h12v12H6z" : mic, 16),
-                      recording ? "结束录音" : "说话",
-                    ),
-                    (work.current?.audio || running) &&
-                      h(
-                        "button",
-                        {
-                          type: "button",
-                          className: "osky-stop",
-                          disabled:
-                            !work.current?.audio &&
-                            (!idle || canStop === false),
-                          onClick: stop,
-                        },
-                        work.current?.audio ? "取消录音" : "停止任务",
-                      ),
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "osky-send",
-                        disabled: cannotSend,
-                        onClick: action,
-                      },
-                      running ? "中途引导" : "发送指令",
-                      icon("M12 20V4m-7 7 7-7 7 7", 15),
-                    ),
-                  ),
-              !live &&
-                !running &&
-                provider &&
-                h(
-                  "label",
-                  null,
-                  h("input", {
-                    type: "checkbox",
-                    checked: direct,
-                    disabled: !idle,
-                    onChange: (e) => setDirect(e.target.checked),
-                  }),
-                  "空白指令说完即发送，收起后关闭",
-                ),
-              !live &&
-                provider &&
-                !running &&
-                h(
-                  "div",
-                  { className: "osky-continuous" },
-                  h(
-                    "div",
-                    { className: "osky-actions" },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "osky-live",
-                        disabled:
-                          !idle || !!text || !!desktopInfo || canSend === false,
-                        onClick: beginLive,
-                      },
-                      "开始连续对话",
-                    ),
-                    h(
-                      "span",
-                      { className: "osky-hint" },
-                      text ? "请先处理草稿" : "逐句自动发送，可在执行中插话",
-                    ),
-                  ),
-                  h(
-                    "div",
-                    { className: "osky-options" },
-                    ready &&
-                      h(
-                        "label",
-                        null,
-                        h("input", {
-                          type: "checkbox",
-                          checked: background,
-                          disabled: !idle,
-                          onChange: (e) => {
-                            setBackground(e.target.checked);
-                            setQuick(null);
-                          },
-                        }),
-                        "跨应用继续听",
-                      ),
-                    h(
-                      "label",
+                live
+                  ? h(
+                      React.Fragment,
                       null,
-                      h("input", {
-                        type: "checkbox",
-                        checked: readOut,
-                        disabled: !idle,
-                        onChange: (e) => setReadOut(e.target.checked),
-                      }),
-                      "本机中文朗读",
-                    ),
-                    ready &&
                       h(
-                        "label",
-                        null,
-                        h("input", {
-                          type: "checkbox",
-                          checked: !!quick,
-                          disabled: !idle,
-                          onChange: (e) =>
-                            setQuick(e.target.checked ? provider : null),
-                        }),
-                        "本会话按全局键直接开麦",
+                        "span",
+                        { className: "osky-live-status", role: "status" },
+                        status,
                       ),
+                      meterOn &&
+                        h("meter", {
+                          min: 0,
+                          max: 1,
+                          value: level,
+                          "aria-label": "录音音量",
+                        }),
+                      button(
+                        visual ? "停止共享" : "结束对话",
+                        endIcon,
+                        () => finishLive(true),
+                        false,
+                        "osky-stop osky-end",
+                      ),
+                    )
+                  : h(
+                      React.Fragment,
+                      null,
+                      h("textarea", {
+                        ref: draft,
+                        rows: 1,
+                        maxLength: 2000,
+                        value: text,
+                        disabled: !idle,
+                        placeholder: sharing
+                          ? "想关注什么？可留空"
+                          : running
+                            ? "补充要求…"
+                            : "让 Opensky 做什么？",
+                        "aria-label": "电脑操作指令",
+                        onChange: (e) => edit(e.target.value),
+                        onKeyDown: (e) => {
+                          if (
+                            e.key === "Enter" &&
+                            !e.shiftKey &&
+                            !e.nativeEvent.isComposing
+                          ) {
+                            e.preventDefault();
+                            if (!cannotSend && !sharing && text.trim())
+                              action();
+                          }
+                        },
+                      }),
+                      ready &&
+                        !running &&
+                        button(
+                          sharing ? "返回电脑操作" : "共享窗口",
+                          "M3 5h18v12H3zM8 21h8m-4-4v4",
+                          () => {
+                            setCamera(!camera);
+                            report("");
+                            draft.current?.focus();
+                          },
+                          !idle,
+                          sharing ? "osky-enabled" : "",
+                        ),
+                      !sharing &&
+                        button(
+                          recording ? "结束录音" : "说话",
+                          recording ? endIcon : mic,
+                          listen,
+                          !provider || (!idle && !recording),
+                          recording ? "osky-stop" : "osky-voice",
+                        ),
+                      (work.current?.audio || running) &&
+                        button(
+                          work.current?.audio ? "取消录音" : "停止任务",
+                          endIcon,
+                          stop,
+                          !work.current?.audio && (!idle || canStop === false),
+                          "osky-stop",
+                        ),
+                      !sharing &&
+                        (text || running
+                          ? button(
+                              running ? "中途引导" : "发送指令",
+                              "M12 20V4m-7 7 7-7 7 7",
+                              action,
+                              cannotSend || !text.trim(),
+                              "osky-send",
+                            )
+                          : button(
+                              "开始连续对话",
+                              "M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4",
+                              () => beginLive(),
+                              blocked || !provider,
+                              "osky-live",
+                            )),
+                      button("收起面板", closeIcon, close, false, "osky-close"),
+                    ),
+              ),
+              sharing &&
+                h(
+                  "div",
+                  { className: "osky-share" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onClick: () => beginLive("auto"),
+                      disabled: blocked,
+                    },
+                    "连续解说",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onClick: () => beginLive("chat"),
+                      disabled: blocked || !provider || !!text || !background,
+                    },
+                    "边看边聊",
+                  ),
+                  h(
+                    "span",
+                    null,
+                    !background
+                      ? "语音需开启跨应用继续听"
+                      : text
+                        ? "边看边聊需清空草稿"
+                        : "4 秒切换窗口 · 只读",
                   ),
                 ),
-              h(
-                "footer",
-                null,
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    title: "语音输入设置",
-                    disabled: live,
-                    onClick: () => navigate("voice"),
-                  },
-                  speechInfo,
-                ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    disabled: live,
-                    onClick: () => navigate("desktop"),
-                  },
-                  "电脑操作设置",
-                ),
-              ),
               !live &&
                 h(
                   "div",
-                  { className: "osky-key" },
-                  ready
-                    ? quick
-                      ? "Ctrl + Alt + J 直接开始连续对话"
-                      : "Ctrl + Alt + J 全局唤起面板"
-                    : native === "starting"
-                      ? "正在连接桌面快捷键…"
-                      : native === "conflict"
-                        ? "全局键已被占用 · 仅限窗口内使用"
-                        : "全局键不可用 · 仅限窗口内使用",
+                  { className: "osky-status", "aria-live": "polite" },
+                  meterOn &&
+                    h("meter", {
+                      min: 0,
+                      max: 1,
+                      value: level,
+                      "aria-label": "录音音量",
+                    }),
+                  status && h("span", { className: "osky-message" }, status),
+                  !status && info && h("span", null, info),
+                  h(
+                    "span",
+                    { title: "在系统设置 → Opensky 中调整" },
+                    speechInfo,
+                  ),
+                  !sharing &&
+                    !status &&
+                    !info &&
+                    h(
+                      "span",
+                      null,
+                      ready
+                        ? "Ctrl + Alt + J"
+                        : native === "conflict"
+                          ? "全局键已占用"
+                          : "仅窗口内可用",
+                    ),
+                ),
+              live &&
+                (line || lastReply) &&
+                h(
+                  "div",
+                  { className: "osky-caption", title: lastReply || line },
+                  phase === "sending" ? line : lastReply || line,
                 ),
             ),
             document.body,

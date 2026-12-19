@@ -248,11 +248,14 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 | Rule | What must stay true |
 | --- | --- |
-| **PLUGIN-1** | Show where audio goes before capture. Only a user action can start recording. New speech goes to a draft unless the user has explicitly opted into immediate sending for that panel. |
+| **PLUGIN-1** | Show where audio goes before capture. Only a user action can start recording. Single-shot speech goes to a draft unless the user opts into immediate sending for that conversation. |
 | **PLUGIN-2** | Use the same retained main session after waits. Never send a recording to a different recognizer, replace the regular draft, retry an uncertain submission or silently queue a steering instruction. |
 | **PLUGIN-3** | The host may narrow tools for a marked turn. All existing permission checks still apply. Stop interrupts the running turn and does not undo inputs. |
 | **PLUGIN-4** | The Windows hotkey opens the panel by default. A user can arm voice start for the current mounted conversation and recognizer. Background listening requires a working global stop key and an acknowledged desktop indicator. |
-| **PLUGIN-5** | Continuous mode sends completed utterances in the same session, correlates replies by request ID, and pauses capture for local playback. Reject a late interruption or block tool use if the intended turn has ended. Stop and suspend release the microphone. |
+| **PLUGIN-5** | Continuous mode sends completed utterances in the same session and correlates replies by request ID. Duplex is opt-in, requires echo cancellation and interrupts local playback on sustained speech. Stop and suspend release the microphone. |
+| **PLUGIN-6** | Require local window and model confirmation before any capture. Limit sharing to one foreground window for at most two minutes and eight submissions. Stop on detected focus, identity, or geometry changes. Deny all tools on visual turns. |
+| **PLUGIN-7** | Show change highlights locally. Draw model boxes only for the current sampled image. Overlays accept no input and expire automatically. |
+| **PLUGIN-8** | Put preferences in the Harness settings page. Store only local playback, duplex, background and change highlighting preferences on disk. Keep direct-send and hotkey microphone activation bound to the mounted conversation and recognizer. |
 
 **DeepSeek Harness on Windows (standalone application).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
 

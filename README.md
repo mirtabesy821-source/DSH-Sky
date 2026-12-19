@@ -1,12 +1,12 @@
 # Opensky for DeepSeek Harness
 
-**在其他应用里按 Ctrl + Alt + J，唤起 Harness 里的语音面板。** 点击「开始连续对话」，说出第一条指令。你可以在任务进行中补充要求，再按同一个全局快捷键结束。
+**按 Ctrl + Alt + J，在 Harness 里提问、共享一个窗口或开始语音对话。** 打开「设置 → Opensky」管理语音和标注。会话进行中可按同一快捷键停止。
 
 [安装和使用](plugins/opensky/README.md) · [开发与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
 
-Opensky is a Windows plugin for DeepSeek Harness. Start a voice conversation, steer a desktop task while it runs, and optionally hear replies in a local Chinese voice. It reuses the current session and application approvals. Cloud transcription sends audio to DeepSeek and may incur charges.
+Opensky is a Windows plugin for DeepSeek Harness. Ask about a shared window, follow changes with on-screen highlights, or interrupt local spoken replies. Window sharing uses time-ordered JPEG keyframes in a read-only turn. Cloud transcription and model requests may incur charges.
 
-<img src="docs/opensky-preview.png" width="500" alt="Opensky 面板，包含单次语音、连续对话、全局快捷键和云端转写提示">
+<img src="docs/opensky-preview.png" width="538" alt="Opensky 精简输入浮窗，含共享窗口、单次语音、连续对话和转写提示">
 
 *界面预览来自隔离环境，使用示例会话。*
 
@@ -17,7 +17,22 @@ Opensky is a Windows plugin for DeepSeek Harness. Start a voice conversation, st
 3. 想先核对文字时，点「说话」。想连续下达指令时，点「开始连续对话」。连续模式会逐句自动发送，桌面浮条显示何时正在收音。
 4. 试试「在空白记事本里列出三条出行准备事项，不保存」。接着说「把第二条改成带充电器」。需要授权时，请在 Harness 里确认目标窗口。
 
-插件复用 Harness 的模型、会话和 Windows 电脑操作服务。它支持分句转写、可选本机朗读和跨应用状态提示。推理速度、屏幕观察频率和实际操作能力取决于宿主和模型。当前没有连续视频理解、任意屏幕标注或全双工语音。
+## 看画面与听回复
+
+点显示器图标，在 **连续解说** 和 **边看边聊** 之间选择。前者在画面变化时自动提交关键帧，后者等你开口提问。4 秒内切到目标窗口，核对系统提示中的应用、窗口和模型后再确认。每次最多 2 分钟、8 轮，图片会进入当前会话，可能计费。解说轮次禁止工具调用。
+
+<img src="docs/opensky-share.png" width="538" alt="窗口共享模式及图片发送提示">
+
+本机会高亮变化区域，模型可在最新画面上指出位置。连续画面采用间隔采样，每轮最多 3 张图片，快速动作可能漏掉。双工模式支持在本机朗读时开口打断，识别和模型回复仍按句进行。延迟取决于电脑、网络和模型。
+
+点击浮窗左侧波形，或进入 **设置 → Opensky**，先打开「朗读回复」，再开启「双工打断」。建议佩戴耳机。
+
+<details>
+<summary>查看原生设置页</summary>
+
+<img src="docs/opensky-settings.png" width="650" alt="Opensky 在 Harness 设置中的语音、当前会话和窗口共享选项">
+
+</details>
 
 ## 参与开发
 

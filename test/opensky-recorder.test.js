@@ -16,6 +16,9 @@ function microphone(t, options = {}) {
   const stop = Promise.withResolvers();
   const levels = [];
   const track = new EventTarget();
+  track.getSettings = () => ({
+    echoCancellation: options.echoCancellation ?? true,
+  });
   const mic = {
     calls: 0,
     releases: 0,
@@ -33,6 +36,7 @@ function microphone(t, options = {}) {
     navigator: {
       mediaDevices: {
         async getUserMedia(request) {
+          mic.request = request;
           mic.calls++;
           assert.ok(request.audio);
           assert.equal(request.video, false);
@@ -46,6 +50,29 @@ function microphone(t, options = {}) {
       }
       createMediaStreamSource() {
         return { connect() {}, disconnect() {} };
+      }
+      createScriptProcessor(size) {
+        const processor = {
+          connect() {},
+          disconnect() {
+            mic.disconnected = true;
+          },
+        };
+        mic.frame = (amplitude, count = 1) => {
+          const data = Float32Array.from({ length: size }, (_, i) =>
+            i % 2 ? -amplitude : amplitude,
+          );
+          for (let i = 0; i < count; i++) {
+            const output = new Float32Array(size).fill(1);
+            processor.onaudioprocess?.({
+              inputBuffer: { getChannelData: () => data },
+              outputBuffer: { getChannelData: () => output },
+            });
+            if (processor.onaudioprocess)
+              assert.ok(output.every((value) => value === 0));
+          }
+        };
+        return processor;
       }
       createAnalyser() {
         return {
@@ -133,6 +160,59 @@ test("manual stop waits for the last chunk and returns bare mono PCM16 WAV base6
   assert.equal(wave.readUInt32LE(40), 9600);
   assert.equal(wave.readInt16LE(46), 32767);
   assert.equal(wave.readInt16LE(50), -32768);
+  mic.cleanup();
+});
+
+test("duplex refuses to play or capture when echo cancellation cannot be verified", async (t) => {
+  const mic = microphone(t, { echoCancellation: false });
+  const result = mic.record({
+    handsFree: true,
+    duplex: { onReady: assert.fail, playing: () => true },
+  });
+  await assert.rejects(result, /回声/);
+  assert.deepEqual(mic.request.audio.echoCancellation, { exact: true });
+  assert.equal(mic.releases, 1);
+  assert.deepEqual(mic.levels, []);
+});
+
+test("duplex discards long readback and clicks but preserves the quiet first syllable and loud interruption", async (t) => {
+  const mic = microphone(t);
+  let playing = true;
+  let ready = 0,
+    heard = 0;
+  const result = mic.record({
+    handsFree: true,
+    maxSeconds: 2,
+    duplex: {
+      onReady() {
+        ready++;
+      },
+      playing: () => playing,
+    },
+    onVoice() {
+      heard++;
+      playing = false;
+    },
+  });
+  await new Promise(setImmediate);
+  assert.ok(mic.frame);
+  mic.frame(0.002, 1250);
+  assert.equal(ready, 1);
+  mic.frame(0.75, 2);
+  mic.frame(0.002, 25);
+  assert.equal(heard, 0);
+  mic.frame(0.015, 3);
+  mic.frame(0.12, 5);
+  assert.equal(heard, 1);
+  mic.frame(0.08, 8);
+  mic.frame(0, 23);
+  const wave = Buffer.from(await result, "base64");
+  assert.equal(wave.readUInt32LE(24), 16000);
+  assert.ok(wave.length < 64044);
+  assert.equal(wave.indexOf(Buffer.from([0xff, 0x5f]), 44), -1);
+  assert.ok(wave.indexOf(Buffer.from([0xec, 0x01]), 44) > 0);
+  assert.equal(heard, 1);
+  assert.ok(mic.disconnected);
   mic.cleanup();
 });
 

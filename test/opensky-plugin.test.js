@@ -353,6 +353,54 @@ test("a recognizer switch, missing service, oversized clip or stopped session ca
   }
 });
 
+test("a visual turn submits chronological JPEGs in the session attachment format", async () => {
+  const f = harness();
+  f.main.projectionValues.imageLimits = {
+    mediaTypes: ["image/jpeg"],
+    maxImagesPerMessage: 3,
+    maxImageBytes: 8,
+    maxMessageImageBytes: 12,
+    maxImagePixels: 60,
+    maxImageDimension: 12,
+  };
+  const binding = f.ctx.sessions.binding("primary");
+  binding.eventSource = { subscribe() {}, getSnapshot() {} };
+  f.session.subscribe = () => {};
+  const frames = [100, 560, 970].map((at) => ({
+    at,
+    width: 8,
+    height: 6,
+    data: "YWJj",
+  }));
+  const ask = () =>
+    f.bridge.send(
+      "指出入口",
+      "queue",
+      f.signal,
+      () => ({}),
+      null,
+      null,
+      async () => ({
+        frames,
+      }),
+    );
+  await ask();
+  const [parts, mode, , id] = f.received[0];
+  assert.equal(mode, "queue");
+  assert.match(id, /^opensky:view:/);
+  assert.equal(parts.length, 7);
+  assert.match(parts[0].text, /只读/);
+  assert.match(parts[5].text, /970/);
+  assert.deepEqual(parts[6], {
+    type: "image",
+    mediaType: "image/jpeg",
+    data: "YWJj",
+  });
+  f.main.projectionValues.imageLimits.maxMessageImageBytes = 8;
+  await assert.rejects(ask(), /附件/);
+  assert.equal(f.received.length, 1);
+});
+
 test("installable bundle registers a session toolbar control via the DSH loader", () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(root, "package.json"), "utf8"),
@@ -366,7 +414,7 @@ test("installable bundle registers a session toolbar control via the DSH loader"
     path.join(root, manifest.exports["./client"]),
     "utf8",
   );
-  let definition, slot, command, dispose;
+  let definition, slot, command, dispose, section;
   vm.runInNewContext(client, {
     AbortController,
     window: {
@@ -397,11 +445,14 @@ test("installable bundle registers a session toolbar control via the DSH loader"
     slots: {
       inject: (name, fn) => fn(),
       register: (meta, component) => {
-        slot = { meta, component };
+        if (meta.name === "conversation.input.right")
+          slot = { meta, component };
+        if (meta.name === "settings.section") section = meta;
       },
     },
   });
   assert.equal(slot.meta.name, "conversation.input.right");
+  assert.equal(section.id, "opensky");
   assert.equal(typeof slot.component, "function");
   assert.ok(plugin.inject.includes("shortcuts"));
   assert.equal(command.id, "opensky.toggle");

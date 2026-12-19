@@ -1,6 +1,6 @@
 import { installWake } from "./wake.mjs";
 const request =
-  /^opensky:(?:steer:(0|[1-9][0-9]{0,15}):)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  /^opensky:(view:)?(?:steer:(0|[1-9][0-9]{0,15}):)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 // The request marker can only add denials. Harness retains all approval decisions.
 export function apply(ctx) {
@@ -16,9 +16,10 @@ export function apply(ctx) {
       // The turn can finish while an interruption is in transit. Refuse all
       // tools in the late turn, even when it has more than one submission.
       const stale =
-        (match[1] !== undefined && Number(match[1]) !== turn) ||
+        (match[2] !== undefined && Number(match[2]) !== turn) ||
         (previous?.turn === turn && previous.stale);
-      turns.set(agent, { turn, stale });
+      const view = !!match[1] || (previous?.turn === turn && previous.view);
+      turns.set(agent, { turn, stale, view });
     });
 
     scope.tools.guard((exec) => {
@@ -30,6 +31,8 @@ export function apply(ctx) {
         boundary.lastTurn !== marker.turn
       )
         return;
+      if (marker.view)
+        return "Opensky window sharing is read-only. No tools are allowed.";
       if (marker.stale)
         return "Opensky: the interrupted turn has ended. Ask the user to review the instruction.";
       if (exec.name === "skill" && exec.arguments?.name === "computer-use")

@@ -5,6 +5,25 @@ const { apply } = require("../plugins/opensky/index.mjs");
 
 const voice = () => ({ kind: "user", rpcId: "opensky:" + randomUUID() });
 
+test("visual questions and automatic narration cannot operate the computer, even if steered", () => {
+  const { claim, check } = host();
+  const agent = { session: {} };
+  for (const marker of ["view:", "view:steer:4:"]) {
+    claim(agent, 4, {
+      kind: "user",
+      rpcId: "opensky:" + marker + randomUUID(),
+    });
+    claim(agent, 4, voice());
+    for (const tool of ["cua_run_code", "skill", "cua", "pwsh", "other"])
+      assert.match(
+        check(agent, tool, { name: "computer-use" }, {}),
+        /read-only/,
+      );
+  }
+  claim(agent, 5, voice());
+  assert.equal(check(agent, "cua_run_code"), undefined);
+});
+
 // Only stand in for the Host's documented services. No desktop input or model.
 function host() {
   const hooks = new Map();

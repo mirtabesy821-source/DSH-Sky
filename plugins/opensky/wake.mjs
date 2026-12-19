@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
+import { createVision, resolveViewModel } from "./vision.mjs";
 
 const states = new Set([
   "idle",
@@ -10,6 +11,11 @@ const states = new Set([
   "working",
   "speaking",
   "sending",
+  "choosing",
+  "sharing",
+  "seeing",
+  "duplex",
+  "sharingDuplex",
 ]);
 
 export function isDesktop(p) {
@@ -56,7 +62,7 @@ function focusDesktop() {
   child.unref();
 }
 
-export function createWake(worker, focus = focusDesktop) {
+export function createWake(worker, focus = focusDesktop, vision) {
   let state = worker ? "starting" : "unsupported";
   let event = { cursor: randomUUID(), action: "none" };
   let disposed = false;
@@ -69,6 +75,7 @@ export function createWake(worker, focus = focusDesktop) {
     for (const finish of [...polls]) finish();
   }
   function hide() {
+    vision?.status("idle");
     clearTimeout(lease);
     live = false;
     pending?.(false);
@@ -131,6 +138,7 @@ export function createWake(worker, focus = focusDesktop) {
         if (ok && shown !== value) return;
         clearTimeout(timer);
         pending = null;
+        if (ok) vision?.status(value);
         resolve(ok);
       };
       worker.postMessage({ type: "status", value });
@@ -206,16 +214,22 @@ export function installWake(ctx) {
       } catch {
         console.warn("Opensky: native keyboard worker unavailable.");
       }
-      const wake = createWake(worker);
-      let unregister;
+      const vision = createVision((id) => resolveViewModel(scope, id));
+      const wake = createWake(worker, focusDesktop, vision);
+      let unregister, unregisterView;
       try {
         unregister = scope.webServer.register(wake.route);
+        unregisterView = scope.webServer.register(vision.route);
       } catch (error) {
+        unregister?.();
+        vision.dispose();
         wake.dispose();
         throw error;
       }
       return () => {
         unregister();
+        unregisterView();
+        vision.dispose();
         wake.dispose();
       };
     }, "Opensky Windows shortcut and recording status");

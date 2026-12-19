@@ -11,7 +11,7 @@ function desktop(t, overrides = {}) {
   const events = [];
   const calls = [];
   const messages = [];
-  const bar = { visible: false };
+  const bar = { visible: false, dpi: -2, drawn: [] };
   port.postMessage = (event) => events.push(event);
   port.close = () => calls.push("close");
   const windows = {
@@ -25,6 +25,36 @@ function desktop(t, overrides = {}) {
       return 7;
     },
     GetDpiForWindow: () => 96,
+    SetThreadDpiAwarenessContext(value) {
+      const previous = bar.dpi;
+      bar.dpi = value;
+      return previous;
+    },
+    CreateCompatibleDC: () => 12,
+    CreateBitmap(w, h, planes, depth, pixels) {
+      bar.pixels = pixels;
+      return 13;
+    },
+    CreateFontW(height) {
+      bar.font = -height;
+      return 14;
+    },
+    SelectObject: () => 15,
+    SetTextColor: () => 0,
+    SetBkMode: () => 1,
+    GetTextExtentPoint32W(dc, text, len, size) {
+      size[0] = Math.round(text.length * bar.font * 0.52);
+      size[1] = bar.font;
+      return 1;
+    },
+    DrawTextW(dc, text) {
+      bar.drawn.push(text);
+      return 1;
+    },
+    GetDIBits: (dc, bitmap, start, rows) => rows,
+    DeleteDC: () => 1,
+    DeleteObject: () => 1,
+    UpdateLayeredWindow: () => 1,
     SystemParametersInfoW(action, size, rect) {
       assert.equal(action, 0x30);
       rect.writeInt32LE(1200, 8);
@@ -128,6 +158,11 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
   assert.equal(bar.visible, false);
   const labels = new Set();
   for (const value of [
+    "choosing",
+    "sharing",
+    "seeing",
+    "duplex",
+    "sharingDuplex",
     "listening",
     "transcribing",
     "sending",
@@ -139,12 +174,23 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
     assert.ok(bar.style & 0x08000000);
     assert.ok(bar.style & 8);
     assert.ok(bar.flags & 0x10);
-    assert.ok(bar.x > 600 && bar.x + bar.width < 1200 && bar.y < 50);
+    assert.ok(Math.abs(bar.x + bar.width / 2 - 600) <= 0.5);
+    assert.ok(
+      bar.y >= 0 && bar.y <= 16 && bar.width <= 300 && bar.height <= 42,
+    );
+    assert.ok(bar.style & 0x80000);
+    assert.equal(bar.style & 0x20, 0);
+    assert.equal(bar.pixels[0], 0);
+    assert.equal(
+      bar.pixels[Math.floor(bar.height / 2) * bar.width + 2] >>> 24,
+      255,
+    );
+    assert.ok(bar.drawn.at(-1).includes("Ctrl+Alt+J"));
     assert.match(bar.text, /Opensky.*Ctrl\+Alt\+J/);
     labels.add(bar.text);
     assert.deepEqual(events.at(-1), { type: "shown", value });
   }
-  assert.equal(labels.size, 5);
+  assert.equal(labels.size, 10);
   deliver([0x201, 0, 7]);
   assert.deepEqual(events.at(-1), { type: "wake" });
   post({ type: "status", value: "idle" });
@@ -152,6 +198,54 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
   deliver([0x201, 0, 7]);
   assert.deepEqual(events.at(-1), { type: "shown", value: "idle" });
   post({ type: "dispose" });
+  assert.equal(bar.dpi, -2);
+});
+
+test("the compact bar respects scaling and a work area offset", (t) => {
+  const { bar, post } = desktop(t, {
+    GetDpiForWindow: () => 144,
+    SystemParametersInfoW(action, size, rect) {
+      rect.writeInt32LE(120);
+      rect.writeInt32LE(56, 4);
+      rect.writeInt32LE(1260, 8);
+      rect.writeInt32LE(756, 12);
+      return 1;
+    },
+  });
+  post({ type: "status", value: "sharingDuplex" });
+  assert.ok(Math.abs(bar.x + bar.width / 2 - 690) <= 0.5);
+  assert.ok(bar.y > 56 && bar.y <= 80);
+  assert.ok(bar.height >= 54 && bar.height <= 63);
+  assert.ok(bar.font >= 19);
+  post({ type: "dispose" });
+});
+
+test("display changes recenter an active bar without waking or reopening an idle one", (t) => {
+  let dpi = 96;
+  const { bar, events, post, deliver } = desktop(t, {
+    GetDpiForWindow: () => dpi,
+  });
+  post({ type: "status", value: "sharing" });
+  const initial = bar.height;
+  dpi = 144;
+  deliver([0x02e0, 0, 7]);
+  assert.equal(bar.height, initial * 1.5);
+  assert.equal(events.length, 2);
+  post({ type: "status", value: "idle" });
+  deliver([0x7e, 0, 7]);
+  assert.equal(bar.visible, false);
+  post({ type: "dispose" });
+});
+
+test("failed glyph rendering never acknowledges an invisible microphone", (t) => {
+  const { events, post, bar } = desktop(t, { GetDIBits: () => 0 });
+  post({ type: "status", value: "listening" });
+  assert.equal(bar.visible, false);
+  assert.deepEqual(events.at(-1), {
+    type: "unavailable",
+    reason: "unsupported",
+  });
+  assert.equal(bar.dpi, -2);
 });
 
 test("a conflicting shortcut releases only our window", (t) => {
