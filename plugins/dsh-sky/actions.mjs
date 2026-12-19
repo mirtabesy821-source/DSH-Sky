@@ -1,7 +1,6 @@
 import { win32 } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { windowsLibraries } from "./capture.mjs";
 
 const catalog = [
   {
@@ -58,13 +57,155 @@ function byName(name) {
   );
 }
 
+// A category is for discovery only. It is deliberately absent from the
+// launch catalog, and two visible browser windows always require a choice.
+const browsers = new Set([
+  "chrome.exe",
+  "msedge.exe",
+  "firefox.exe",
+  "brave.exe",
+  "opera.exe",
+  "vivaldi.exe",
+]);
+const browser = (name) => ["浏览器", "browser"].includes(normalize(name));
+const aliases = [
+  ...catalog.flatMap((app) => [app.label, ...app.names]),
+  "浏览器",
+  "browser",
+]
+  .map(normalize)
+  .sort((a, b) => b.length - a.length);
+const manual = (reason) => ({ kind: "manual", reason });
+const targetPrefix =
+  /^(?:(?:切换到|切换至|切到|进入|打开|转到|使用|切至|回到|返回|在|用|去|到)\s*|(?:go to|switch to|open|in|on)\s+)/i;
+const targetSuffix =
+  /^(?:$|\s|[，。、,!?？！：:]|里|中|内|上|下|的|窗口|搜索|查找|浏览器|查看|点击|输入|滚动|然后|和|与|并|执行)/;
+const quoted = /[「“"]([^」”"]+)[」”"]/gu;
+function appPrefix(input, allowStem) {
+  const text = normalize(input);
+  const stem = /^([a-z0-9_+-][a-z0-9_+.-]{0,59})/i.exec(text)?.[1];
+  const exact =
+    stem &&
+    targetSuffix.test(text.slice(stem.length)) &&
+    !text.slice(stem.length).trimStart().startsWith("浏览器");
+  if (exact && stem.endsWith(".exe")) return stem;
+  const alias = aliases.find(
+    (word) =>
+      text.startsWith(word) && targetSuffix.test(text.slice(word.length)),
+  );
+  if (!alias)
+    return allowStem && exact && /^[a-z][a-z0-9_-]{1,31}$/.test(stem)
+      ? stem
+      : undefined;
+  const app = byName(alias);
+  if (!app) return "浏览器";
+  if (app.id === "edge") return "Edge";
+  if (app.id === "chrome") return "Chrome";
+  return app.label;
+}
+
+// Match switches only at a target boundary. A model cannot turn text to
+// enter (or part of a longer name) into authority to select another app.
+function namedSwitch(text, name) {
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    name.length > 64 ||
+    /[\\/:*?"<>|]/.test(name)
+  )
+    return false;
+  const command = normalize(text.replace(quoted, " ")),
+    key = normalize(name);
+  if (!key) return false;
+  for (
+    let pos = command.indexOf(key);
+    pos >= 0;
+    pos = command.indexOf(key, pos + 1)
+  ) {
+    const prefix = command.slice(0, pos).trimEnd();
+    if (
+      /(?:^|[、,，。:：]|和|与|切到|切换到|切换至|回到|返回|进入|打开|转到|使用|在|用|去|到|\b(?:go to|switch to|return to|open|in|on|and))$/.test(
+        prefix,
+      ) &&
+      targetSuffix.test(command.slice(pos + key.length))
+    )
+      return true;
+  }
+  return false;
+}
+
+// Parse only a leading target. A name inside “输入微信” or a document
+// containing the word “Edge” is data, never a request to switch apps.
+export function windowSelector(goal, name) {
+  if (
+    typeof goal !== "string" ||
+    !goal.trim() ||
+    goal.length > 500 ||
+    !goal.isWellFormed() ||
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(goal)
+  )
+    return manual("unknown");
+  const command = goal.trim().replace(/^(?:请\s*)?(?:帮我\s*)?(?:先\s*)?/, "");
+  if (name !== undefined)
+    return namedSwitch(command, name)
+      ? { kind: "app", name }
+      : manual("unknown");
+  if (
+    /^(?:在\s*)?(?:当前(?:窗口|页面|应用)|这个窗口|本窗口|这里|搜索框|输入框|编辑框|列表中|页面中)/.test(
+      command,
+    )
+  )
+    return { kind: "current" };
+  const viewing = /^查看.+(?:里|中|内|窗口)/.test(command);
+  const text = viewing
+    ? command.slice(2).trim()
+    : command.replace(targetPrefix, "");
+  const title = /^(?:标题(?:为|是)?\s*|窗口\s*)?[「“"]([^」”"]+)[」”"]/.exec(
+    text,
+  );
+  if (
+    title &&
+    (/^(?:标题|窗口)/.test(text) ||
+      /^\s*的?窗口/.test(text.slice(title[0].length)))
+  ) {
+    return { kind: "title", title: title[1] };
+  }
+  const app = appPrefix(title?.[1] ?? text, text !== command);
+  if (app) {
+    const parts = text
+      .replace(quoted, " ")
+      .split(
+        /(?:以及|然后|再切到|切换到|切换至|和|与|、|，|,|\s+在|\band\b)/iu,
+      );
+    if (
+      parts.slice(1).some((part) => {
+        const other = appPrefix(part.trim().replace(targetPrefix, ""), false);
+        return other && other !== app;
+      })
+    )
+      return manual("ambiguous");
+    return { kind: "app", name: app };
+  }
+  if (
+    !viewing &&
+    /^(?:(?:向|往)?[上下左右]?(?:滚动|翻页|滑动)|点击|单击|点开|按下|查看|选择|搜索|查找|填写|输入|下一页|上一页|返回|刷新|(?:click|scroll|type|find|search|next|previous)\b)/iu.test(
+      command,
+    )
+  )
+    return { kind: "current" };
+  return manual("unknown");
+}
+
 // Only match an already running window. Never launch from a model response.
 export function matchesApplication(name, file) {
+  if (browser(name)) return browsers.has(file.toLowerCase());
   const app = byName(name);
   if (app) return app.files.includes(file.toLowerCase());
+  // Explicit executable names are case insensitive, but visually similar
+  // compatibility characters must not collapse distinct executable paths.
   return (
-    normalize(file.replace(/\.exe$/i, "")) ===
-    normalize(name.replace(/\.exe$/i, ""))
+    file.toLowerCase() ===
+    (name.toLowerCase().endsWith(".exe") ? name : name + ".exe").toLowerCase()
   );
 }
 
@@ -177,7 +318,8 @@ $results = foreach ($p in $paths) {
 Microsoft.PowerShell.Utility\ConvertTo-Json -Compress -InputObject @($results)
 `;
 
-function windows() {
+async function windows() {
+  const { windowsLibraries } = await import("./capture.mjs");
   const { systemDirectory } = windowsLibraries(process.argv[1]);
   const powershell = win32.join(systemDirectory, "WindowsPowerShell", "v1.0");
   const env = {};
@@ -265,7 +407,8 @@ export async function launch(scope, intent, signal, host) {
   signal.throwIfAborted();
   let file;
   try {
-    host ??= windows();
+    host ??= await windows();
+    signal.throwIfAborted();
     file = await selectFile(host, entry, signal);
   } catch {
     signal.throwIfAborted();

@@ -1,6 +1,7 @@
 // Optional Windows integration check. Uses the installed MCP interpreter but
 // passes an in-memory cua object into the fixed program, never the desktop API.
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
 import { createCuaMcp } from "../plugins/dsh-sky/cua-mcp.mjs";
 import { createCuaWindow } from "../plugins/dsh-sky/cua-window.mjs";
 import { createBackend } from "../plugins/dsh-sky/backend.mjs";
@@ -43,7 +44,7 @@ function fixture() {
         (id === "1/2" && name === "Invoke.Invoke" && arg === undefined) ||
         (id === "1/3" &&
           name === "Scroll.ScrollVertical" &&
-          arg === "SmallIncrement"),
+          (arg === "SmallIncrement" || arg === "SmallDecrement")),
     }),
   };
   return {
@@ -77,12 +78,19 @@ const steps = [
   { action: "done", message: "已核对" },
 ];
 const confirmations = [];
-let calls = 0;
+const local = process.argv.includes("--local");
+const samples = [];
+const start = performance.now();
+let calls = 0,
+  readyMs;
 const life = new AbortController();
 const result = await runControl(
   { get: (name) => services[name] },
   {
-    text: "填写天气后滚动查看并发送",
+    text: local
+      ? "向下滚动，再向上滚动，再向下滚动"
+      : "填写天气后滚动查看并发送",
+    onTiming: (sample) => samples.push(sample),
     signal: life.signal,
     caption: () => {},
     confirm: async (question) => {
@@ -91,10 +99,14 @@ const result = await runControl(
     },
   },
   {
-    desktop: () => ({ current: () => target }),
-    delay: async () => {},
+    desktop: () => ({
+      current: () => target,
+      locate: () => ({ kind: "found", target, foreground: true }),
+    }),
+    delay: (ms, signal) => sleep(ms, null, { signal }),
     resolve: async () => selected,
     infer: async (_, params) => {
+      assert.ok(!local, "Local steps must not call the model.");
       const state = JSON.parse(params.text);
       assert.equal(state.elements.length, 3);
       assert.equal(state.steps.length, 4 - steps.length);
@@ -122,6 +134,10 @@ const result = await runControl(
       });
       return {
         ...service,
+        async ready() {
+          await service.ready();
+          readyMs = performance.now() - start;
+        },
         async run(code, s) {
           if (!calls++) assert.ok(await confirm("Example", "Example"));
           const sandbox =
@@ -132,9 +148,24 @@ const result = await runControl(
     },
   },
 );
-assert.equal(result, "已核对");
-assert.equal(confirmations.length, 2);
-assert.match(confirmations[1], /发送/);
+if (local) {
+  assert.match(result, /已投递 3 步/);
+  assert.equal(confirmations.length, 1);
+  assert.ok(samples.every((s) => s.modelMs === 0));
+} else {
+  assert.equal(result, "已核对");
+  assert.equal(confirmations.length, 2);
+  assert.match(confirmations[1], /发送/);
+}
+assert.equal(samples.length, 3);
+console.log(
+  JSON.stringify({
+    mode: local ? "local" : "simulated planner",
+    mcpReadyMs: Math.round(readyMs),
+    stepsMs: samples.map((s) => Math.round(s.stepMs)),
+    totalMs: Math.round(performance.now() - start),
+  }),
+);
 assert.equal(calls, 7);
 console.log(
   "Rust and Harness MCP passed 4 synthetic observations and 3 synthetic actions. Application approval and planner were simulated.",

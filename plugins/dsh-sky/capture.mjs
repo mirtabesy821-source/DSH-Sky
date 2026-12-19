@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import path from "node:path";
+import { matchesApplication, windowSelector } from "./actions.mjs";
 
 // No plugin-local native module resolution or DLLs from the working directory.
 export function windowsLibraries(anchor) {
@@ -45,6 +46,9 @@ function bind(anchor) {
     "uintptr_t __stdcall GetShellWindow()",
     "uintptr_t __stdcall GetAncestor(uintptr_t, uint32_t)",
     "int __stdcall IsWindowVisible(uintptr_t)",
+    "int __stdcall IsWindowEnabled(uintptr_t)",
+    "uintptr_t __stdcall GetWindow(uintptr_t, uint32_t)",
+    "intptr_t __stdcall GetWindowLongPtrW(uintptr_t, int)",
     "int __stdcall IsIconic(uintptr_t)",
     "uint32_t __stdcall GetWindowThreadProcessId(uintptr_t, _Out_ uint32_t *)",
     "int __stdcall GetWindowDisplayAffinity(uintptr_t, _Out_ uint32_t *)",
@@ -57,6 +61,22 @@ function bind(anchor) {
     "uintptr_t __stdcall GetThreadDesktop(uint32_t)",
     "int __stdcall GetUserObjectInformationW(uintptr_t, int, _Out_ void *, uint32_t, _Out_ uint32_t *)",
   ]);
+  // Only the desktop controller enumerates windows. EnumWindows invokes
+  // this transient callback synchronously on the calling thread.
+  win.EnumWindows = (callback, param) => {
+    const proc = koffi.proto("__stdcall", null, "int", [
+      "uintptr_t",
+      "intptr_t",
+    ]);
+    const enumerate = koffi
+      .load(path.join(systemDirectory, "user32.dll"))
+      .func("__stdcall", "EnumWindows", "int", [
+        koffi.pointer(proc),
+        "intptr_t",
+      ]);
+    win.EnumWindows = enumerate;
+    return enumerate(callback, param);
+  };
   library("kernel32", [
     "uint32_t __stdcall GetCurrentThreadId()",
     "uintptr_t __stdcall OpenProcess(uint32_t, int, uint32_t)",
@@ -137,9 +157,12 @@ function physical(win, operation) {
   }
 }
 
+// A missing or ineligible window is normal while walking a changing desktop.
+// Actual API/cleanup failures still fail the whole request.
+class Ineligible extends Error {}
 function processInfo(win, pid) {
   const handle = win.OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-  if (!handle) throw Error(unavailable);
+  if (!handle) throw new Ineligible(unavailable);
   try {
     const created = Buffer.alloc(8);
     const image = Buffer.alloc(2048);
@@ -154,10 +177,11 @@ function processInfo(win, pid) {
       ) ||
       !win.QueryFullProcessImageNameW(handle, 0, image, size)
     )
-      throw Error(unavailable);
+      throw new Ineligible(unavailable);
     const executable = image.toString("utf16le", 0, size[0] * 2);
     const app = path.win32.basename(executable);
-    if (!readable(app, 128) || blockedApp.test(app)) throw Error(unavailable);
+    if (!readable(app, 128) || blockedApp.test(app))
+      throw new Ineligible(unavailable);
     return { app, executable, started: created.readBigUInt64LE() };
   } finally {
     if (!win.CloseHandle(handle)) throw Error(unavailable);
@@ -168,6 +192,15 @@ function foreground(win, expected, control = false) {
   if (!win.inputActive()) throw Error(locked);
   const hwnd = BigInt(win.GetForegroundWindow());
   if (expected && hwnd !== expected.hwnd) throw Error(changed);
+  const target = describeWindow(win, hwnd, control);
+  if (
+    BigInt(win.GetForegroundWindow()) !== hwnd ||
+    (expected && !matches(target, expected))
+  )
+    throw Error(changed);
+  return target;
+}
+function describeWindow(win, hwnd, control) {
   if (
     !hwnd ||
     hwnd === BigInt(win.GetDesktopWindow()) ||
@@ -176,7 +209,7 @@ function foreground(win, expected, control = false) {
     !win.IsWindowVisible(hwnd) ||
     win.IsIconic(hwnd)
   )
-    throw Error(unavailable);
+    throw new Ineligible(unavailable);
   const affinity = [-1],
     cloaked = [-1],
     owner = [0];
@@ -191,7 +224,7 @@ function foreground(win, expected, control = false) {
     win.DwmGetWindowAttribute(hwnd, 14, cloaked, 4) !== 0 ||
     cloaked[0] !== 0
   )
-    throw Error(unavailable);
+    throw new Ineligible(unavailable);
   const { app, started, executable } = processInfo(win, pid);
   const buf = Buffer.alloc(520);
   const klass = buf.toString(
@@ -199,16 +232,17 @@ function foreground(win, expected, control = false) {
     0,
     2 * win.GetClassNameW(hwnd, buf, 260),
   );
-  if (!klass || blockedClass.test(klass)) throw Error(unavailable);
+  if (!klass || blockedClass.test(klass)) throw new Ineligible(unavailable);
   const title = buf.toString(
     "utf16le",
     0,
     2 * win.GetWindowTextW(hwnd, buf, 260),
   );
-  if (!readable(title, 240)) throw Error("窗口标题无法完整显示，请更换窗口。");
+  if (!readable(title, 240))
+    throw new Ineligible("窗口标题无法完整显示，请更换窗口。");
   const rect = Buffer.alloc(16);
   const dpi = win.GetDpiForWindow(hwnd);
-  if (!dpi || !win.GetWindowRect(hwnd, rect)) throw Error(unavailable);
+  if (!dpi || !win.GetWindowRect(hwnd, rect)) throw new Ineligible(unavailable);
   const x = rect.readInt32LE(),
     y = rect.readInt32LE(4);
   const width = rect.readInt32LE(8) - x,
@@ -220,8 +254,8 @@ function foreground(win, expected, control = false) {
     height > 8192 ||
     width * height > 16777216
   )
-    throw Error("窗口尺寸不支持，请调整后重试。");
-  const target = {
+    throw new Ineligible("窗口尺寸不支持，请调整后重试。");
+  return {
     hwnd,
     pid,
     tid,
@@ -236,32 +270,76 @@ function foreground(win, expected, control = false) {
     width,
     height,
   };
+}
+
+function candidate(win, hwnd) {
+  // Ignore disabled owners, transient popups and non-activating tool windows.
   if (
-    BigInt(win.GetForegroundWindow()) !== hwnd ||
-    (expected && !matches(target, expected))
+    !hwnd ||
+    !win.IsWindowVisible(hwnd) ||
+    !win.IsWindowEnabled(hwnd) ||
+    win.GetWindow(hwnd, 4) ||
+    (Number(win.GetWindowLongPtrW(hwnd, -20)) & 0x08000080) !== 0
   )
-    throw Error(changed);
-  return target;
+    return;
+  try {
+    return describeWindow(win, hwnd, true);
+  } catch (error) {
+    if (!(error instanceof Ineligible)) throw error;
+    return;
+  }
+}
+function locateWindow(win, selector) {
+  if (!win.inputActive()) throw Error(locked);
+  if (selector.kind === "manual") return selector;
+  const foreground = BigInt(win.GetForegroundWindow());
+  const handles = [];
+  if (selector.kind === "current") handles.push(foreground);
+  else if (
+    !win.EnumWindows((hwnd) => {
+      if (handles.length >= 4096) return 0;
+      handles.push(BigInt(hwnd));
+      return 1;
+    }, 0)
+  )
+    throw Error(unavailable);
+  const matches = [];
+  for (const hwnd of handles) {
+    const item = candidate(win, hwnd);
+    if (!item) continue;
+    if (selector.kind === "app" && !matchesApplication(selector.name, item.app))
+      continue;
+    if (selector.kind === "title" && item.title !== selector.title) continue;
+    matches.push(item);
+    if (matches.length > 1) break;
+  }
+  if (!win.inputActive()) throw Error(locked);
+  if (BigInt(win.GetForegroundWindow()) !== foreground) throw Error(changed);
+  if (matches.length === 1)
+    return {
+      kind: "found",
+      target: matches[0],
+      foreground: matches[0].hwnd === foreground,
+    };
+  return {
+    kind: "manual",
+    reason: matches.length ? "ambiguous" : "missing",
+    ...(selector.name ? { name: selector.name } : {}),
+    ...(selector.title ? { title: selector.title } : {}),
+  };
 }
 // No screen capture here. Keep the executable path in the host process and
 // bind a returning application to its original Win32 process and window.
 export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
   return {
     current: () => physical(win, () => foreground(win, undefined, true)),
+    locate: (goal, name) =>
+      physical(win, () => locateWindow(win, windowSelector(goal, name))),
     activate(target) {
       if (!win.inputActive()) throw Error(locked);
-      const owner = [0];
-      if (
-        win.GetWindowThreadProcessId(target.hwnd, owner) !== target.tid ||
-        owner[0] !== target.pid
-      )
-        throw Error(changed);
-      const process = processInfo(win, target.pid);
-      if (
-        process.started !== target.started ||
-        process.executable !== target.path
-      )
-        throw Error(changed);
+      const current = physical(win, () => candidate(win, target.hwnd));
+      if (!current || !matches(current, target)) throw Error(changed);
+      if (BigInt(win.GetForegroundWindow()) === target.hwnd) return true;
       return !!win.SetForegroundWindow(target.hwnd);
     },
   };

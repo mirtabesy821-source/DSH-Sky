@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-Sky",
-    "description": "A background assistant for DeepSeek Harness. Ask about a window, interrupt spoken replies or start a scoped computer task with the built-in CUA MCP. Chats stay untouched."
+    "description": "A background assistant for DeepSeek Harness. Find a window automatically, perform simple tasks locally or use optional visual guidance with the built-in CUA MCP. Chats stay untouched."
   }
 }

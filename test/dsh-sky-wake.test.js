@@ -148,6 +148,29 @@ test("typed native control is independent of speech and the ordinary ask route",
   await flush();
   assert.equal(f.sent.at(-1).text, "完成");
 });
+test("only a native visual grant is valid and it applies to a single app review", async (t) => {
+  const replies = [];
+  const { channel, f, action, events } = await openControl(
+    t,
+    async ({ confirm, onTiming }) => {
+      replies.push(await confirm("授权「示例」", { offerVisual: true }));
+      replies.push(await confirm("单独批准？"));
+      onTiming({ stepMs: 1234, modelMs: 600 });
+      return "结束";
+    },
+  );
+  action("control", "查看目标");
+  await flush();
+  assert.equal(f.sent.at(-1).offerVisual, true);
+  await assert.rejects(channel.post("approveVisual", events[0]));
+  action("approveVisual");
+  await flush();
+  assert.deepEqual(replies, ["visual"]);
+  action("approveVisual");
+  await flush();
+  assert.deepEqual(replies, ["visual", false]);
+  assert.match(f.sent.at(-1).text, /1.23 秒/);
+});
 test("only a live native voice control job with an acknowledged listening indicator can submit one goal", async (t) => {
   const calls = [];
   const { channel, events, action } = await openControl(t, async ({ text }) => {

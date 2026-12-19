@@ -367,12 +367,21 @@ function paletteImage(win, scale, voice, reading, isError) {
 }
 
 const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
-function confirmationImage(win, scale, lines) {
+function confirmationImage(win, scale, lines, offerVisual) {
   const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
     label("DSH-Sky   /   本机操作确认", 19, 6, 280, 27, 0xffce91, 14, true);
     label("Ctrl+Alt+J 取消", 317, 6, 132, 27, 0xa9c4e9, 13, false, true);
     lines.forEach((line, i) => label(line, 19, 34 + i * 23, 426, 25));
+    if (offerVisual) {
+      rounded(14, y, 104, 35, 10, 0xe1edff);
+      label("取消", 14, y, 104, 35, 0x12213d, 14, true, true);
+      rounded(127, y, 148, 35, 10, 0x304867);
+      label("仅控件", 127, y, 148, 35, 0xffffff, 14, true, true);
+      rounded(284, y, 166, 35, 10, 0x304867);
+      label("控件＋画面", 284, y, 166, 35, 0xffd5a0, 14, true, true);
+      return;
+    }
     rounded(14, y, 212, 35, 11, 0xe1edff);
     label("取消", 14, y, 212, 35, 0x12213d, 14, true, true);
     rounded(236, y, 214, 35, 11, 0x304867);
@@ -392,7 +401,10 @@ function confirmationImage(win, scale, lines) {
 
 export function createPalette(win, post) {
   let id, surface, field, editFont, scale;
-  let confirm, reading;
+  let confirm,
+    reading,
+    offerVisual = false,
+    avoidY;
   let voice = "off",
     cueVisible = false,
     pressed,
@@ -403,7 +415,8 @@ export function createPalette(win, post) {
     if (field && !win.DestroyWindow(field)) failed = true;
     if (surface && !win.DestroyWindow(surface)) failed = true;
     if (editFont && !win.DeleteObject(editFont)) failed = true;
-    surface = field = editFont = pressed = confirm = undefined;
+    surface = field = editFont = pressed = confirm = avoidY = undefined;
+    offerVisual = false;
     note = "";
     reading = undefined;
     isError = false;
@@ -465,12 +478,22 @@ export function createPalette(win, post) {
     }
     const px = (n) => Math.round(n * scale);
     const image = confirm
-      ? confirmationImage(win, scale, confirm)
+      ? confirmationImage(win, scale, confirm, offerVisual)
       : paletteImage(win, scale, voice, reading, isError);
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
     );
-    const top = area.readInt32LE(4) + (confirm ? gap : px(10));
+    let top = area.readInt32LE(4) + (confirm ? gap : px(10));
+    if (
+      confirm &&
+      Number.isSafeInteger(avoidY) &&
+      avoidY >= top - px(32) &&
+      avoidY <= top + image.height + px(32)
+    ) {
+      top = area.readInt32LE(12) - image.height - 2;
+      if (avoidY >= top - px(32))
+        throw Error("Insufficient room to review this point.");
+    }
     if (left < area.readInt32LE() || top + image.height > area.readInt32LE(12))
       throw Error("Insufficient room for the palette.");
     drawLayer(win, surface, { ...image, left, top });
@@ -545,12 +568,14 @@ export function createPalette(win, post) {
       const { text } = message;
       if (
         typeof text !== "string" ||
-        text.length > 90 ||
+        text.length > (message.appGrant === true ? 165 : 90) ||
         !text.trim() ||
         !text.isWellFormed() ||
         /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
       )
         return post({ type: "action", id, action: "decline" });
+      offerVisual = message.offerVisual === true;
+      avoidY = message.avoidY;
       confirm = text.match(/.{1,23}/gu);
       return render();
     }
@@ -598,7 +623,9 @@ export function createPalette(win, post) {
       post({
         type: "action",
         id,
-        action: action === "approve" ? "approve" : "decline",
+        action: ["approve", "approveVisual"].includes(action)
+          ? action
+          : "decline",
       });
       return;
     }
@@ -664,6 +691,12 @@ export function createPalette(win, post) {
     if (confirm) {
       const top = confirmationTop(confirm);
       if (y < top || y >= top + 35) return;
+      if (offerVisual) {
+        if (x >= 14 && x < 118) return "decline";
+        if (x >= 127 && x < 275) return "approve";
+        if (x >= 284 && x < 450) return "approveVisual";
+        return;
+      }
       if (x >= 14 && x < 226) return "decline";
       if (x >= 236 && x < 450) return "approve";
       return;
@@ -708,7 +741,11 @@ export function createPalette(win, post) {
         msg.readInt16LE(24) / scale,
         msg.readInt16LE(26) / scale,
       );
-      if (action === "approve" || action === "control") {
+      if (
+        action === "approve" ||
+        action === "approveVisual" ||
+        action === "control"
+      ) {
         // Query the origin of this particular queued pointer event. Reject
         // posted or injected input and unknown sources on either edge.
         const source = new Uint32Array(2);
@@ -718,7 +755,8 @@ export function createPalette(win, post) {
           ![2, 4, 8, 16].includes(source[0])
         ) {
           pressed = undefined;
-          if (action === "approve") act("decline");
+          if (action === "approve" || action === "approveVisual")
+            act("decline");
           return true;
         }
       }

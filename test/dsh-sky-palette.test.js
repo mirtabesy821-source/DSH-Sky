@@ -541,6 +541,30 @@ test("a confirmation with clipped, multiline or directional text is refused befo
   }
 });
 
+test("native app authorization offers distinct physical controls for UIA only and window pixels", () => {
+  for (const [button, action] of [
+    ["仅控件", "approve"],
+    ["控件＋画面", "approveVisual"],
+    ["取消", "decline"],
+  ]) {
+    const h = harness();
+    h.update("open");
+    h.update("confirm", {
+      text: "授权「示例」仅本次任务，画面可选。",
+      offerVisual: true,
+    });
+    const rect = h.drawn.find((x) => x.label === button).rect;
+    h.click((rect[0] + rect[2]) >> 1, (rect[1] + rect[3]) >> 1);
+    assert.deepEqual(h.actions, [{ type: "action", id, action }]);
+  }
+});
+test("a point confirmation avoids covering the selected point", () => {
+  const h = harness();
+  h.update("open");
+  h.update("confirm", { text: "单击这里？", avoidY: 112 });
+  assert.ok([...h.windows.values()][0].y > 160);
+  assert.ok(!h.labels.includes("控件＋画面"));
+});
 test("the application grant distinguishes a task from a single step", () => {
   const h = harness();
   h.update("open");

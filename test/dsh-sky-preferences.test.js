@@ -194,7 +194,10 @@ test("settings explain the scope and stop controls without adding a standing per
   assert.match(copy, /「电脑操作」/);
   assert.match(copy, /留空.*转写一次.*说话.*停止/);
   assert.match(copy, /4 秒.*切到.*目标窗口/);
-  assert.match(copy, /任务文字.*控件名.*DeepSeek.*不.*窗口图片/);
+  assert.match(
+    copy,
+    /自动定位.*任务文字.*控件名.*仅控件.*不发送图片.*控件＋画面.*DeepSeek.*缓存/,
+  );
   assert.match(copy, /敏感操作.*逐次确认/);
   assert.match(copy, /鼠标.*键盘.*停止/);
   assert.deepEqual(inputs.sort(), Object.keys(defaults).sort());

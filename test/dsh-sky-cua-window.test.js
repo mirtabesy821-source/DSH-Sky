@@ -1,7 +1,49 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
-const { createCuaWindow } = require("../plugins/dsh-sky/cua-window.mjs");
+const {
+  createCuaWindow,
+  validateControlFrame,
+} = require("../plugins/dsh-sky/cua-window.mjs");
+const { crc32, deflateSync } = require("node:zlib");
+
+// Generate opaque black pixels in memory. No real window or capture API.
+function png(width = 300, height = 180) {
+  const chunk = (name, bytes) => {
+    const out = Buffer.alloc(12 + bytes.length);
+    out.writeUInt32BE(bytes.length);
+    out.write(name, 4);
+    bytes.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  const pixels = Buffer.alloc((width + 1) * height);
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(pixels)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]).toString("base64");
+}
+const screenshot = {
+  attachmentId: "sha256:" + "a".repeat(64),
+  width: 300,
+  height: 180,
+  path: "private",
+};
+const frame = {
+  width: 300,
+  height: 180,
+  at: 0,
+  mediaType: "image/png",
+  data: png(),
+};
+const point = { kind: "point", x: 123, y: 405 };
+const visual = { visual: true };
 
 const target = {
   app: "Example.exe",
@@ -21,6 +63,9 @@ const signal = new AbortController().signal;
 
 function fixture() {
   const state = {
+    captures: 0,
+    shot: { ...screenshot },
+    image: { type: "image", mimeType: frame.mediaType, data: frame.data },
     calls: [],
     commands: [],
     rows: [button, edit, list],
@@ -36,7 +81,8 @@ function fixture() {
     ],
     capabilities: {
       sessionLocked: false,
-      permissions: { accessibility: true },
+      coordinateSpace: "screenshot-pixels",
+      permissions: { accessibility: true, screenRecording: true },
     },
     result: { dispatched: true },
   };
@@ -46,6 +92,10 @@ function fixture() {
   };
   const window = {
     windowId: "123",
+    async getScreenshot() {
+      state.captures++;
+      return state.shot;
+    },
     async getAccessibilityTree(options) {
       assert.equal(options.details, true);
       assert.equal(options.showDiff, false);
@@ -90,8 +140,12 @@ function fixture() {
       cancel.throwIfAborted();
       state.commands.push(code);
       const blocks = [];
-      const inspect = (text) =>
-        blocks.push({ type: "text", text: text + "\n" });
+      const inspect = (value) =>
+        blocks.push(
+          value === state.shot
+            ? state.image
+            : { type: "text", text: value + "\n" },
+        );
       await vm.runInNewContext("(async () => {\n" + code + "\n})()", {
         cua,
         inspect,
@@ -106,6 +160,229 @@ function fixture() {
   };
   return { state, window, cua, mcp, client: createCuaWindow(mcp, target) };
 }
+
+test("no screenshots or point actions before explicit visual consent, including an empty UIA tree", async () => {
+  const { client, state } = fixture();
+  await client.observe(signal);
+  await assert.rejects(client.act(point, signal));
+  state.rows = [];
+  assert.deepEqual(
+    await client.observe(signal, target.title, { allowEmpty: true }),
+    { nodes: [] },
+  );
+  await assert.rejects(client.observe(signal));
+  await assert.rejects(client.observe(signal, target.title, { visual: "yes" }));
+  assert.equal(state.captures, 0);
+  assert.deepEqual(state.calls, []);
+});
+
+test("one MCP observation combines a screenshot with controls in global native bounds", async () => {
+  const { client, state } = fixture();
+  state.windows[0].bounds = { x: -300, y: 100, width: 600, height: 360 };
+  state.rows = [
+    '- [3/7] Button "查找" bounds=[-270,136,60,72]',
+    '- [3/8] Button "不可见" bounds=[303,136,60,72]',
+  ];
+  const out = await client.observe(signal, target.title, visual);
+  assert.deepEqual(out.frame, frame);
+  assert.deepEqual(out.bounds, state.windows[0].bounds);
+  assert.deepEqual(out.nodes[0].box, [50, 100, 100, 200]);
+  assert.equal(out.nodes.find((n) => n.id === "3/8")?.box, undefined);
+  assert.equal(state.commands.length, 1);
+  assert.equal(state.captures, 1);
+  assert.doesNotMatch(JSON.stringify(out), /private|attachmentId|sha256/);
+  await client.act({ kind: "click", id: "3/7" }, signal);
+  assert.deepEqual(state.calls, [["click", "3/7"]]);
+  assert.equal(state.captures, 1);
+});
+
+test("visual-only windows require an identical fresh content address before one relative click", async () => {
+  const { client, state } = fixture();
+  state.rows = [];
+  const out = await client.observe(signal, target.title, visual);
+  assert.deepEqual(out.nodes, []);
+  assert.deepEqual(out.frame, frame);
+  assert.deepEqual(await client.act(point, signal), { dispatched: true });
+  assert.equal(state.captures, 2);
+  assert.deepEqual(structuredClone(state.calls), [
+    ["click", [123, 405], { relative: true }],
+  ]);
+  assert.ok(state.blocks.every((block) => block.type === "text"));
+  await assert.rejects(client.act(point, signal));
+  assert.equal(state.calls.length, 1);
+});
+
+test("point shortcuts cannot bypass a newly interactive or sensitive control, including clipped UIA rows", async () => {
+  for (const row of [
+    'Button "发送"',
+    'Edit "输入"',
+    'Button disabled "删除"',
+    'Hyperlink "跳转"',
+    'MenuItem "设置"',
+    'Text "Password"',
+    'Custom "操作" patterns=["Invoke"]',
+    'Button "' + "x".repeat(140) + '"',
+  ]) {
+    const { client, state } = fixture();
+    state.windows[0].bounds.x = -700;
+    state.windows[0].bounds.y = 300;
+    state.rows = [];
+    await client.observe(signal, target.title, visual);
+    state.rows.push("- [8/2] " + row + " bounds=[-670,360,40,60]");
+    await assert.rejects(client.act(point, signal));
+    assert.equal(state.calls.length, 0);
+    assert.equal(state.captures, 1);
+  }
+});
+
+test("visual point action never retries a rejected or interrupted dispatch", async () => {
+  for (const result of [
+    { dispatched: false },
+    { dispatched: true, foregroundChanged: true },
+  ]) {
+    const { client, state } = fixture();
+    state.rows = [];
+    await client.observe(signal, target.title, visual);
+    state.result = result;
+    await assert.rejects(client.act(point, signal));
+    await assert.rejects(client.act(point, signal));
+    assert.equal(state.calls.length, 1);
+  }
+});
+
+test("point dispatch rejects stale frames, permissions, changed geometry and invalid coordinates", async () => {
+  for (const patch of [
+    ({ state }) => {
+      state.shot.attachmentId = "sha256:" + "b".repeat(64);
+    },
+    ({ state }) => {
+      state.shot.attachmentId = "random";
+    },
+    ({ state }) => {
+      state.shot.width++;
+    },
+    ({ state }) => {
+      state.capabilities.permissions.screenRecording = false;
+    },
+    ({ state }) => {
+      state.capabilities.sessionLocked = true;
+    },
+    ({ state }) => {
+      state.capabilities.coordinateSpace = "desktop";
+    },
+    ({ window, state }) => {
+      window.getScreenshot = () => {
+        state.windows[0].bounds.x += 1;
+        return state.shot;
+      };
+    },
+    ({ state }) => {
+      state.windows[0].windowId = "replaced";
+    },
+    ({ state }) => {
+      state.rows.push(edit.replace("2/1", "3/4").replace("搜索", "密码"));
+    },
+    () => ({ x: -1 }),
+    () => ({ x: 5.4 }),
+    () => ({ y: 1000 }),
+    () => ({ x: "25" }),
+    () => ({ useSystemInput: true }),
+  ]) {
+    const h = fixture();
+    await h.client.observe(signal, target.title, visual);
+    const action = { ...point, ...patch(h) };
+    await assert.rejects(h.client.act(action, signal));
+    await assert.rejects(h.client.act(point, signal));
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+
+test("visual observations refuse sensitive edits and missing screen privileges before capture", async () => {
+  const { client, state } = fixture();
+  state.rows = [edit.replace("搜索", "密码")];
+  await assert.rejects(client.observe(signal, target.title, visual));
+  state.rows = [button];
+  state.capabilities.permissions.screenRecording = false;
+  await assert.rejects(client.observe(signal, target.title, visual));
+  assert.equal(state.captures, 0);
+});
+
+test("only a single valid image block is accepted and malformed data never authorizes a later action", async () => {
+  const { client, mcp, state } = fixture();
+  const run = mcp.run;
+  const observed = () => client.observe(signal, target.title, visual);
+  for (const change of [
+    (blocks) => blocks.filter((b) => b.type !== "image"),
+    (blocks) => [...blocks, state.image],
+    (blocks) => [...blocks, blocks[0]],
+    (blocks) =>
+      blocks.map((b) =>
+        b.type === "image" ? { ...b, mimeType: "image/jpeg" } : b,
+      ),
+    (blocks) =>
+      blocks.map((b) => (b.type === "image" ? { ...b, data: png(60, 40) } : b)),
+    (blocks) =>
+      blocks.map((b) =>
+        b.type === "image" ? { ...b, data: b.data + " " } : b,
+      ),
+    (blocks) =>
+      blocks.map((b) => (b.type === "image" ? { ...b, data: "/9j/" } : b)),
+    (blocks) =>
+      blocks.map((b) =>
+        b.type === "image" ? { ...b, data: "A".repeat(2796208) } : b,
+      ),
+  ]) {
+    mcp.run = run;
+    await observed();
+    mcp.run = async (...args) => change(await run(...args));
+    await assert.rejects(observed());
+    await assert.rejects(client.act(point, signal));
+  }
+  mcp.run = async (...args) => [...(await run(...args)), state.image];
+  await assert.rejects(client.observe(signal));
+  assert.deepEqual(state.calls, []);
+});
+
+test("frame guard accepts DSH JPEG and all single-frame WebP headers", () => {
+  // Synthetic 4 x 2 black samples with and without alpha.
+  for (const [mediaType, data] of [
+    [
+      "image/jpeg",
+      "/9j/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAACAEBAAAAAAAAAAAAAAAAAAAAARABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAIABAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJ/AAf/Z",
+    ],
+    [
+      "image/webp",
+      "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoEAAIAAgA0JaQAA3AA/vv9UAA=",
+    ],
+    [
+      "image/webp",
+      "UklGRkgAAABXRUJQVlA4WAoAAAAQAAAAAwAAAQAAQUxQSAkAAAAAfX19fX19fX0AVlA4IBgAAAAwAQCdASoEAAIAAgA0JaQAA3AA/vv9UAA=",
+    ],
+    ["image/webp", "UklGRhoAAABXRUJQVlA4TA4AAAAvA0AAEAcQEe0LRET/Aw=="],
+  ]) {
+    const value = { at: 0, width: 4, height: 2, mediaType, data };
+    assert.ok(validateControlFrame(value));
+    assert.ok(!validateControlFrame({ ...value, height: 3 }));
+    assert.ok(!validateControlFrame({ ...value, data: data.slice(0, -4) }));
+  }
+});
+
+test("frame guard validates dimensions, codec, Base64 and byte size", () => {
+  assert.equal(validateControlFrame(frame), true);
+  for (const change of [
+    { width: 1 },
+    { at: 12 },
+    { height: 2049 },
+    { data: "_" },
+    { mediaType: "image/svg+xml" },
+    { mediaType: "image/webp" },
+    { data: frame.data.slice(8) },
+    { data: frame.data.slice(0, -8) },
+  ]) {
+    assert.equal(validateControlFrame({ ...frame, ...change }), false);
+  }
+  assert.equal(validateControlFrame(null), false);
+});
 
 test("observes an exact window, reducing UIA details to genuine control names without field values", async () => {
   const { client, state } = fixture();

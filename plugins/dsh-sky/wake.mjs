@@ -76,7 +76,7 @@ export function createWake(worker, engine, vision, control) {
     event = { cursor: randomUUID(), action, ...data };
     for (const end of [...polls]) end();
   }
-  function palette(value, text = "") {
+  function palette(value, text = "", options) {
     if (!desk) return;
     worker.postMessage({
       type: "palette",
@@ -84,6 +84,7 @@ export function createWake(worker, engine, vision, control) {
       value,
       voice: desk.voice,
       text,
+      ...options,
     });
   }
   function idle() {
@@ -144,8 +145,17 @@ export function createWake(worker, engine, vision, control) {
       worker.postMessage({ type: "status", value });
     });
   }
-  function confirm(task, prompt) {
-    if (job !== task || approval || !prompt || prompt.length > 90)
+  function confirm(
+    task,
+    prompt,
+    { offerVisual = false, appGrant = false, avoidY } = {},
+  ) {
+    if (
+      job !== task ||
+      approval ||
+      !prompt ||
+      prompt.length > (appGrant ? 165 : 90)
+    )
       return Promise.resolve(false);
     return new Promise((resolve) => {
       // Only a click in the worker can complete a confirmation. The web route
@@ -156,9 +166,16 @@ export function createWake(worker, engine, vision, control) {
       approval = (ok) => {
         clearTimeout(timer);
         approval = null;
-        resolve(ok && job === task);
+        resolve(
+          job === task &&
+            (ok === "visual" ? (offerVisual ? "visual" : false) : ok === true),
+        );
       };
-      palette("confirm", prompt);
+      palette("confirm", prompt, {
+        ...(offerVisual ? { offerVisual: true } : {}),
+        ...(appGrant ? { appGrant: true } : {}),
+        ...(Number.isSafeInteger(avoidY) ? { avoidY } : {}),
+      });
     });
   }
   function done(task, kind, text) {
@@ -224,14 +241,34 @@ export function createWake(worker, engine, vision, control) {
   }
   async function operate(task, text) {
     task.ctl.signal.throwIfAborted();
-    return control({
+    let count = 0,
+      total = 0,
+      reasoning = 0;
+    const answer = await control({
       text,
       signal: task.ctl.signal,
-      confirm: (prompt) => confirm(task, prompt),
+      confirm: (prompt, options) => confirm(task, prompt, options),
+      onTiming: ({ stepMs, modelMs }) => {
+        count++;
+        total += stepMs;
+        reasoning += modelMs;
+      },
       caption: (text) => {
         if (job === task) palette("caption", text);
       },
     });
+    if (!count) return answer;
+    return (
+      answer +
+      "\n" +
+      count +
+      " 步 · 平均 " +
+      (total / count / 1000).toFixed(2) +
+      " 秒/步（不含确认等待） · " +
+      (reasoning
+        ? "其中模型 " + (reasoning / count / 1000).toFixed(2) + " 秒/步"
+        : "本机决策")
+    );
   }
   function begin(mode, text) {
     if (job || !desk) return;
@@ -277,6 +314,7 @@ export function createWake(worker, engine, vision, control) {
     if (msg.type !== "action" || !desk || msg.id !== desk.id) return;
     const action = msg.action;
     if (action === "close" || action === "stop") return close();
+    if (action === "approveVisual") return approval?.("visual");
     if (action === "approve" || action === "decline")
       return approval?.(action === "approve");
     if (

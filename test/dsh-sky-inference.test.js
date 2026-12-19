@@ -96,6 +96,64 @@ test("the isolated action planner sees only bounded structured text on the confi
   assert.equal(state.calls.length, 1);
 });
 
+test("only control requests choose the fastest supported effort and one approved visual frame", async () => {
+  const { state, scope, services } = host();
+  state.choice.reasoningEffort = "high";
+  const info = services.llm.resolveModelInfo;
+  services.llm.resolveModelInfo = async (...args) => ({
+    ...(await info(...args)),
+    reasoning: { efforts: [{ id: "high" }, { id: "off" }] },
+  });
+  const configs = [];
+  const prepare = services.llm.prepareCall;
+  services.llm.prepareCall = (config, ...args) => {
+    configs.push(config);
+    return prepare(config, ...args);
+  };
+  const model = await resolveModel(scope, undefined, true);
+  const windowFrame = {
+    mediaType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    width: 1,
+    height: 1,
+    at: 0,
+  };
+  const options = {
+    control: true,
+    model,
+    text: "{}",
+    frames: [windowFrame],
+    visual: true,
+  };
+  await infer(scope, options);
+  assert.equal(configs[0].reasoningEffort, "off");
+  assert.equal(configs[0].maxTokens, 512);
+  assert.match(state.calls[0].system, /point/);
+  assert.equal(state.batches[0].at(-1).mediaType, "image/png");
+  for (const patch of [
+    { visual: false },
+    { frames: [] },
+    { frames: [windowFrame, windowFrame] },
+    { frames: [{ ...windowFrame, data: "file:///private" }] },
+  ])
+    await assert.rejects(infer(scope, { ...options, ...patch }));
+  assert.equal(state.calls.length, 1);
+  await infer(scope, { model, text: "普通问答" });
+  assert.equal(configs[1].reasoningEffort, "high");
+  assert.equal(configs[1].maxTokens, 4096);
+  let checks = 0;
+  await assert.rejects(
+    infer(scope, {
+      ...options,
+      beforeSubmit: () => {
+        if (++checks === 2)
+          throw Error("authorization revoked during attachment admission");
+      },
+    }),
+  );
+  assert.equal(checks, 2);
+  assert.equal(state.calls.length, 2);
+});
 test("uses only the configured default model and supplied text history, streaming visible deltas once", async () => {
   const { scope, state } = host();
   const model = await resolveModel(scope);

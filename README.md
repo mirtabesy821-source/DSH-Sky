@@ -4,15 +4,15 @@
 
 [安装和使用](plugins/dsh-sky/README.md) · [架构与验证](docs/dsh-sky-plugin.md) · [权限与隐私](SECURITY.md#dsh-sky-native-plugin) · [MIT](LICENSE)
 
-DSH-Sky 0.7.0 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
+DSH-Sky 0.8.0 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
 
 ## 连续操作一个窗口
 
-先打开目标应用。在浮窗输入「在搜索框输入天气」，点 **电脑操作**。看到提示后，在 4 秒内切到目标窗口。核对任务和应用后点「仅允许本次任务」。回车仍用于普通问答。语音可用时，留空点「电脑操作」会开麦并转写一次，再开口即可中断任务。
+先打开目标应用。按 **Ctrl + Alt + J**，输入「向下滚动」或「在微信里搜索文件传输助手」，点 **电脑操作**。支持自动定位当前窗口、指定应用或精确标题。找不到唯一窗口时才需要手选。回车仍用于普通问答。已启用语音时，留空点「电脑操作」会转写一次，再次开口可中断任务。
 
-常规导航、滚动和符合条件的空白输入框填写可连续进行。发送、删除、支付和不明确的按钮需单独确认。单次最多 16 步、2 分钟。执行中移动鼠标、按键或切走会停止任务。已投递的动作无法撤回。
+核对应用和窗口后，选择 **仅控件**，或者在视觉模型下选择 **控件＋画面**。普通导航可连续执行。敏感步骤和视觉点位单独确认，画面变化会阻止坐标点击。任务最多 16 步、2 分钟。移动鼠标、按键或手动切换窗口可接管，已发出的动作无法撤销。
 
-此模式将任务、应用名、控件名和步骤交给 DeepSeek，可能包含私人内容并产生费用。它依赖 Windows 辅助功能控件，不提交截图。自绘界面可能无法操作。
+明确且唯一匹配的简单操作可以由 Rust 本机规划。需要模型时，DeepSeek 会收到任务、应用名、控件信息与步骤。视觉辅助还会提交当前窗口截图，可能包含隐私并在本机缓存。调用模型可能计费。
 
 ## 一边看窗口，一边说话
 

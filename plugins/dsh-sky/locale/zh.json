@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-Sky",
-    "description": "DeepSeek Harness 后台助手。按 Ctrl + Alt + J 打开浮窗或停止任务。支持窗口问答、实时音视频和授权后连续电脑操作，不写入聊天。"
+    "description": "DeepSeek Harness 后台助手。按 Ctrl + Alt + J 唤醒或停止。电脑操作支持自动选窗、本机快速操作和可选视觉辅助，不写入聊天。"
   }
 }
