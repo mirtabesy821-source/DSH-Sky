@@ -181,6 +181,25 @@ test("a stale runtime or changed transcription provider cannot inherit consent",
   }
 });
 
+test("settings explain the scope and stop controls without adding a standing permission switch", (t) => {
+  const f = setup(t);
+  f.load();
+  const text = [];
+  const inputs = [];
+  f.find((node) => {
+    if (node.type === "input") inputs.push(node.props.name);
+    if (node.type === "p") text.push(...node.children);
+  });
+  const copy = text.join("");
+  assert.match(copy, /「电脑操作」/);
+  assert.match(copy, /留空.*转写一次.*说话.*停止/);
+  assert.match(copy, /4 秒.*切到.*目标窗口/);
+  assert.match(copy, /任务文字.*控件名.*DeepSeek.*不.*窗口图片/);
+  assert.match(copy, /敏感操作.*逐次确认/);
+  assert.match(copy, /鼠标.*键盘.*停止/);
+  assert.deepEqual(inputs.sort(), Object.keys(defaults).sort());
+});
+
 test("the section closes its host before navigating to native voice and computer controls", (t) => {
   const f = setup(t);
   f.load();

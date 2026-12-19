@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 import { createVision } from "./vision.mjs";
+import { runControl } from "./control.mjs";
 import { parseLaunch, launch, checkTarget } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
 import { infer, resolveModel } from "./inference.mjs";
@@ -18,6 +19,8 @@ const states = new Set([
   "duplex",
   "sharingDuplex",
   "realtime",
+  "controlling",
+  "operating",
 ]);
 const voices = new Set(["off", "local", "cloud"]);
 export function isDesktop(p) {
@@ -53,7 +56,7 @@ function diagnostic(error) {
       : "未完成操作，请检查 Harness 服务和默认模型。";
 }
 
-export function createWake(worker, engine, vision) {
+export function createWake(worker, engine, vision, control) {
   let state = worker ? "starting" : "unsupported",
     closed = false,
     desk,
@@ -122,7 +125,7 @@ export function createWake(worker, engine, vision) {
   }
   function renew() {
     clearTimeout(lease);
-    if (job?.mode !== "send" && job)
+    if (job && !["send", "control"].includes(job.mode))
       lease = setTimeout(() => close("suspend"), 18000);
   }
   function status(task, value) {
@@ -219,6 +222,17 @@ export function createWake(worker, engine, vision) {
       if (task.busy === op) task.busy = null;
     }
   }
+  async function operate(task, text) {
+    task.ctl.signal.throwIfAborted();
+    return control({
+      text,
+      signal: task.ctl.signal,
+      confirm: (prompt) => confirm(task, prompt),
+      caption: (text) => {
+        if (job === task) palette("caption", text);
+      },
+    });
+  }
   function begin(mode, text) {
     if (job || !desk) return;
     touch();
@@ -232,9 +246,11 @@ export function createWake(worker, engine, vision) {
       count: 0,
     });
     renew();
-    if (mode === "send") {
-      void status(task, "working")
-        .then(() => ask(task, { text }))
+    if (mode === "send" || mode === "control") {
+      void status(task, mode === "control" ? "operating" : "working")
+        .then(() =>
+          mode === "control" ? operate(task, text) : ask(task, { text }),
+        )
         .then(
           (answer) => done(task, "reply", answer),
           (error) => done(task, "error", diagnostic(error)),
@@ -263,9 +279,20 @@ export function createWake(worker, engine, vision) {
     if (action === "close" || action === "stop") return close();
     if (action === "approve" || action === "decline")
       return approval?.(action === "approve");
-    if (job || !["send", "mic", "live", "chat", "realtime"].includes(action))
+    if (
+      job ||
+      ![
+        "send",
+        "mic",
+        "live",
+        "chat",
+        "realtime",
+        "control",
+        "controlMic",
+      ].includes(action)
+    )
       return;
-    if (action !== "send" && desk.voice === "off")
+    if (!["send", "control"].includes(action) && desk.voice === "off")
       return palette("error", "请检查系统设置中的语音输入。");
     begin(action, msg.text);
   }
@@ -340,7 +367,7 @@ export function createWake(worker, engine, vision) {
       const task = job;
       if (
         !task ||
-        task.mode === "send" ||
+        ["send", "control"].includes(task.mode) ||
         req.headers["x-dsh-sky-job"] !== task.id
       )
         return reply(409);
@@ -348,13 +375,51 @@ export function createWake(worker, engine, vision) {
         if (method === "status") {
           const value = req.headers["x-dsh-sky-state"];
           if (!states.has(value)) return reply(400);
-          await status(task, value);
+          if (task.mode === "controlMic") {
+            const phases = ["listening", "transcribing", "controlling"];
+            if (value !== phases[task.count]) return reply(409);
+            await status(task, value);
+            task.count++;
+          } else {
+            if (value === "controlling" || value === "operating")
+              return reply(400);
+            await status(task, value);
+          }
           return reply(200);
         }
         if (method === "stop") {
           close();
           return reply(200);
         }
+        // Only the native button can issue this job. Reserve it synchronously
+        // before reading the body so two requests cannot race to submit it.
+        if (method === "control") {
+          if (task.mode !== "controlMic" || task.count !== 3 || task.submitted)
+            return reply(409);
+          task.submitted = true;
+          const disconnect = () => {
+            if (task === job) close();
+          };
+          peer.signal.addEventListener("abort", disconnect, { once: true });
+          try {
+            const body = await readRequest(req, 4096);
+            if (task !== job || peer.signal.aborted) return reply(409);
+            if (
+              Object.keys(body).length !== 1 ||
+              typeof body.text !== "string" ||
+              !body.text.trim() ||
+              body.text.length > 500
+            )
+              return reply(400);
+            const answer = await operate(task, body.text);
+            if (task !== job || peer.signal.aborted) return reply(409);
+            return reply(200, { answer });
+          } finally {
+            peer.signal.removeEventListener("abort", disconnect);
+          }
+        }
+        if (task.mode === "controlMic" && method !== "finish")
+          return reply(400);
         // The desktop proxy can buffer HTTP replies. Pull only the unread
         // suffix for this job and turn. Late stop packets never cancel a new turn.
         if (method === "partial" || method === "interrupt") {
@@ -446,7 +511,9 @@ export function installWake(ctx) {
         () => scope.get("agentDefaultModel")?.currentSelection(),
         (id) => wake.describe(id),
       );
-      const wake = createWake(worker, engine, vision);
+      const wake = createWake(worker, engine, vision, (options) =>
+        runControl(scope, options),
+      );
       const unregister = [];
       function dispose() {
         for (const fn of unregister) fn();

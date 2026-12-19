@@ -1,0 +1,141 @@
+// Optional Windows integration check. Uses the installed MCP interpreter but
+// passes an in-memory cua object into the fixed program, never the desktop API.
+import assert from "node:assert/strict";
+import { createCuaMcp } from "../plugins/dsh-sky/cua-mcp.mjs";
+import { createCuaWindow } from "../plugins/dsh-sky/cua-window.mjs";
+import { createBackend } from "../plugins/dsh-sky/backend.mjs";
+import { runControl } from "../plugins/dsh-sky/control.mjs";
+
+const executable = process.argv[2];
+assert.ok(executable, "Pass the absolute path to DeepSeek Harness.exe");
+const target = {
+  app: "Example.exe",
+  path: "C:\\Example\\Example.exe",
+  title: "Example",
+  pid: 41,
+  tid: 13,
+  hwnd: 47n,
+  started: 1n,
+};
+function fixture() {
+  const app = { id: "C:\\Example\\Example.exe", isRunning: true };
+  const win = {
+    windowId: "demo",
+    title: "Example",
+    isOnScreen: true,
+    bounds: { x: 0, y: 0, width: 400, height: 300 },
+    getAccessibilityTree: async () =>
+      [
+        '- [1/1] Edit focused valueWritable=true "搜索" = "" patterns=["Value"] bounds=[0,0,30,20]',
+        '- [1/2] Button "发送" patterns=["Invoke"] bounds=[0,30,30,20]',
+        '- [1/3] Pane "列表" patterns=["Scroll"] bounds=[5,55,100,80]',
+      ].join("\n"),
+    listActions: async (id) => [
+      {
+        "1/1": "Value.SetValue",
+        "1/2": "Invoke.Invoke",
+        "1/3": "Scroll.ScrollVertical",
+      }[id],
+    ],
+    performAction: async (id, name, arg) => ({
+      dispatched:
+        (id === "1/1" && name === "Value.SetValue" && arg === "天气") ||
+        (id === "1/2" && name === "Invoke.Invoke" && arg === undefined) ||
+        (id === "1/3" &&
+          name === "Scroll.ScrollVertical" &&
+          arg === "SmallIncrement"),
+    }),
+  };
+  return {
+    getCapabilities: async () => ({
+      sessionLocked: false,
+      permissions: { accessibility: true },
+    }),
+    findApps: async () => [app],
+    listApps: async () => [app],
+    getApp: async () => ({
+      getWindows: async () => [win],
+      getWindow: async () => win,
+    }),
+  };
+}
+const selected = { provider: "deepseek-account", model: "fixture" };
+const services = {
+  agentDefaultModel: { currentSelection: () => selected },
+  cuaAccess: {
+    applications: async () => ({
+      persistentAvailable: true,
+      allowedApps: [],
+      blockedApps: [],
+    }),
+  },
+};
+const steps = [
+  { action: "type", node: 0, text: "天气" },
+  { action: "scroll", node: 2, lines: -1 },
+  { action: "click", node: 1 },
+  { action: "done", message: "已核对" },
+];
+const confirmations = [];
+let calls = 0;
+const life = new AbortController();
+const result = await runControl(
+  { get: (name) => services[name] },
+  {
+    text: "填写天气后滚动查看并发送",
+    signal: life.signal,
+    caption: () => {},
+    confirm: async (question) => {
+      confirmations.push(question);
+      return true;
+    },
+  },
+  {
+    desktop: () => ({ current: () => target }),
+    delay: async () => {},
+    resolve: async () => selected,
+    infer: async (_, params) => {
+      const state = JSON.parse(params.text);
+      assert.equal(state.elements.length, 3);
+      assert.equal(state.steps.length, 4 - steps.length);
+      return JSON.stringify(steps.shift());
+    },
+    backend(options) {
+      const rust = createBackend(options);
+      return {
+        ...rust,
+        request: async (req) =>
+          ["arm", "pause", "check"].includes(req.op)
+            ? { kind: "guarding" }
+            : rust.request(req),
+      };
+    },
+    window: createCuaWindow,
+    mcp({ signal, confirm, beforeRun }) {
+      // Deny every real elicitation. Simulate the single application grant
+      // independently, with no requests to native CUA, the microphone or LLM.
+      const service = createCuaMcp({
+        signal,
+        beforeRun,
+        executable,
+        confirm: async () => false,
+      });
+      return {
+        ...service,
+        async run(code, s) {
+          if (!calls++) assert.ok(await confirm("Example", "Example"));
+          const sandbox =
+            "await (async (cua) => { " + code + " })((" + fixture + ")());";
+          return service.run(sandbox, s);
+        },
+      };
+    },
+  },
+);
+assert.equal(result, "已核对");
+assert.equal(confirmations.length, 2);
+assert.match(confirmations[1], /发送/);
+assert.equal(calls, 7);
+console.log(
+  "Rust and Harness MCP passed 4 synthetic observations and 3 synthetic actions. Application approval and planner were simulated.",
+);

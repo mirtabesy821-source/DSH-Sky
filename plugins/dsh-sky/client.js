@@ -735,7 +735,7 @@ function connectWake(onAction, browser = globalThis) {
       return request(
         "POST",
         headers,
-        method === "ask" ? 155000 : 5000,
+        method === "control" ? 140000 : method === "ask" ? 155000 : 5000,
         body,
         opts.signal,
       );
@@ -1246,6 +1246,26 @@ function installPreferences(ctx, React, css, active) {
       h(
         "section",
         null,
+        h("h3", null, "电脑操作", h("span", null, "Ctrl + Alt + J 停止")),
+        h(
+          "p",
+          null,
+          "在浮窗输入任务，点「电脑操作」。留空点击会开麦，按当前设置转写一次。之后只在本机检测人声，再说话就会停止任务。",
+        ),
+        h(
+          "p",
+          null,
+          "看到选窗提示后，在 4 秒内切到目标窗口，核对应用再授权。任务文字、应用名、操作步骤及控件名和类型会发给 DeepSeek，可能计费。不发送窗口图片。",
+        ),
+        h(
+          "p",
+          { style: { marginBottom: 12 } },
+          "授权仅限本次任务，敏感操作会逐次确认。执行中移动鼠标、使用键盘或切换窗口会停止任务，已发出的操作无法撤销。",
+        ),
+      ),
+      h(
+        "section",
+        null,
         h("h3", null, "语音对话"),
         row("readOut", "朗读回复", "使用本机中文语音朗读连续对话的回复。"),
         row(
@@ -1317,7 +1337,7 @@ function installPreferences(ctx, React, css, active) {
       h(
         "p",
         null,
-        "普通问答在后台使用默认模型，不写入聊天。打开应用和单击标注都要逐次确认。关闭浮窗清除上下文，图片可能留在本机附件缓存。",
+        "普通问答在后台使用默认模型，不写入聊天。问答中打开应用、共享时单击标注仍需逐次确认。关闭浮窗会清除上下文，图片可能留在本机附件缓存。",
       ),
     );
   }
@@ -1949,6 +1969,68 @@ module.exports = { askRealtime, createRealtime };
 
 return module.exports;
 })();
+const { createControlVoice } = (() => {
+const module = {exports:{}};
+// The microphone supplies one goal. While the host acts, microphone packets
+// go only to a fresh local Rust speech detector, never to the recognizer.
+function createControlVoice({ openStreamAudio, stopPhrase }) {
+  return async function controlVoice({
+    provider,
+    signal,
+    check,
+    indicator,
+    verifyVoice,
+    capture,
+    transcribe,
+    createMedia,
+    interrupt,
+    submit,
+  }) {
+    await indicator("listening");
+    const clip = await capture(signal, provider.maxSeconds);
+    await indicator("transcribing");
+    await verifyVoice();
+    const text = await transcribe(clip, provider, signal);
+    await verifyVoice();
+    if (typeof text !== "string" || !text.trim())
+      throw Error("没有听清，请重新说出任务。");
+    if (text.length > 500) throw Error("电脑操作任务请缩短到 500 个字符以内。");
+    if (!text.isWellFormed() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text))
+      throw Error("语音任务包含控制字符，请重新说明。");
+    if (stopPhrase(text)) return "已停止。";
+
+    const media = await createMedia();
+    let stream;
+    try {
+      await indicator("controlling");
+      stream = await openStreamAudio({
+        signal,
+        onAudio(frame) {
+          if (signal.aborted) return;
+          check();
+          if (media.detect(frame, false) === 1) interrupt();
+        },
+        onError: interrupt,
+      });
+      await verifyVoice();
+      const result = await submit(text.trim());
+      check();
+      if (typeof result?.answer !== "string" || !result.answer.trim())
+        throw Error("电脑操作没有返回结果，请检查目标应用。");
+      return result.answer;
+    } finally {
+      try {
+        await stream?.close();
+      } finally {
+        media.close();
+      }
+    }
+  };
+}
+module.exports = { createControlVoice };
+
+return module.exports;
+})();
 const { createMedia } = (() => {
 const module = {exports:{}};
 // A new Wasm instance for each share. This runs entirely inside the DSH
@@ -2013,6 +2095,7 @@ return module.exports;
 })();
 const wasm = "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";
 const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase,possibleEcho,readReply});
+const controlVoice=createControlVoice({openStreamAudio,stopPhrase});
 const { makePlugin } = (() => {
 const module = {exports:{}};
 // No chat controller or chat state. One renderer supplies the microphone,
@@ -2028,6 +2111,7 @@ function makePlugin(
     openView,
     installPreferences,
     createMedia,
+    controlVoice,
     realtime,
     askRealtime,
   },
@@ -2038,7 +2122,9 @@ function makePlugin(
     const speech = createSpeech(ctx);
     const capture = (signal, maxSeconds, onVoice, duplex) =>
       captureVoice({ signal, maxSeconds, handsFree: true, onVoice, duplex });
+    const controlJobs = new Set();
     let current,
+      paletteId,
       provider,
       runtimeId,
       lookup,
@@ -2052,14 +2138,26 @@ function makePlugin(
         current?.abort();
         current = null;
         lookup?.abort();
+        paletteId = undefined;
+        controlJobs.clear();
         if (event.action === "open") void ready(event);
         return;
       }
-      if (
-        ["mic", "live", "chat", "realtime"].includes(event.action) &&
-        !current
-      )
-        void run(event);
+      if (current) return;
+      if (event.action === "controlMic") {
+        // Only a fresh job for a palette with a known speech service may start capture.
+        if (
+          !paletteId ||
+          event.id !== paletteId ||
+          typeof event.job !== "string" ||
+          !event.job ||
+          controlJobs.has(event.job)
+        )
+          return;
+        controlJobs.add(event.job);
+      } else if (!["mic", "live", "chat", "realtime"].includes(event.action))
+        return;
+      void run(event);
     });
     function same(a, b) {
       return (
@@ -2085,6 +2183,7 @@ function makePlugin(
         runtimeId = event.id;
       }
       provider = next;
+      paletteId = provider && event.id;
       const prefs = preferences.getSnapshot();
       try {
         await wake.post("ready", event, {
@@ -2108,13 +2207,27 @@ function makePlugin(
         signal = ctl.signal;
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
+      const control = event.action === "controlMic";
       const visual = continuous || event.action === "chat";
       let view,
         media,
         expiry,
+        unsubscribe,
         draft = "",
         last = "",
-        problem;
+        problem,
+        stopping = false;
+      const interrupt = () => {
+        if (stopping || signal.aborted) return;
+        stopping = true;
+        // Dispatch the independent stop request before aborting a held POST.
+        void wake
+          .post("stop", event)
+          .catch(() =>
+            console.warn("DSH-Sky: could not confirm the control stop."),
+          );
+        ctl.abort();
+      };
       const cancel = (message) => {
         if (!signal.aborted) {
           problem = message;
@@ -2128,7 +2241,8 @@ function makePlugin(
             "请将 Harness 切到前台，或在 DSH-Sky 设置里开启「跨应用继续听」。",
           );
       };
-      const blur = () => cancel("主窗口已失去焦点，收音已停止。");
+      const blur = () =>
+        control ? interrupt() : cancel("主窗口已失去焦点，收音已停止。");
       const indicator = async (phase) => {
         check();
         const duplex =
@@ -2175,15 +2289,23 @@ function makePlugin(
           return result.answer;
         },
       };
-      let result;
-      try {
+      async function verifyVoice() {
         check();
-        if (!prefs.background) globalThis.addEventListener("blur", blur);
         if (!same(provider, await speech.voice(signal))) {
           preferences.resetQuick();
           throw Error("转写设置已改变，请重新打开浮窗。");
         }
         check();
+      }
+      let result;
+      try {
+        check();
+        if (!prefs.background) globalThis.addEventListener("blur", blur);
+        else if (control)
+          unsubscribe = preferences.subscribe(() => {
+            if (!preferences.getSnapshot().background) interrupt();
+          });
+        await verifyVoice();
         if (continuous) {
           if (provider.cloud && provider.id !== "deepseek-asr")
             throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
@@ -2218,6 +2340,20 @@ function makePlugin(
             throw Error("转写设置已改变，请重新确认。");
           check();
           await realtime({ ...options, view, media, provider });
+        } else if (control) {
+          last = await controlVoice({
+            signal,
+            check,
+            indicator,
+            verifyVoice,
+            capture,
+            provider,
+            createMedia,
+            interrupt,
+            transcribe: speech.transcribe,
+            submit: (text) =>
+              wake.post("control", event, { data: { text }, signal }),
+          });
         } else if (event.action === "mic") {
           await indicator("listening");
           const clip = await capture(signal, provider.maxSeconds);
@@ -2260,12 +2396,13 @@ function makePlugin(
         }
       } finally {
         clearTimeout(expiry);
+        unsubscribe?.();
         if (!prefs.background) globalThis.removeEventListener("blur", blur);
         view?.close();
         media?.close();
         ctl.abort();
         if (current === ctl) current = null;
-        if (!closed) {
+        if (!closed && !stopping) {
           try {
             await wake.post(result ? "finish" : "stop", event, {
               data: result,
@@ -2334,6 +2471,6 @@ module.exports = { makePlugin };
 
 return module.exports;
 })();
-return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3 {\n  flex-wrap: wrap;\n}\n.dsh-sky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.dsh-sky-pref-links span[data-cloud=\"true\"],\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.dsh-sky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.dsh-sky-pref-row + .dsh-sky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .dsh-sky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input::after {\n    display: none;\n  }\n}\n");
+return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3 {\n  flex-wrap: wrap;\n}\n.dsh-sky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.dsh-sky-pref-links span[data-cloud=\"true\"],\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.dsh-sky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.dsh-sky-pref-row + .dsh-sky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .dsh-sky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input::after {\n    display: none;\n  }\n}\n");
 }
 });

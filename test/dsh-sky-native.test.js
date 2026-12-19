@@ -179,6 +179,8 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
     "choosing",
     "sharing",
     "seeing",
+    "controlling",
+    "operating",
     "duplex",
     "sharingDuplex",
     "listening",
@@ -208,7 +210,7 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
     labels.add(bar.text);
     assert.deepEqual(events.at(-1), { type: "shown", value });
   }
-  assert.equal(labels.size, 10);
+  assert.equal(labels.size, 12);
   deliver([0x201, 0, 7]);
   assert.deepEqual(events.at(-1), { type: "wake" });
   post({ type: "status", value: "idle" });
@@ -358,6 +360,22 @@ test("realtime captions preserve the window and microphone warning, click stop a
   post({ type: "dispose" });
 });
 
+test("on a narrow 300% DPI desktop, a control caption fits without disabling stop", (t) => {
+  const { events, bar, post, deliver } = desktop(t, {
+    GetDpiForWindow: () => 288,
+  });
+  const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
+  post({ type: "palette", id, value: "open", voice: "local" });
+  post({ type: "status", value: "controlling" });
+  post({ type: "palette", id, value: "caption", text: "请切到目标应用" });
+  assert.deepEqual(events.at(-1), { type: "shown", value: "controlling" });
+  assert.ok(bar.drawn.includes("请切到目标应用"));
+  assert.ok(bar.x >= 0 && bar.x + bar.width <= 1200);
+  deliver([0x201, 0, 7]);
+  assert.deepEqual(events.at(-1), { type: "wake" });
+  post({ type: "dispose" });
+});
+
 test("the hotkey toggles just the native palette, and captions share the single live status layer", (t) => {
   const { events, bar, post, deliver } = desktop(t);
   const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
@@ -377,7 +395,12 @@ test("the hotkey toggles just the native palette, and captions share the single 
   assert.ok(bar.drawn.includes("这是一个简短答复"));
   assert.ok(!bar.text.includes("简短"));
   assert.equal(bar.windows.size, 0);
+  post({ type: "status", value: "controlling" });
+  palette("caption", "正在定位目标窗口");
+  assert.match(bar.text, /电脑操作 · 正在听|Control \+ Mic/);
+  assert.ok(bar.drawn.includes("正在定位目标窗口"));
   palette("confirm", "仅打开测试应用？");
+  assert.match(bar.text, /电脑操作 · 正在听|Control \+ Mic/);
   assert.equal(bar.height, short);
   assert.equal(bar.windows.size, 1);
   deliver([0x201, 0, 7]);

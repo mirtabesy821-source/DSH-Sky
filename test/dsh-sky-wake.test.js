@@ -4,7 +4,7 @@ const { EventEmitter } = require("node:events");
 const { createWake, isDesktop } = require("../plugins/dsh-sky/wake.mjs");
 const { connectWake } = require("../plugins/dsh-sky/src/wake.js");
 
-function fixture(ask = async ({ text }) => text) {
+function fixture(ask = async ({ text }) => text, control) {
   const worker = new EventEmitter();
   const sent = [];
   let cleared = 0;
@@ -24,6 +24,7 @@ function fixture(ask = async ({ text }) => text) {
         return null;
       },
     },
+    control,
   );
   function fetch(
     path,
@@ -95,8 +96,8 @@ test("never install global shortcuts for a CLI, test or another app", () => {
     assert.equal(isDesktop({ ...p, ...patch }), false);
 });
 
-function start(t, ask) {
-  const f = fixture(ask);
+function start(t, ask, control) {
+  const f = fixture(ask, control);
   t.after(() => f.host.dispose());
   f.emit("ready");
   return f;
@@ -106,6 +107,111 @@ function connect(t, f, events) {
   t.after(() => channel.dispose());
   return channel;
 }
+async function openControl(t, control, voice = "local") {
+  const events = [],
+    f = start(t, undefined, control),
+    channel = connect(t, f, events);
+  await flush();
+  f.emit("wake");
+  await flush();
+  const open = events.at(-1);
+  await channel.post("ready", open, { voice, quick: "0" });
+  return {
+    f,
+    channel,
+    events,
+    action: (action, text) => f.emit("action", { id: open.id, action, text }),
+  };
+}
+test("typed native control is independent of speech and the ordinary ask route", async (t) => {
+  const calls = [];
+  const { f, channel, events, action } = await openControl(
+    t,
+    async ({ text, confirm, caption }) => {
+      calls.push(text);
+      caption("准备中");
+      return (await confirm("操作？")) ? "完成" : "取消";
+    },
+    "off",
+  );
+  action("send", "问题");
+  await flush();
+  assert.equal(f.sent.at(-1).text, "问题");
+  assert.equal(calls.length, 0);
+  action("control", "查看下一页");
+  await flush();
+  assert.deepEqual(calls, ["查看下一页"]);
+  assert.equal(events.length, 1);
+  assert.equal(f.sent.at(-1).value, "confirm");
+  await assert.rejects(channel.post("approve", events[0]));
+  action("approve");
+  await flush();
+  assert.equal(f.sent.at(-1).text, "完成");
+});
+test("only a live native voice control job with an acknowledged listening indicator can submit one goal", async (t) => {
+  const calls = [];
+  const { channel, events, action } = await openControl(t, async ({ text }) => {
+    calls.push(text);
+    return "完成";
+  });
+  const submit = (event, data = { text: "目标" }) =>
+    channel.post("control", event, { data });
+  await assert.rejects(submit(events.at(-1)));
+  action("mic");
+  await flush();
+  await assert.rejects(submit(events.at(-1)));
+  await assert.rejects(
+    channel.post("status", events.at(-1), { state: "controlling" }),
+  );
+  await channel.post("finish", events.at(-1), {
+    data: { kind: "draft", text: "试试" },
+  });
+  action("controlMic");
+  await flush();
+  const job = events.at(-1);
+  assert.equal(job.action, "controlMic");
+  await assert.rejects(submit(job));
+  for (const state of ["listening", "transcribing", "controlling"])
+    await channel.post("status", job, { state });
+  await assert.rejects(
+    channel.post("ask", job, { data: { text: "打开微信" } }),
+  );
+  await assert.rejects(submit({ ...job, job: "other" }));
+  const answers = await Promise.allSettled([submit(job), submit(job)]);
+  assert.equal(answers.filter((r) => r.value?.answer === "完成").length, 1);
+  await assert.rejects(submit(job));
+  await channel.post("finish", job, { data: { kind: "reply", text: "完成" } });
+  await assert.rejects(submit(job));
+  assert.deepEqual(calls, ["目标"]);
+});
+test("disconnect during a voice task revokes it, including pending approval", async (t) => {
+  let hostSignal;
+  const { channel, events, action, f } = await openControl(
+    t,
+    async ({ signal, confirm }) => {
+      hostSignal = signal;
+      await confirm("允许？");
+      return "迟到";
+    },
+  );
+  action("controlMic");
+  await flush();
+  const job = events.at(-1);
+  for (const state of ["listening", "transcribing", "controlling"])
+    await channel.post("status", job, { state });
+  const ctl = new AbortController();
+  const pending = channel.post("control", job, {
+    signal: ctl.signal,
+    data: { text: "目标" },
+  });
+  await flush();
+  assert.ok(hostSignal && !hostSignal.aborted);
+  ctl.abort();
+  await assert.rejects(pending);
+  await flush();
+  assert.equal(hostSignal.aborted, true);
+  assert.equal(f.sent.at(-1).value, "close");
+});
 test("opening from the OS requests only the palette, no focus or chat interface", async (t) => {
   const f = start(t),
     events = [];

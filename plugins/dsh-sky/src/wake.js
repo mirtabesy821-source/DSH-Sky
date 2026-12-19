@@ -74,7 +74,7 @@ function connectWake(onAction, browser = globalThis) {
       return request(
         "POST",
         headers,
-        method === "ask" ? 155000 : 5000,
+        method === "control" ? 140000 : method === "ask" ? 155000 : 5000,
         body,
         opts.signal,
       );

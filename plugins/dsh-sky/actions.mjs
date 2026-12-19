@@ -58,6 +58,16 @@ function byName(name) {
   );
 }
 
+// Only match an already running window. Never launch from a model response.
+export function matchesApplication(name, file) {
+  const app = byName(name);
+  if (app) return app.files.includes(file.toLowerCase());
+  return (
+    normalize(file.replace(/\.exe$/i, "")) ===
+    normalize(name.replace(/\.exe$/i, ""))
+  );
+}
+
 // Callers pass only explicit user input here. No generated reply, screen
 // content, command-line argument, path or URL is a valid activation source.
 export function parseLaunch(text) {

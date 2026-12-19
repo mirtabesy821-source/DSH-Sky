@@ -155,15 +155,16 @@ function processInfo(win, pid) {
       !win.QueryFullProcessImageNameW(handle, 0, image, size)
     )
       throw Error(unavailable);
-    const app = path.win32.basename(image.toString("utf16le", 0, size[0] * 2));
+    const executable = image.toString("utf16le", 0, size[0] * 2);
+    const app = path.win32.basename(executable);
     if (!readable(app, 128) || blockedApp.test(app)) throw Error(unavailable);
-    return { app, started: created.readBigUInt64LE() };
+    return { app, executable, started: created.readBigUInt64LE() };
   } finally {
     if (!win.CloseHandle(handle)) throw Error(unavailable);
   }
 }
 
-function foreground(win, expected) {
+function foreground(win, expected, control = false) {
   if (!win.inputActive()) throw Error(locked);
   const hwnd = BigInt(win.GetForegroundWindow());
   if (expected && hwnd !== expected.hwnd) throw Error(changed);
@@ -191,7 +192,7 @@ function foreground(win, expected) {
     cloaked[0] !== 0
   )
     throw Error(unavailable);
-  const { app, started } = processInfo(win, pid);
+  const { app, started, executable } = processInfo(win, pid);
   const buf = Buffer.alloc(520);
   const klass = buf.toString(
     "utf16le",
@@ -224,6 +225,7 @@ function foreground(win, expected) {
     hwnd,
     pid,
     tid,
+    ...(control ? { path: executable } : {}),
     app,
     started,
     klass,
@@ -240,6 +242,29 @@ function foreground(win, expected) {
   )
     throw Error(changed);
   return target;
+}
+// No screen capture here. Keep the executable path in the host process and
+// bind a returning application to its original Win32 process and window.
+export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
+  return {
+    current: () => physical(win, () => foreground(win, undefined, true)),
+    activate(target) {
+      if (!win.inputActive()) throw Error(locked);
+      const owner = [0];
+      if (
+        win.GetWindowThreadProcessId(target.hwnd, owner) !== target.tid ||
+        owner[0] !== target.pid
+      )
+        throw Error(changed);
+      const process = processInfo(win, target.pid);
+      if (
+        process.started !== target.started ||
+        process.executable !== target.path
+      )
+        throw Error(changed);
+      return !!win.SetForegroundWindow(target.hwnd);
+    },
+  };
 }
 const matches = (selected, target) =>
   Object.keys(selected).every((key) => selected[key] === target?.[key]);

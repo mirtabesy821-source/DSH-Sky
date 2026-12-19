@@ -84,6 +84,18 @@ function host() {
   return { scope, state, services };
 }
 
+test("the isolated action planner sees only bounded structured text on the configured DeepSeek route", async () => {
+  const { scope, state } = host();
+  const model = await resolveModel(scope);
+  await infer(scope, { model, control: true, text: "x".repeat(4400) });
+  assert.match(state.calls[0].system, /scrollable/);
+  assert.equal(state.batches.length, 0);
+  await assert.rejects(
+    infer(scope, { model, control: true, frames: [frame], text: "x" }),
+  );
+  assert.equal(state.calls.length, 1);
+});
+
 test("uses only the configured default model and supplied text history, streaming visible deltas once", async () => {
   const { scope, state } = host();
   const model = await resolveModel(scope);

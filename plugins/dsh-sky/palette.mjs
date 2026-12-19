@@ -4,6 +4,9 @@ const layerStyle = 0x08080088; // NOACTIVATE | LAYERED | TOOLWINDOW | TOPMOST
 const toolStyle = 0x88; // only the edit may take focus on a direct click
 const showInactive = 0x50;
 const width = 464;
+export function fitWidth(area) {
+  return (area.readInt32LE(8) - area.readInt32LE() - 8) / width;
+}
 const requestId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const voiceLabels = {
   off: "语音未就绪",
@@ -162,6 +165,7 @@ const controls = [
   ["mic", "语音输入"],
   ["live", "连续对话"],
   ["chat", "边看边聊"],
+  ["control", "电脑操作"],
 ];
 const controlGap = 8;
 const controlWidth =
@@ -291,10 +295,15 @@ function paletteImage(win, scale, voice, reading, isError) {
     label("执行", 372, 50, 73, 35, 0xffffff, 14, true, true);
     controls.forEach(([action, name], i) => {
       const left = controlLeft(i);
-      const x = left + (controlWidth - 104) / 2;
-      rounded(left, 100, controlWidth, 32, 10, background);
-      const ink = ready ? 0xe2efff : 0x8399b9;
-      const highlight = ready ? (action === "chat" ? 0x98e5d7 : 0x76dcff) : ink;
+      const x = left + (controlWidth - 118) / 2;
+      const enabled = ready || action === "control";
+      rounded(left, 100, controlWidth, 32, 10, enabled ? 0x253c61 : 0x1b2d4c);
+      const ink = enabled ? 0xe2efff : 0x8399b9;
+      const highlight = enabled
+        ? action === "chat"
+          ? 0x98e5d7
+          : 0x76dcff
+        : ink;
       if (action === "mic") {
         rounded(x + 18, 108, 8, 11, 4, highlight);
         rounded(x + 15, 113, 14, 9, 4, highlight);
@@ -305,13 +314,18 @@ function paletteImage(win, scale, voice, reading, isError) {
         [6, 12, 17, 8].forEach((n, j) =>
           rounded(x + 14 + j * 4, 116 - n / 2, 2.6, n, 1.3, highlight),
         );
-      } else {
+      } else if (action === "chat") {
         rounded(x + 13, 109, 18, 13, 3, highlight);
         rounded(x + 15, 111, 14, 9, 1, background);
         for (let j = 0; j < 3; j++)
           rounded(x + 17 + 4 * j, 114, 2, 3, 1, highlight);
+      } else {
+        rounded(x + 13, 108, 18, 13, 3, highlight);
+        rounded(x + 15, 110, 14, 9, 1, 0x253c61);
+        rounded(x + 21, 120, 2, 4, 1, highlight);
+        rounded(x + 16, 123, 12, 2, 1, highlight);
       }
-      label(name, x + 34, 100, 66, 32, ink, 14);
+      label(name, x + 37, 100, 66, 32, ink, 14);
     });
     if (!reading) return;
     const { index, pages, lines, rows, footer } = reading;
@@ -352,8 +366,9 @@ function paletteImage(win, scale, voice, reading, isError) {
   });
 }
 
+const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
 function confirmationImage(win, scale, lines) {
-  const y = 69 + 23 * (lines.length - 1);
+  const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
     label("DSH-Sky   /   本机操作确认", 19, 6, 280, 27, 0xffce91, 14, true);
     label("Ctrl+Alt+J 取消", 317, 6, 132, 27, 0xa9c4e9, 13, false, true);
@@ -361,7 +376,17 @@ function confirmationImage(win, scale, lines) {
     rounded(14, y, 212, 35, 11, 0xe1edff);
     label("取消", 14, y, 212, 35, 0x12213d, 14, true, true);
     rounded(236, y, 214, 35, 11, 0x304867);
-    label("仅允许这一次", 236, y, 214, 35, 0xffd5a0, 14, true, true);
+    label(
+      lines[0].startsWith("授权「") ? "仅允许本次任务" : "仅允许这一次",
+      236,
+      y,
+      214,
+      35,
+      0xffd5a0,
+      14,
+      true,
+      true,
+    );
   });
 }
 
@@ -369,6 +394,7 @@ export function createPalette(win, post) {
   let id, surface, field, editFont, scale;
   let confirm, reading;
   let voice = "off",
+    cueVisible = false,
     pressed,
     note = "",
     isError = false;
@@ -406,11 +432,13 @@ export function createPalette(win, post) {
       !win.SystemParametersInfoW(0x30, 0, area, 0)
     )
       throw Error("Desktop work area unavailable.");
+    const h = area.readInt32LE(12) - area.readInt32LE(4);
+    // Keep the stop indicator at its native size above any scaled prompt.
+    const gap = confirm ? Math.round(58 * scale) : 0;
+    const required = confirm ? confirmationTop(confirm) + 49 : 218;
+    scale = Math.min(scale, fitWidth(area), (h - gap - 2) / required);
+    if (scale < 0.75) throw Error("Insufficient room for the palette.");
     if (!confirm) {
-      const w = area.readInt32LE(8) - area.readInt32LE();
-      const h = area.readInt32LE(12) - area.readInt32LE(4);
-      scale = Math.min(scale, (w - 8) / width, (h - 2) / 218);
-      if (scale < 0.75) throw Error("Insufficient room for the palette.");
       if (note) {
         const rows = Math.max(
           1,
@@ -442,7 +470,7 @@ export function createPalette(win, post) {
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
     );
-    const top = area.readInt32LE(4) + px(confirm ? 58 : 10);
+    const top = area.readInt32LE(4) + (confirm ? gap : px(10));
     if (left < area.readInt32LE() || top + image.height > area.readInt32LE(12))
       throw Error("Insufficient room for the palette.");
     drawLayer(win, surface, { ...image, left, top });
@@ -477,8 +505,15 @@ export function createPalette(win, post) {
       );
       if (!field) throw Error("Could not create a text input.");
       win.SendMessageW(field, 0xc5, 2000, 0); // EM_SETLIMITTEXT
-      win.SetCue(field, 0x1501, 0, "输入指令，按 Enter 执行");
     }
+    cueVisible = !!win.SetCue(
+      field,
+      0x1501,
+      1,
+      voice === "off"
+        ? "输入任务，点电脑操作或按回车问答"
+        : "输入任务点电脑操作，留空点它会开麦",
+    );
     const previous = editFont;
     editFont = font(win, px(16));
     win.SendMessageW(field, 0x30, editFont, 1); // WM_SETFONT
@@ -521,12 +556,18 @@ export function createPalette(win, post) {
     }
     if (
       typeof message.voice === "string" &&
-      Object.hasOwn(voiceLabels, message.voice)
-    )
+      Object.hasOwn(voiceLabels, message.voice) &&
+      voice !== message.voice
+    ) {
+      // A pending click must not gain voice capability half-way through.
+      pressed = undefined;
       voice = message.voice;
+    }
     if (message.value === "ready" && !field) return;
     if (!["open", "ready", "reply", "error", "draft"].includes(message.value))
       return;
+    // A failing task may end while the application permission prompt is up.
+    if (confirm) hide();
     if (message.value === "reply" || message.value === "error") {
       note = plainText(message.text);
       reading = pressed = undefined;
@@ -575,21 +616,43 @@ export function createPalette(win, post) {
       render();
       return;
     }
-    if (!field || (voice === "off" && action !== "send")) return;
+    const acceptsText = action === "send" || action === "control";
+    if (!field || (voice === "off" && !acceptsText)) return;
     const buffer = Buffer.alloc(4004);
     const n = win.GetWindowTextW(field, buffer, 2002);
     const text = buffer.toString("utf16le", 0, n * 2).trim();
     if (!text && action === "send") return;
+    if (action === "control" && text.length > 500) {
+      note = "电脑操作任务请缩短到 500 个字符以内。";
+      isError = true;
+      render();
+      return;
+    }
+    if (!text && action === "control") {
+      // A failed text read also returns zero. Check WM_GETTEXTLENGTH on
+      // our own edit and require an explicit, visible voice prompt.
+      if (
+        n ||
+        voice === "off" ||
+        !cueVisible ||
+        Number(win.SendMessageW(field, 0xe, 0, 0)) !== 0
+      ) {
+        note = "请输入任务，再点电脑操作。";
+        isError = true;
+        render();
+        return;
+      }
+      action = "controlMic";
+    }
     if (
-      (text && action !== "send") ||
+      (text && !acceptsText) ||
       text.length > 2000 ||
       !text.isWellFormed() ||
-      /[\p{Cc}\p{Cf}]/u.test(text)
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
     ) {
-      note =
-        action === "send"
-          ? "请移除特殊控制字符后重试"
-          : "请先执行或清空输入框中的草稿";
+      note = acceptsText
+        ? "请移除特殊控制字符后重试"
+        : "请先执行或清空输入框中的草稿";
       isError = true;
       render();
       return;
@@ -599,7 +662,7 @@ export function createPalette(win, post) {
   }
   function hit(x, y) {
     if (confirm) {
-      const top = 69 + 23 * (confirm.length - 1);
+      const top = confirmationTop(confirm);
       if (y < top || y >= top + 35) return;
       if (x >= 14 && x < 226) return "decline";
       if (x >= 236 && x < 450) return "approve";
@@ -645,7 +708,7 @@ export function createPalette(win, post) {
         msg.readInt16LE(24) / scale,
         msg.readInt16LE(26) / scale,
       );
-      if (action === "approve") {
+      if (action === "approve" || action === "control") {
         // Query the origin of this particular queued pointer event. Reject
         // posted or injected input and unknown sources on either edge.
         const source = new Uint32Array(2);
@@ -654,7 +717,8 @@ export function createPalette(win, post) {
           source[1] !== 1 ||
           ![2, 4, 8, 16].includes(source[0])
         ) {
-          act("decline");
+          pressed = undefined;
+          if (action === "approve") act("decline");
           return true;
         }
       }

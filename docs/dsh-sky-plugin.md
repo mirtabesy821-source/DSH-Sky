@@ -1,23 +1,24 @@
-# 开发与验证 DSH-Sky 0.6.0
+# 开发与验证 DSH-Sky 0.7.0
 
 Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
 ## 从源码构建
 
-准备 Node.js 24 和 PowerShell，在仓库根目录执行以下命令。
+准备 Node.js 24、PowerShell、Rust 1.89、Cargo 和 Windows x64 链接工具。原生后台使用 `backend/Cargo.lock` 锁定的依赖，首次构建需准备相应的 Cargo 缓存或允许 Cargo 获取依赖。请在仓库根目录执行以下命令。
 
 ```powershell
+./scripts/build-dsh-sky-backend.ps1
 node scripts/build-dsh-sky.js
 node scripts/test-dsh-sky.js
 ./scripts/package-dsh-sky.ps1
-$file = './dist/DSH-Sky-Harness-0.6.0.zip'
+$file = './dist/DSH-Sky-Harness-0.7.0.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'
 }
 ```
 
-构建脚本把 `plugins/dsh-sky/src/` 打成自包含的 `client.js`。测试入口先核对生成物，再运行所有 `test/dsh-sky-*.test.js`。打包脚本逐一校验文件和哈希值，只包含明确列出的文件。按[安装说明](../plugins/dsh-sky/README.md)载入解压后包含清单的目录。升级前请完全退出桌面版。回退时先卸载当前插件，再安装保留的 0.5.0 包。
+原生后台输出到 `plugins/dsh-sky/dsh-sky.exe`。客户端脚本将 `src/` 和 `media.wasm` 打成自包含的 `client.js`。测试入口核对客户端，再运行 `test/dsh-sky-*.test.js`。按[安装说明](../plugins/dsh-sky/README.md)载入解压后包含清单和原生后台的目录。升级前完全退出桌面版并保留旧包，回退时卸载当前插件后重新安装旧包。
 
 ## 架构
 
@@ -25,7 +26,10 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 | --- | --- |
 | `index.mjs`、`wake.mjs` | 在桌面宿主内注册已鉴权的后台路由，持有交互状态、取消信号和原生确认。检测锁屏、关闭和超时。 |
 | `native.mjs`、`palette.mjs` | 独立工作线程处理全局键、原生编辑框、字幕、分页和无焦点确认框。只注册一个系统热键。 |
-| `engine.mjs`、`actions.mjs` | 对直接指令做本机匹配。打开应用前检查允许的名称、安装信息和拒绝策略。模型、屏幕文字和历史不能触发执行。 |
+| `engine.mjs`、`actions.mjs` | 普通问答中匹配显式启动指令，核验安装信息并逐次确认。电脑操作也要检查应用拒绝策略。 |
+| `control.mjs`、`backend.mjs` | 选取前台窗口、绑定模型、协调任务和原生审批。每个任务启动一个 Rust 子进程，通过标准输入输出传输 JSON。 |
+| `backend/src/main.rs`、`task.rs` | 监测用户接管和超时，校验模型提出的步骤、目标和审批状态。 |
+| `cua-mcp.mjs`、`cua-window.mjs` | 启动 Harness 自带的 CUA MCP，读取辅助功能树，通过固定适配代码操作已核对的控件。 |
 | `inference.mjs` | 直接使用默认模型和 LLM 服务流式推理，最多保留 6 轮文字。禁用工具。模型变更或上下文关闭时放弃迟到结果。 |
 | `vision.mjs`、`view-worker.mjs` | 校验活动任务、时限、窗口和帧序号，串行处理取帧与操作。只承认后台从模型回复提取的位置。 |
 | `capture.mjs`、`overlay.mjs`、`pointer.mjs` | 采样确认过的前台窗口，绘制临时高亮。点击前重新核对画面和窗口身份，向目标窗口投递一对鼠标消息。 |
@@ -35,9 +39,21 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 
 浮窗和输入栏按钮都不会访问聊天控制器。文字指令直接由宿主处理。渲染器通过 `/dsh-sky/v4/wake` 接收事件并交付语音转写，`/dsh-sky/v4/view` 只为已批准的活动任务传输画面。客户端重新连接时不重放开麦事件。关闭浮窗会清除短期文字上下文，图片可能通过 Harness 附件服务落盘。拒绝策略查询失败时停止本机操作。
 
-## 实时音视频与 Rust 构建
+如需检查本机安装的 MCP，可运行 `node scripts/smoke-dsh-sky-mcp.mjs "D:\DeepSeek Harness\DeepSeek Harness.exe"`，将路径改为本机安装位置。脚本使用真实 Rust 进程和 MCP 解释器，传入内存中的模拟窗口和计划，拒绝真实授权请求。检查四次观察、三次模拟操作和两次模拟确认，不连接模型或麦克风。
 
-插件继续通过 JavaScript 连接 DSH 和 Win32。Rust 负责语音活动检测和画面变化评分。每次共享独立实例化一次无外部导入的 WebAssembly，结束后释放。发布包内含 `media.rs`、`media.wasm` 和已内嵌该模块的客户端，用户无需 Rust。修改 Rust 代码时使用 rustc 1.89.0 和 wasm32-unknown-unknown 标准库，不需要第三方 crate。
+## 电脑操作的执行边界
+
+1. 浮窗「电脑操作」按钮发出 `control` 或 `controlMic`。回车走普通问答。只有原生语音任务依次确认 `listening`、`transcribing`、`controlling` 后，渲染器才能提交一次转写。控制指令最多 500 个 UTF-16 码元。语音只转写首次录音，随后 `src/control-voice.js` 使用本机 Rust 语音检测，再开口、设备失联或收音权限收紧时请求停止。
+2. 用户在倒计时的 4 秒内选定前台窗口。宿主检查应用拒绝设置、窗口身份和默认 DeepSeek 模型。每个任务使用独立的临时 CUA 配置，应用访问仅在原生确认后授予本次会话。系统输入请求和未知授权问题会被拒绝。只能切换到任务中点名的应用，新应用需重新选窗并授权。
+3. 适配器从辅助功能树筛选最多 100 个控件。模型收到任务、应用名、已执行步骤和带序号的控件名称、类型及状态。窗口图片、控件值和原生句柄不进入这条模型请求。控件名称仍可能包含隐私，敏感字段过滤无法涵盖所有应用。CUA 会在退出时清理临时目录，异常退出可能有残留。
+4. Rust 每步只接受一项结构化建议。宿主重新核对窗口和控件后，可点击、滚动或向已聚焦、可写且为空的编辑框写值。常规导航和符合条件的指令原文填写可连续执行。对敏感或无法归类为导航的点击、额外文本等逐次确认。拒绝、无法核对或控件不支持时停止。模型不能传入代码、坐标或按键。每一步都要重新观察，最多 16 步、120 秒。
+5. 执行期间 Rust 检查前台窗口和系统最后输入时间，无需记录按键内容。空闲等待时每 16 毫秒检查一次。选窗和人工审批期间暂停这项检查。检测到接管、锁屏或用户停止时中断任务，已投递的操作无法撤回。计时参数不代表实测停止延迟。
+
+「边看边聊」沿用共享窗口和标注单击流程，每次单击都需确认。「实时音视频」只读。两者都不会把语音提问、画面文字或模型标注当作电脑操作任务。
+
+## 实时音视频与 Rust 媒体模块
+
+实时音视频与语音控制各自实例化无外部导入的 WebAssembly，结束时释放。使用成品插件无需 Rust。修改 `media.rs` 时，使用 rustc 1.89.0 和 `wasm32-unknown-unknown` 标准库单独重建媒体模块，此模块无需第三方 crate。
 
 ```powershell
 ./scripts/build-dsh-sky-media.ps1
@@ -59,5 +75,6 @@ node scripts/test-dsh-sky.js
 3. 试用「打开记事本」并取消。确认没有调用模型、启动程序或写入聊天。需要验证实际执行时，使用专门的空白测试应用并单独允许一次。
 4. 经使用者同意后才进行真实语音和模型测试。核对转写方式、草稿、连续对话、朗读打断和锁屏停止。单独记录转写和推理的成功率及延迟。
 5. 使用不含个人信息的窗口验证共享。测试拒绝、画面变化、切换应用、模型改变和过期标注。即使当次已授权，发生改变时也不应投递点击。
+6. 用隔离窗口分别验证电脑操作的任务授权、连续导航、敏感步骤取消、手动接管和超时。语音测试记录首次转写次数，确认随后说话触发停止，后续音频没有上传。检查任务退出后 Rust 和 CUA 子进程已结束。单独记录实际使用的 Harness 版本与模型，勿将模拟测试计为真人实测。
 
 实时音视频可在推理期间插话，但画面和转写有时间间隙。请区分隔离验证和真人实测。反馈问题时提供系统版本、插件版本、模式与匿名复现步骤，勿粘贴私人日志。

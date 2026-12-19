@@ -34,8 +34,12 @@ function harness(overrides = {}) {
       return 1;
     },
     GetDpiForWindow: () => 96,
-    SendMessageW: () => 1,
-    SetCue: () => 1,
+    SendMessageW: (hwnd, msg) =>
+      msg === 0xe ? windows.get(hwnd).text.length : 1,
+    SetCue(hwnd, _, whileFocused, text) {
+      Object.assign(windows.get(hwnd), { cue: text, whileFocused });
+      return 1;
+    },
     GetWindowTextW(hwnd, bytes, count) {
       return (
         bytes.write(windows.get(hwnd).text.slice(0, count - 1), "utf16le") / 2
@@ -217,7 +221,104 @@ test("a non-activating desktop palette owns a native Unicode edit and submits on
   panel.dispose();
 });
 
-test("voice stays disabled until a recognizer is known and only send accepts a draft", () => {
+test("computer control needs a deliberate press and sends typed goals without a recognizer", () => {
+  const h = harness();
+  h.update("open");
+  const [surface, edit] = h.windows.values();
+  assert.match(edit.cue, /电脑操作/);
+  assert.doesNotMatch(edit.cue, /开麦/);
+  h.click(396);
+  assert.deepEqual(h.actions, []);
+  assert.ok(h.labels.some((text) => text.includes("请输入")));
+  const goal = "请在记事本里输入「第 1 项」";
+  edit.text = goal;
+  h.click(396);
+  assert.deepEqual(h.actions, [
+    { type: "action", action: "control", id, text: goal },
+  ]);
+  assert.ok(surface.style & 0x08000000);
+  assert.equal(h.windows.size, 0);
+});
+
+test("an empty computer control click only starts the microphone with a visible, current voice prompt", () => {
+  const h = harness();
+  h.update("open");
+  const [[hwnd], [, edit]] = h.windows;
+  h.message(hwnd, 0x201, 1, 396, 117);
+  h.update("ready", { voice: "cloud" });
+  h.message(hwnd, 0x202, 0, 396, 117);
+  assert.deepEqual(h.actions, []);
+  assert.ok(edit.whileFocused);
+  assert.match(edit.cue, /留空.*开麦/);
+  for (const value of ["  ", "编辑\u202e文档", "新\u2028行", "\ud800"]) {
+    edit.text = value;
+    h.click(396);
+    assert.deepEqual(h.actions, []);
+  }
+  edit.text = "";
+  h.click(396);
+  assert.deepEqual(h.actions, [{ type: "action", id, action: "controlMic" }]);
+});
+
+test("a 500-unit control limit preserves longer questions and does not send partial goals", () => {
+  const h = harness();
+  h.update("open");
+  const edit = [...h.windows.values()][1];
+  edit.text = "按".repeat(499) + "🖱";
+  h.click(396);
+  assert.deepEqual(h.actions, []);
+  assert.ok(h.labels.some((x) => x.includes("500")));
+  h.click(404, 68);
+  assert.deepEqual(h.actions.pop(), {
+    type: "action",
+    id,
+    action: "send",
+    text: edit.text,
+  });
+  h.update("reply", { text: "已回复" });
+  const goal = "试".repeat(500);
+  [...h.windows.values()][1].text = goal;
+  h.click(396);
+  assert.deepEqual(h.actions.pop(), {
+    type: "action",
+    id,
+    action: "control",
+    text: goal,
+  });
+});
+
+test("a failed cue or an unreadable draft cannot turn a control click into a microphone launch", () => {
+  for (const override of [{ SetCue: () => 0 }, { GetWindowTextW: () => 0 }]) {
+    const h = harness(override);
+    h.update("open", { voice: "local" });
+    if (override.GetWindowTextW) [...h.windows.values()][1].text = "仍有草稿";
+    h.click(396);
+    assert.deepEqual(h.actions, []);
+    assert.ok(h.labels.some((label) => label.includes("输入")));
+  }
+});
+
+test("both edges of a computer control click must come from a local pointer", () => {
+  for (const text of ["", "滚动到下一页"]) {
+    for (const fakeEdge of [1, 2]) {
+      let edge = 0;
+      const h = harness({
+        GetCurrentInputMessageSource(source) {
+          source[0] = 2;
+          source[1] = ++edge === fakeEdge ? 2 : 1;
+          return 1;
+        },
+      });
+      h.update("open", { voice: "cloud" });
+      [...h.windows.values()][1].text = text;
+      h.click(396);
+      assert.deepEqual(h.actions, []);
+      assert.equal(h.windows.size, 2);
+    }
+  }
+});
+
+test("voice stays disabled until a recognizer is known and voice-only controls refuse drafts", () => {
   const { actions, windows, update, message, click } = harness();
   update("open");
   for (const x of [64, 174, 288, 396]) click(x);
@@ -251,15 +352,15 @@ test("voice stays disabled until a recognizer is known and only send accepts a d
   update("reply", { text: "已完成" });
   const edit = [...windows.values()][1];
   edit.text = "关注趋势";
-  for (const x of [64, 174, 288, 395]) click(x);
+  for (const x of [64, 174, 288]) click(x);
   assert.deepEqual(actions, []);
   assert.equal(edit.text, "关注趋势");
   edit.text = "";
-  click(395);
+  click(288);
   assert.deepEqual(actions.pop(), { type: "action", action: "chat", id });
 });
 
-test("DSH-Sky shows three equally spaced voice controls and leaves the gutters inactive at each DPI", () => {
+test("DSH-Sky shows four equally spaced controls and leaves the gutters inactive at each DPI", () => {
   for (const dpi of [96, 120, 144, 192]) {
     const h = harness({ GetDpiForWindow: () => dpi });
     const px = (x) => Math.round((x * dpi) / 96);
@@ -276,15 +377,16 @@ test("DSH-Sky shows three equally spaced voice controls and leaves the gutters i
     const buttons = h.drawn.filter(({ rect }) => rect[1] === px(100));
     assert.deepEqual(
       buttons.map(({ label }) => label),
-      ["语音输入", "连续对话", "边看边聊"],
+      ["语音输入", "连续对话", "边看边聊", "电脑操作"],
     );
-    for (const x of [10, 158, 306, 454]) h.click(px(x), px(117));
+    for (const x of [10, 121, 232, 343, 454]) h.click(px(x), px(117));
     assert.deepEqual(h.actions, []);
-    for (const [i, action] of ["mic", "live", "chat"].entries()) {
-      const left = 14 + 148 * i;
+    for (const [i, action] of ["mic", "live", "chat", "controlMic"].entries()) {
+      const left = 14 + 111 * i;
       const [x, , r] = buttons[i].rect;
-      assert.ok(x >= px(left) && r <= px(left + 140));
-      for (const target of [left + 1, left + 70, left + 139]) {
+      assert.ok(x >= px(left) && r <= px(left + 103));
+      assert.ok(r - x >= px(56));
+      for (const target of [left + 1, left + 51, left + 102]) {
         h.click(px(target), px(117));
         assert.deepEqual(h.actions.pop(), { type: "action", action, id });
         h.update("open", { voice: "cloud" });
@@ -404,6 +506,31 @@ test("an independent confirmation never activates, approves only a matching phys
   }
 });
 
+test("each new control confirmation fits a 90-character prompt and requires a fresh click at 200% DPI", () => {
+  const h = harness({ GetDpiForWindow: () => 192 });
+  h.update("open");
+  [...h.windows.values()][1].text = "完成两个步骤";
+  h.click(790, 230);
+  assert.equal(h.actions.at(-1).action, "control");
+  for (const [prefix, x, action] of [
+    ["甲", 367, "approve"],
+    ["乙", 108, "decline"],
+  ]) {
+    const text = prefix.repeat(90);
+    h.labels.length = 0;
+    h.update("confirm", { text });
+    assert.equal(h.windows.size, 1);
+    assert.equal(h.labels.slice(2, 6).join(""), text);
+    const hwnd = h.windows.keys().next().value;
+    h.message(hwnd, 0x202, 0, x * 2, 310);
+    assert.ok(h.panel.confirming());
+    h.click(x * 2, 310);
+    assert.deepEqual(h.actions.at(-1), { type: "action", action, id });
+    assert.equal(h.windows.size, 0);
+  }
+  assert.equal(h.actions.length, 3);
+});
+
 test("a confirmation with clipped, multiline or directional text is refused before display", () => {
   for (const text of ["", "请确认".repeat(31), "应用\n确定", "app\u202e危险"]) {
     const { update, actions, windows } = harness();
@@ -412,4 +539,45 @@ test("a confirmation with clipped, multiline or directional text is refused befo
     assert.deepEqual(actions, [{ type: "action", action: "decline", id }]);
     assert.equal(windows.size, 0);
   }
+});
+
+test("the application grant distinguishes a task from a single step", () => {
+  const h = harness();
+  h.update("open");
+  h.update("confirm", { text: "授权「Example」本任务允许连续操作？" });
+  assert.ok(h.labels.includes("仅允许本次任务"));
+});
+test("a result arriving during authorization dismisses the question and drops pending clicks", () => {
+  const h = harness();
+  h.update("open");
+  h.update("confirm", { text: "允许本任务操作选定应用吗？" });
+  const [old] = h.windows.keys();
+  h.message(old, 0x201, 1, 368, 87);
+  h.update("error", { text: "应用已关闭。" });
+  h.message(old, 0x202, 0, 368, 87);
+  assert.deepEqual(h.actions, []);
+  assert.equal(h.panel.confirming(), false);
+  assert.ok(h.labels.includes("应用已关闭。"));
+});
+
+test("the confirmation stays below the microphone indicator on a small high-DPI work area", () => {
+  const h = harness({
+    GetDpiForWindow: () => 288,
+    SystemParametersInfoW(_, size, area) {
+      area.writeInt32LE(1130, 8);
+      area.writeInt32LE(530, 12);
+      return true;
+    },
+  });
+  h.update("open");
+  h.drawn.length = 0;
+  h.update("confirm", { text: "确认".repeat(45) });
+  const [popup] = h.windows.values();
+  assert.ok(popup.x >= 0 && popup.x + popup.width <= 1130);
+  assert.ok(popup.y >= 3 * 52 && popup.y + popup.height <= 530);
+  const [l, t, r, b] = h.drawn.find(
+    (item) => item.label === "仅允许这一次",
+  ).rect;
+  h.click((l + r) >> 1, (t + b) >> 1);
+  assert.deepEqual(h.actions, [{ type: "action", action: "approve", id }]);
 });

@@ -11,6 +11,7 @@ function makePlugin(
     openView,
     installPreferences,
     createMedia,
+    controlVoice,
     realtime,
     askRealtime,
   },
@@ -21,7 +22,9 @@ function makePlugin(
     const speech = createSpeech(ctx);
     const capture = (signal, maxSeconds, onVoice, duplex) =>
       captureVoice({ signal, maxSeconds, handsFree: true, onVoice, duplex });
+    const controlJobs = new Set();
     let current,
+      paletteId,
       provider,
       runtimeId,
       lookup,
@@ -35,14 +38,26 @@ function makePlugin(
         current?.abort();
         current = null;
         lookup?.abort();
+        paletteId = undefined;
+        controlJobs.clear();
         if (event.action === "open") void ready(event);
         return;
       }
-      if (
-        ["mic", "live", "chat", "realtime"].includes(event.action) &&
-        !current
-      )
-        void run(event);
+      if (current) return;
+      if (event.action === "controlMic") {
+        // Only a fresh job for a palette with a known speech service may start capture.
+        if (
+          !paletteId ||
+          event.id !== paletteId ||
+          typeof event.job !== "string" ||
+          !event.job ||
+          controlJobs.has(event.job)
+        )
+          return;
+        controlJobs.add(event.job);
+      } else if (!["mic", "live", "chat", "realtime"].includes(event.action))
+        return;
+      void run(event);
     });
     function same(a, b) {
       return (
@@ -68,6 +83,7 @@ function makePlugin(
         runtimeId = event.id;
       }
       provider = next;
+      paletteId = provider && event.id;
       const prefs = preferences.getSnapshot();
       try {
         await wake.post("ready", event, {
@@ -91,13 +107,27 @@ function makePlugin(
         signal = ctl.signal;
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
+      const control = event.action === "controlMic";
       const visual = continuous || event.action === "chat";
       let view,
         media,
         expiry,
+        unsubscribe,
         draft = "",
         last = "",
-        problem;
+        problem,
+        stopping = false;
+      const interrupt = () => {
+        if (stopping || signal.aborted) return;
+        stopping = true;
+        // Dispatch the independent stop request before aborting a held POST.
+        void wake
+          .post("stop", event)
+          .catch(() =>
+            console.warn("DSH-Sky: could not confirm the control stop."),
+          );
+        ctl.abort();
+      };
       const cancel = (message) => {
         if (!signal.aborted) {
           problem = message;
@@ -111,7 +141,8 @@ function makePlugin(
             "请将 Harness 切到前台，或在 DSH-Sky 设置里开启「跨应用继续听」。",
           );
       };
-      const blur = () => cancel("主窗口已失去焦点，收音已停止。");
+      const blur = () =>
+        control ? interrupt() : cancel("主窗口已失去焦点，收音已停止。");
       const indicator = async (phase) => {
         check();
         const duplex =
@@ -158,15 +189,23 @@ function makePlugin(
           return result.answer;
         },
       };
-      let result;
-      try {
+      async function verifyVoice() {
         check();
-        if (!prefs.background) globalThis.addEventListener("blur", blur);
         if (!same(provider, await speech.voice(signal))) {
           preferences.resetQuick();
           throw Error("转写设置已改变，请重新打开浮窗。");
         }
         check();
+      }
+      let result;
+      try {
+        check();
+        if (!prefs.background) globalThis.addEventListener("blur", blur);
+        else if (control)
+          unsubscribe = preferences.subscribe(() => {
+            if (!preferences.getSnapshot().background) interrupt();
+          });
+        await verifyVoice();
         if (continuous) {
           if (provider.cloud && provider.id !== "deepseek-asr")
             throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
@@ -201,6 +240,20 @@ function makePlugin(
             throw Error("转写设置已改变，请重新确认。");
           check();
           await realtime({ ...options, view, media, provider });
+        } else if (control) {
+          last = await controlVoice({
+            signal,
+            check,
+            indicator,
+            verifyVoice,
+            capture,
+            provider,
+            createMedia,
+            interrupt,
+            transcribe: speech.transcribe,
+            submit: (text) =>
+              wake.post("control", event, { data: { text }, signal }),
+          });
         } else if (event.action === "mic") {
           await indicator("listening");
           const clip = await capture(signal, provider.maxSeconds);
@@ -243,12 +296,13 @@ function makePlugin(
         }
       } finally {
         clearTimeout(expiry);
+        unsubscribe?.();
         if (!prefs.background) globalThis.removeEventListener("blur", blur);
         view?.close();
         media?.close();
         ctl.abort();
         if (current === ctl) current = null;
-        if (!closed) {
+        if (!closed && !stopping) {
           try {
             await wake.post(result ? "finish" : "stop", event, {
               data: result,

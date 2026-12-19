@@ -4,7 +4,15 @@
 
 [安装和使用](plugins/dsh-sky/README.md) · [架构与验证](docs/dsh-sky-plugin.md) · [权限与隐私](SECURITY.md#dsh-sky-native-plugin) · [MIT](LICENSE)
 
-DSH-Sky 0.6.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
+DSH-Sky 0.7.0 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
+
+## 连续操作一个窗口
+
+先打开目标应用。在浮窗输入「在搜索框输入天气」，点 **电脑操作**。看到提示后，在 4 秒内切到目标窗口。核对任务和应用后点「仅允许本次任务」。回车仍用于普通问答。语音可用时，留空点「电脑操作」会开麦并转写一次，再开口即可中断任务。
+
+常规导航、滚动和符合条件的空白输入框填写可连续进行。发送、删除、支付和不明确的按钮需单独确认。单次最多 16 步、2 分钟。执行中移动鼠标、按键或切走会停止任务。已投递的动作无法撤回。
+
+此模式将任务、应用名、控件名和步骤交给 DeepSeek，可能包含私人内容并产生费用。它依赖 Windows 辅助功能控件，不提交截图。自绘界面可能无法操作。
 
 ## 一边看窗口，一边说话
 
@@ -25,7 +33,7 @@ DSH-Sky 0.6.0 runs inside DeepSeek Harness Desktop for Windows. Its native palet
 
 选择「边看边聊」，4 秒内切到目标窗口，核对应用、标题和模型后确认。每次最多 2 分钟、8 轮。模型每轮接收最多 3 张关键帧。图片可能留在 Harness 的附件缓存。请勿共享敏感信息。
 
-在「边看边聊」中可以先问「搜索按钮在哪里？请框出来」，再说「点击标注」。只有单独确认且画面未变时才会投递一次单击。请核对实际结果。插件不会按模型的回答自动执行动作。
+在「边看边聊」中可以先问「搜索按钮在哪里？请框出来」，再说「点击标注」。只有单独确认且画面未变时才会投递一次单击。请核对实际结果。在此模式下，普通回答不会触发自动操作。
 
 ## 参与开发
 

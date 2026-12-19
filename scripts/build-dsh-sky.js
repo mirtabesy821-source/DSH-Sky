@@ -29,6 +29,7 @@ const output = [
   "const { openStreamAudio } = " + local("stream-audio") + ";",
   "const { createReader } = " + local("stream-speech") + ";",
   "const { createRealtime,askRealtime } = " + local("realtime") + ";",
+  "const { createControlVoice } = " + local("control-voice") + ";",
   "const { createMedia } = " + local("media") + ";",
   "const wasm = " +
     JSON.stringify(
@@ -36,8 +37,9 @@ const output = [
     ) +
     ";",
   "const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase,possibleEcho,readReply});",
+  "const controlVoice=createControlVoice({openStreamAudio,stopPhrase});",
   "const { makePlugin } = " + local("panel") + ";",
-  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime}, ' +
+  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice}, ' +
     JSON.stringify(read("src/panel.css")) +
     "," +
     JSON.stringify(read("src/preferences.css")) +

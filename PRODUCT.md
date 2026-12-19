@@ -251,9 +251,10 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 | **PLUGIN-1** | Keep model calls, local actions and cancellation independent of chat sessions. Use the configured Harness default model for questions and visual explanations. |
 | **PLUGIN-2** | Keep single-shot speech editable by default. Identify the recognizer before capture. Local readback can overlap the next recording with explicit duplex consent. |
 | **PLUGIN-3** | Require separate confirmation for a single foreground window. Stop after two minutes or eight visual requests. Warn about image caching. |
-| **PLUGIN-4** | Require an explicit user request, a fresh native confirmation and a permission check for each allowlisted launch or targeted click. Never turn generated text into an instruction. |
+| **PLUGIN-4** | In ordinary modes, require a fresh native confirmation for each allowlisted launch or annotated click. Never take an action directly from a chat or spoken reply. |
 | **PLUGIN-5** | Only four ordinary preferences persist. Reset automatic microphone activation and direct processing on recognizer change or reload. |
 | **PLUGIN-6** | Start realtime mode only from its own control and an explicit window and microphone confirmation. Preserve concurrent capture during local readback, allow speech to cancel the active generation, and keep this mode read-only. Only a transcribed utterance may trigger a visual request. A changing screen alone must never cause inference. Interrupted submissions count toward the eight-request limit. |
+| **PLUGIN-7** | Start control only from its dedicated native button. Use the bundled CUA MCP and Rust controller. Limit authorization to this task and application, respect denials, review sensitive steps individually, re-observe after each action and stop on human takeover. |
 
 **DSH-Sky connector for the standalone application on Windows.** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. The connector checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required for this connection.
 

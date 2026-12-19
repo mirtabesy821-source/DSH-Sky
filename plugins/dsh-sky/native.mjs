@@ -2,7 +2,7 @@ import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { windowsLibraries } from "./capture.mjs";
 import { bindOverlay, drawLayer } from "./overlay.mjs";
-import { createPalette, withCaption } from "./palette.mjs";
+import { createPalette, fitWidth, withCaption } from "./palette.mjs";
 
 const hotkey = 1;
 const noRepeatCtrlAlt = 0x4000 | 2 | 1;
@@ -13,6 +13,8 @@ const labels = {
   sharing: ["窗口共享中", "Sharing"],
   seeing: ["共享中 · 正在听", "Sharing + Mic"],
   realtime: ["窗口共享 · 正在听", "Sharing window + Mic"],
+  controlling: ["电脑操作 · 正在听", "Control + Mic"],
+  operating: ["电脑操作中", "Computer control"],
   duplex: ["边听边读", "Listening + TTS"],
   sharingDuplex: ["共享 · 边听边读", "Share + Mic + TTS"],
   listening: ["正在听", "Listening"],
@@ -177,9 +179,13 @@ function pill(win, value, label, zh, scale) {
   );
   const pixels = new Uint32Array(width * height);
   const peaks = [6, 14, 20, 12, 6];
-  const accent = ["sharing", "seeing", "sharingDuplex", "realtime"].includes(
-    value,
-  )
+  const accent = [
+    "sharing",
+    "seeing",
+    "sharingDuplex",
+    "realtime",
+    "controlling",
+  ].includes(value)
     ? 0xffc881
     : 0x66d7ff;
   const radius = height / 2;
@@ -237,8 +243,9 @@ function show(win, hwnd, value, caption) {
     "DSH-Sky   " + label + "    Ctrl+Alt+J " + (zh ? "结束" : "Stop");
   const area = Buffer.alloc(16);
   if (!win.SystemParametersInfoW(0x30, 0, area, 0)) return false;
-  const scale = win.GetDpiForWindow(hwnd) / 96;
-  if (scale < 0.75 || scale > 6) return false;
+  const dpiScale = win.GetDpiForWindow(hwnd) / 96;
+  const scale = Math.min(dpiScale, fitWidth(area));
+  if (!(scale >= 0.75 && dpiScale <= 6)) return false;
   const gap = Math.round(10 * scale);
   const image = withCaption(
     win,
@@ -318,7 +325,16 @@ export function startNative(port, win) {
       }
       if (message?.type !== "status") return;
       if (message.value !== "idle" && !palette.confirming()) palette.hide();
-      if (["idle", "working", "sending", "choosing"].includes(message.value))
+      if (
+        [
+          "idle",
+          "working",
+          "sending",
+          "choosing",
+          "controlling",
+          "operating",
+        ].includes(message.value)
+      )
         caption = undefined;
       if (!show(win, hwnd, message.value, caption))
         return dispose("unsupported");
