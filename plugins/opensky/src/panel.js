@@ -7,6 +7,7 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
     useLayoutEffect,
     useEffect,
     useMemo,
+    useSyncExternalStore,
   } = React;
   const icon = (shape, size = 18) =>
     h(
@@ -30,8 +31,50 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
     "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11v1a7 7 0 0 0 14 0v-1M12 19v3";
 
   function apply(ctx) {
+    const buttons = new Map();
+    const command = "opensky.toggle";
+    const catalog = ctx.shortcuts.catalog;
+    ctx.effect(
+      () =>
+        ctx.shortcuts.register({
+          id: command,
+          label: () => "Opensky 电脑操作",
+          aliases: ["Opensky", "语音操作"],
+          defaults: {
+            "desktop:windows": {
+              code: "KeyL",
+              modifiers: ["primary", "shift"],
+            },
+          },
+          regions: ["page", "editable"],
+          modals: [],
+          resolve({ region, modal, source }) {
+            if (
+              modal !== null ||
+              region === "terminal" ||
+              source === "webview" ||
+              source === "iframe"
+            )
+              return { status: "pass" };
+            const targets = [...buttons].filter(
+              ([button, id]) =>
+                button.getClientRects().length &&
+                ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView >
+                  0,
+            );
+            if (targets.length !== 1) return { status: "pass" };
+            const [[button]] = targets;
+            return { status: "handled", run: () => button.click() };
+          },
+        }),
+      "Opensky: toggle the active conversation panel",
+    );
     function Control({ sessionId, useSession, useAccess }) {
       const running = useSession((s) => s.running);
+      const shortcut = useSyncExternalStore(
+        catalog.subscribe,
+        catalog.getSnapshot,
+      ).find((entry) => entry.id === command);
       const canSend = useAccess("session/prompt");
       const canStop = useAccess("session/cancel");
       const bridge = useMemo(() => createBridge(ctx, sessionId), [sessionId]);
@@ -67,8 +110,13 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
       useLayoutEffect(() => {
         close();
         edit("");
-        return abort;
-      }, [bridge]);
+        const button = trigger.current;
+        buttons.set(button, sessionId);
+        return () => {
+          buttons.delete(button);
+          abort();
+        };
+      }, [bridge, sessionId]);
 
       // Only a visible control in the main session may respond. Opening
       // the panel checks readiness, but never starts audio capture.
@@ -81,11 +129,7 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
             !trigger.current?.getClientRects().length
           )
             return;
-          if (e.ctrlKey && e.altKey && !e.shiftKey && e.code === "Space") {
-            e.preventDefault();
-            if (opened) close();
-            else show(true);
-          } else if (opened && e.key === "Escape" && !running) {
+          if (opened && e.key === "Escape" && !running) {
             e.preventDefault();
             close();
           }
@@ -264,7 +308,10 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
             className: "osky-trigger",
             "aria-label": "Opensky 电脑操作",
             "aria-expanded": opened,
-            title: "Opensky 电脑操作 (Ctrl + Alt + Space)",
+            "aria-keyshortcuts": shortcut?.aria,
+            title: shortcut?.aria
+              ? "Opensky 电脑操作 (" + shortcut.keys.join(" ") + ")"
+              : "Opensky 电脑操作",
             onClick: () => (opened ? close() : show(true)),
           },
           icon(wave, 21),
@@ -424,7 +471,13 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
   }
   return {
     apply,
-    inject: ["slots", "sessions", "remote", "remote.pluginInventory"],
+    inject: [
+      "slots",
+      "sessions",
+      "remote",
+      "remote.pluginInventory",
+      "shortcuts",
+    ],
   };
 }
 module.exports = { makePlugin };

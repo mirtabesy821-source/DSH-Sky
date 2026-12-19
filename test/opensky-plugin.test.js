@@ -262,7 +262,7 @@ test("installable bundle registers a session toolbar control via the DSH loader"
     path.join(root, manifest.exports["./client"]),
     "utf8",
   );
-  let definition, slot;
+  let definition, slot, command, dispose;
   vm.runInNewContext(client, {
     window: {
       __ModuleLoader__: {
@@ -278,6 +278,17 @@ test("installable bundle registers a session toolbar control via the DSH loader"
     return {};
   });
   plugin.apply({
+    effect(start) {
+      dispose = start();
+    },
+    shortcuts: {
+      register(entry) {
+        command = entry;
+        return () => {
+          command = null;
+        };
+      },
+    },
     slots: {
       inject: (name, fn) => fn(),
       register: (meta, component) => {
@@ -287,4 +298,16 @@ test("installable bundle registers a session toolbar control via the DSH loader"
   });
   assert.equal(slot.meta.name, "conversation.input.right");
   assert.equal(typeof slot.component, "function");
+  assert.ok(plugin.inject.includes("shortcuts"));
+  assert.equal(command.id, "opensky.toggle");
+  const binding = command.defaults["desktop:windows"];
+  assert.equal(binding.code, "KeyL");
+  assert.deepEqual([...binding.modifiers], ["primary", "shift"]);
+  // No open conversation means that the command has no target.
+  assert.equal(
+    command.resolve({ region: "editable", modal: null }).status,
+    "pass",
+  );
+  dispose();
+  assert.equal(command, null);
 });
