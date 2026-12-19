@@ -28,6 +28,8 @@ pub struct Task {
     visual: bool,
     points: HashSet<(String, u64, u64)>,
     model_used: bool,
+    route: Vec<Destination>,
+    cursor: usize,
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -239,6 +241,91 @@ fn parse_shortcut(s: &str) -> Option<Shortcut<'_>> {
     }
 }
 
+// A language model can select a visible control for a described step but
+// cannot substitute the opposite direction, or a different kind of action.
+fn navigation_intent(name: &str) -> Option<&'static str> {
+    match name {
+        "下一页" | "next" => Some("next"),
+        "上一页" | "previous" => Some("previous"),
+        "返回" | "后退" | "back" => Some("back"),
+        "前进" | "forward" => Some("forward"),
+        "首页" | "home" => Some("home"),
+        "展开" | "expand" => Some("expand"),
+        "收起" | "collapse" => Some("collapse"),
+        "搜索" | "search" => Some("search"),
+        "查找" | "find" => Some("find"),
+        "刷新" | "refresh" => Some("refresh"),
+        "查看" | "view" => Some("view"),
+        "放大" | "zoomin" => Some("zoomin"),
+        "缩小" | "zoomout" => Some("zoomout"),
+        _ => None,
+    }
+}
+
+struct Destination {
+    app: String,
+    label: String,
+    by_meaning: bool,
+}
+
+// Parse only a complete user-authored list. Never infer future controls from
+// a previous tree. The host resolves and checks consent for each destination.
+fn navigation(goal: &str) -> Option<Vec<Destination>> {
+    let goal = goal.strip_suffix('。').unwrap_or(goal);
+    let goal = goal.strip_prefix('请').unwrap_or(goal).trim_start();
+    let goal = goal.strip_prefix("帮我").unwrap_or(goal).trim_start();
+    let goal = goal.strip_prefix('先').unwrap_or(goal);
+    let mut route = Vec::new();
+    for part in goal.split(['，', ',']) {
+        if route.len() >= MAX_STEPS / 2 {
+            return None;
+        }
+        let mut clause = part.trim();
+        if !route.is_empty() {
+            clause = clause
+                .strip_prefix("然后")
+                .or_else(|| clause.strip_prefix('再'))
+                .unwrap_or(clause)
+                .trim_start();
+        }
+        let content = ["在", "切到", "切换到", "切换至", "回到", "返回"]
+            .iter()
+            .find_map(|prefix| clause.strip_prefix(prefix))?
+            .trim_start();
+        let (app, label) = content
+            .split_once("点击")
+            .or_else(|| content.split_once("单击"))?;
+        let app = app.trim_end();
+        let app = app
+            .strip_suffix(['中', '里', '内'])
+            .unwrap_or(app)
+            .trim_end();
+        if app.is_empty()
+            || app.chars().count() > 48
+            || !app
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+            || contains(
+                app,
+                &[
+                    "然后", "或者", "切换", "点击", "单击", "如果", "输入", "不要", "打开", "当前",
+                    "窗口",
+                ],
+            )
+        {
+            return None;
+        }
+        let label = label.trim();
+        let by_meaning = label.starts_with("表示") && label.ends_with("的按钮");
+        route.push(Destination {
+            app: app.to_string(),
+            label: literal(label)?.to_string(),
+            by_meaning,
+        });
+    }
+    (route.len() >= 2).then_some(route)
+}
+
 fn unique(nodes: &[Value], matches: impl Fn(&Value) -> bool) -> Option<usize> {
     let mut candidates = nodes.iter().enumerate().filter(|(_, n)| matches(n));
     let (index, _) = candidates.next()?;
@@ -335,7 +422,12 @@ impl Task {
             visual: false,
             points: HashSet::new(),
             model_used: false,
+            route: vec![],
+            cursor: 0,
         }
+    }
+    pub fn ordered_click(&self) -> bool {
+        self.phase == Phase::Executing && self.route.get(self.cursor).is_some()
     }
     pub fn step(&mut self, req: Value) -> Reply {
         let result = self.advance(req);
@@ -348,6 +440,10 @@ impl Task {
         match (&self.phase, req["op"].as_str()) {
             (Phase::Idle, Some("start")) => {
                 self.goal = small(&req["goal"], 500)?.trim().to_owned();
+                if let Some(route) = navigation(&self.goal) {
+                    self.route = route;
+                    return self.validate(&json!({"action":"switch","app":self.route[0].app}));
+                }
                 self.phase = Phase::Observe;
                 Ok(json!({"kind":"observe"}))
             }
@@ -359,6 +455,15 @@ impl Task {
             }
             (Phase::Executing, Some("acted")) | (Phase::Switching, Some("switched")) => {
                 self.history.push(self.last.clone());
+                if self.phase == Phase::Executing && !self.route.is_empty() {
+                    let previous = &self.route[self.cursor].app;
+                    self.cursor += 1;
+                    if let Some(Destination { app, .. }) = self.route.get(self.cursor) {
+                        if !previous.eq_ignore_ascii_case(app) {
+                            return self.validate(&json!({"action":"switch","app":app}));
+                        }
+                    }
+                }
                 self.phase = Phase::Observe;
                 Ok(json!({"kind":"observe"}))
             }
@@ -407,6 +512,47 @@ impl Task {
             menu.push(record);
             self.nodes.push(item.clone());
         }
+        if !self.route.is_empty() {
+            let Some(Destination {
+                label, by_meaning, ..
+            }) = self.route.get(self.cursor)
+            else {
+                return self.validate(&json!({"action":"done","message":format!("已投递 {} 次点击，请核对窗口中的结果。",self.cursor)}));
+            };
+            // Explicitly descriptive clauses may ask the model for a single
+            // visible navigation button. Neither app order nor completion is
+            // model-controlled, and a missing literal is never guessed.
+            if *by_meaning {
+                let goal = format!(
+                    "只选择当前窗口中{}，仅返回一次普通导航按钮的点击。不确定就停止。",
+                    label
+                );
+                let input =
+                    json!({"goal":goal,"app":self.app,"steps":[],"elements":menu,"remaining":1})
+                        .to_string();
+                if input.len() > 48000 {
+                    return Err("窗口控件信息过长，请缩小操作范围。");
+                }
+                self.phase = Phase::Plan;
+                return Ok(json!({"kind":"plan","input":input,"count":self.history.len()}));
+            }
+            let index = unique(&self.nodes, |n| {
+                n["name"] == *label
+                    && matches!(
+                        n["role"].as_str(),
+                        Some(
+                            "Button"
+                                | "TabItem"
+                                | "MenuItem"
+                                | "TreeItem"
+                                | "ListItem"
+                                | "Hyperlink"
+                        )
+                    )
+            })
+            .ok_or("目标控件缺失或重名，已停止跨应用操作。")?;
+            return self.validate(&json!({"action":"click","node":index}));
+        }
         // Once the planner is consulted, its decisions may no longer align
         // with the local index. Never replay or resume the shortcut in that case.
         if fast && !self.model_used {
@@ -429,6 +575,9 @@ impl Task {
             .ok_or(INVALID)?;
         let obj: Value =
             serde_json::from_str(reply).map_err(|_| "模型没有返回有效的操作指令，已停止。")?;
+        if !self.route.is_empty() && obj["action"] != "click" {
+            return Err("模型未确定当前导航按钮，跨应用任务未完成。");
+        }
         self.validate(&obj)
     }
     fn point(&mut self, obj: &Value) -> Reply {
@@ -559,6 +708,29 @@ impl Task {
                         | "zoomin"
                         | "zoomout"
                 );
+                if let Some(step) = self.route.get(self.cursor).filter(|step| step.by_meaning) {
+                    let intended = step
+                        .label
+                        .strip_prefix("表示")
+                        .and_then(|s| s.strip_suffix("的按钮"))
+                        .ok_or(INVALID)?;
+                    let meaning = navigation_intent(&normalized(intended));
+                    if risky
+                        || !nav
+                        || role != "button"
+                        || meaning.is_none()
+                        || navigation_intent(&label) != meaning
+                        || unique(&self.nodes, |n| {
+                            n["role"] == "Button"
+                                && n["name"]
+                                    .as_str()
+                                    .is_some_and(|s| navigation_intent(&normalized(s)) == meaning)
+                        })
+                        .is_none()
+                    {
+                        return Err("无法唯一确认指定的普通导航按钮，已停止。");
+                    }
+                }
                 if risky || !nav {
                     prompt = Some(format!(
                         "请核对当前窗口和操作后果。仅这一次点击「{name}」？"
@@ -624,6 +796,78 @@ impl Task {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_description_cannot_authorize_an_unrelated_navigation_button() {
+        for (word, button) in [("返回", "Next"), ("付款", "Home"), ("下一页", "Send")] {
+            let mut t = Task::new();
+            let goal = format!("在 A.exe 中点击表示{word}的按钮，在 B.exe 中点击 Home");
+            t.step(json!({"op":"start","goal":goal})).unwrap();
+            t.step(json!({"op":"switched"})).unwrap();
+            t.step(json!({"op":"seen","app":"A.exe","fast":true,"nodes":[
+                {"name":button,"role":"Button","id":"button"}
+            ]}))
+            .unwrap();
+            assert!(t
+                .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn a_described_navigation_button_needs_one_scoped_decision_not_a_whole_plan() {
+        let mut t = Task::new();
+        let goal = "在 A.exe 中点击表示下一页的按钮，切到 B.exe 点击表示返回的按钮";
+        assert_eq!(
+            t.step(json!({"op":"start","goal":goal})).unwrap()["app"],
+            "A.exe"
+        );
+        t.step(json!({"op":"switched"})).unwrap();
+        let view = json!({"op":"seen","fast":true,"app":"A.exe","nodes":[
+            {"id":"next","role":"Button","name":"Next"}
+        ]});
+        let plan = t.step(view).unwrap();
+        assert_eq!(plan["kind"], "plan");
+        let input: Value = serde_json::from_str(plan["input"].as_str().unwrap()).unwrap();
+        assert!(input["goal"].as_str().unwrap().contains("下一页"));
+        assert!(!input["goal"].as_str().unwrap().contains("B.exe"));
+        let result = t
+            .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+            .unwrap();
+        assert_eq!(result["action"]["id"], "next");
+        assert_eq!(t.step(json!({"op":"acted"})).unwrap()["app"], "B.exe");
+        t.step(json!({"op":"switched"})).unwrap();
+        t.step(json!({"op":"seen","fast":true,"app":"B.exe","nodes":[{"id":"a","role":"Button","name":"Back"}]})).unwrap();
+        assert!(t
+            .step(json!({"op":"propose","reply":r#"{"action":"done","message":"完成"}"#}))
+            .is_err());
+    }
+
+    #[test]
+    fn ordered_navigation_switches_before_requesting_the_next_tree() {
+        let mut t = Task::new();
+        let mut event = t.step(json!({"op":"start","goal":"请在 A.exe 中点击 Next，然后切到记事本点击「查找」，再回到 A.exe 点击 Back。"})).unwrap();
+        for (name, file, label) in [
+            ("A.exe", "A.exe", "Next"),
+            ("记事本", "Notepad.exe", "查找"),
+            ("A.exe", "A.exe", "Back"),
+        ] {
+            assert_eq!(event, json!({"kind":"switch","app":name}));
+            assert_eq!(t.step(json!({"op":"switched"})).unwrap()["kind"], "observe");
+            let click = t
+                .step(json!({"op":"seen","fast":true,"app":file,"nodes":[
+                    {"id":"read-only","role":"Text","name":label},
+                    {"id":label,"role":"Button","name":label}
+                ]}))
+                .unwrap();
+            assert_eq!(click["action"], json!({"kind":"click","id":label}));
+            event = t.step(json!({"op":"acted"})).unwrap();
+        }
+        assert_eq!(event["kind"], "observe");
+        let done=t.step(json!({"op":"seen","fast":true,"app":"A.exe","nodes":[{"id":"end","role":"Button","name":"Home"}]})).unwrap();
+        assert_eq!(done["kind"], "done");
+        assert!(done["message"].as_str().unwrap().contains("3"));
+    }
 
     #[test]
     fn local_commands_need_fresh_unique_observations() {

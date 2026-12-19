@@ -316,7 +316,7 @@ export function createCuaMcp({
     const init = await request("initialize", {
       protocolVersion: protocol,
       capabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "dsh-sky", version: "0.8.0" },
+      clientInfo: { name: "dsh-sky", version: "0.9.0-beta.1" },
     });
     if (
       init.protocolVersion !== protocol ||

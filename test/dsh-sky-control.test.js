@@ -3,6 +3,168 @@ const assert = require("node:assert/strict");
 const { runControl } = require("../plugins/dsh-sky/control.mjs");
 const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
 const windows = { skip: process.platform !== "win32" };
+test(
+  "a cached model never arms the native guard before startup is acknowledged",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    const make = f.deps.backend;
+    const starting = Promise.withResolvers();
+    let acknowledged = false;
+    f.deps.backend = (opts) => {
+      const rust = make(opts);
+      return {
+        ...rust,
+        async request(data) {
+          if (data.op === "arm")
+            assert.ok(acknowledged, "overlapping native requests");
+          const reply = await rust.request(data);
+          if (data.op === "start") {
+            await starting.promise;
+            acknowledged = true;
+          }
+          return reply;
+        },
+      };
+    };
+    f.located = { kind: "found", target: example, foreground: true };
+    f.outputs.push(done);
+    setImmediate(() => starting.resolve());
+    await f.run();
+    assert.equal(f.observation, 1);
+  },
+);
+function crossApp(t) {
+  const f = harness(t);
+  const other = {
+    ...example,
+    app: "Notepad.exe",
+    hwnd: 2n,
+    path: "C:\\Windows\\Notepad.exe",
+  };
+  f.options.text =
+    "在 Example.exe 中点击搜索，然后切到记事本点击搜索，再回到 Example.exe 点击搜索";
+  const desktop = f.deps.desktop();
+  f.deps.desktop = () => ({
+    ...desktop,
+    locate: (_, name) => {
+      assert.ok(name === "记事本" || name === "Example.exe");
+      const target = name === "记事本" ? other : example;
+      return { kind: "found", target, foreground: target === f.selected };
+    },
+  });
+  const window = f.deps.window;
+  f.deps.window = (...args) => {
+    const driver = window(...args);
+    return {
+      ...driver,
+      async observe(...params) {
+        const screen = await driver.observe(...params);
+        screen.nodes[0].role = "Button";
+        screen.nodes[0].id = "button-" + f.observation;
+        return screen;
+      },
+    };
+  };
+  return f;
+}
+test(
+  "explicit navigation binds each application before reading its controls",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    assert.match(await f.run(), /已投递 3/);
+    assert.deepEqual(
+      f.execute.map((a) => [a.app, a.id]),
+      [
+        ["Example.exe", "button-1"],
+        ["Notepad.exe", "button-2"],
+        ["Example.exe", "button-3"],
+      ],
+    );
+    assert.equal(f.reviews.length, 2);
+    assert.equal(f.observation, 4);
+    assert.equal(f.submissions, undefined);
+    assert.equal(f.connections, 1);
+  },
+);
+function backgroundPair(t) {
+  const f = crossApp(t);
+  const desktop = f.deps.desktop();
+  f.deps.desktop = () => ({
+    ...desktop,
+    activate(target) {
+      if (target === example) throw Error("should not steal focus");
+      return desktop.activate(target);
+    },
+    inspect(target, point) {
+      assert.equal(target, example);
+      if (point) {
+        assert.deepEqual(point, { x: 85, y: 112 });
+        f.checkedPoint = true;
+        if (f.covered) throw Error("遮挡");
+      }
+      return target;
+    },
+  });
+  const window = f.deps.window;
+  f.deps.window = (...args) => {
+    const v = window(...args);
+    return {
+      ...v,
+      buttonCenter() {
+        return { x: 85, y: 112 };
+      },
+      async act(action, signal, options) {
+        if (options?.invokeOnly) {
+          assert.ok(f.checkedPoint);
+          f.background = action.id;
+        }
+        return v.act(action, signal);
+      },
+    };
+  };
+  return f;
+}
+test(
+  "returning to an authorized window invokes only a visible named button, without refocusing",
+  windows,
+  async (t) => {
+    const f = backgroundPair(t);
+    await f.run();
+    assert.equal(f.background, "button-3");
+    assert.equal(f.selected.app, "Notepad.exe");
+    assert.equal(f.reviews.length, 2);
+    const g = backgroundPair(t);
+    g.covered = true;
+    await assert.rejects(g.run(), /遮挡/);
+    assert.equal(g.execute.length, 2);
+  },
+);
+test(
+  "Invoke may activate the approved owner but never a third application",
+  windows,
+  async (t) => {
+    for (const other of [false, true]) {
+      const f = backgroundPair(t);
+      const view = f.deps.window;
+      f.deps.window = (...args) => {
+        const v = view(...args);
+        return {
+          ...v,
+          async act(...params) {
+            const result = await v.act(...params);
+            if (params[2].invokeOnly)
+              f.selected = other ? { ...example, hwnd: 45n } : example;
+            return result;
+          },
+        };
+      };
+      if (other) await assert.rejects(f.run(), /改变/);
+      else assert.match(await f.run(), /已投递 3/);
+    }
+  },
+);
 const example = {
   app: "Example.exe",
   pid: 500,

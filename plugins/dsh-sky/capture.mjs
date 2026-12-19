@@ -42,6 +42,7 @@ function bind(anchor) {
     "intptr_t __stdcall SetThreadDpiAwarenessContext(intptr_t)",
     "uintptr_t __stdcall GetForegroundWindow()",
     "int __stdcall SetForegroundWindow(uintptr_t)",
+    "uintptr_t __stdcall WindowFromPoint(uint64_t)",
     "uintptr_t __stdcall GetDesktopWindow()",
     "uintptr_t __stdcall GetShellWindow()",
     "uintptr_t __stdcall GetAncestor(uintptr_t, uint32_t)",
@@ -335,6 +336,33 @@ export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
     current: () => physical(win, () => foreground(win, undefined, true)),
     locate: (goal, name) =>
       physical(win, () => locateWindow(win, windowSelector(goal, name))),
+    inspect(target, point) {
+      if (!win.inputActive()) throw Error(locked);
+      return physical(win, () => {
+        const live = candidate(win, target.hwnd);
+        if (!live) throw Error(changed);
+        if (point) {
+          const { x, y } = point;
+          if (
+            ![x, y].every(
+              (n) => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647,
+            ) ||
+            x < live.x ||
+            y < live.y ||
+            x >= live.x + live.width ||
+            y >= live.y + live.height
+          )
+            throw Error(changed);
+          // Win64 passes POINT by value as two signed 32-bit coordinates.
+          // Hit-testing only. The MCP receives an Invoke request, no coordinates.
+          const packed = BigInt(x >>> 0) | (BigInt(y >>> 0) << 32n);
+          const hit = win.WindowFromPoint(packed);
+          if (!hit || BigInt(win.GetAncestor(hit, 2)) !== live.hwnd)
+            throw Error("后台按钮被遮挡，已停止。");
+        }
+        return live;
+      });
+    },
     activate(target) {
       if (!win.inputActive()) throw Error(locked);
       const current = physical(win, () => candidate(win, target.hwnd));

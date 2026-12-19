@@ -16,6 +16,22 @@ struct InputTime {
 extern "system" {
     fn GetLastInputInfo(info: *mut InputTime) -> i32;
     fn GetForegroundWindow() -> usize;
+    fn GetAncestor(hwnd: usize, flag: u32) -> usize;
+    fn GetWindowThreadProcessId(hwnd: usize, pid: *mut u32) -> u32;
+}
+
+fn child_of(window: usize, target: usize) -> bool {
+    let mut actual = 0;
+    let mut expected = 0;
+    // SAFETY: Windows validates the HWNDs. Both output pointers refer to
+    // live u32s. GA_ROOT excludes owned dialogs and separate top-levels.
+    unsafe {
+        GetAncestor(window, 2) == target
+            && GetWindowThreadProcessId(window, &mut actual) != 0
+            && GetWindowThreadProcessId(target, &mut expected) != 0
+            && actual != 0
+            && actual == expected
+    }
 }
 
 // Observe activity timestamps, never keys, coordinates or window content.
@@ -49,20 +65,108 @@ fn verify(guard: Option<Activity>, current: Option<Activity>) -> Result<(), &'st
         Ok(())
     }
 }
-fn dispatch(req: Value, task: &mut Task, guard: &mut Option<Activity>) -> Reply {
-    verify(*guard, activity())?;
+// UI Automation Invoke may itself activate a button's owner. Never pause
+// input monitoring for this. Accept at most one directed transfer and only
+// while the host is executing an explicitly ordered navigation action.
+#[derive(Default)]
+struct Guard {
+    armed: Option<Activity>,
+    transfer: Option<(usize, Instant)>,
+    vacancy: Option<Instant>,
+    offered: bool,
+}
+impl Guard {
+    // While Windows changes foreground owners, GetForegroundWindow may
+    // briefly return NULL or the button HWND itself. This is tolerated
+    // during idle polling only. No command is accepted until focus settles.
+    fn poll(&mut self, sample: Option<Activity>) -> Result<(), &'static str> {
+        self.poll_with(sample, child_of)
+    }
+    fn poll_with(
+        &mut self,
+        sample: Option<Activity>,
+        is_child: impl Fn(usize, usize) -> bool,
+    ) -> Result<(), &'static str> {
+        if let (Some((target, until)), Some(prev), Some(now)) = (self.transfer, self.armed, sample)
+        {
+            if now.tick == prev.tick
+                && now.window != prev.window
+                && now.window != target
+                && (now.window == 0 || is_child(now.window, target))
+            {
+                let at = Instant::now();
+                let first = *self.vacancy.get_or_insert(at);
+                if at <= until && at.duration_since(first) < Duration::from_millis(48) {
+                    return Ok(());
+                }
+                return Err(STOP);
+            }
+        }
+        self.check(sample)
+    }
+    fn check(&mut self, sample: Option<Activity>) -> Result<(), &'static str> {
+        if let Some((target, until)) = self.transfer {
+            let before = self.armed.ok_or(STOP)?;
+            let now = sample.ok_or(STOP)?;
+            if now.tick != before.tick || Instant::now() > until {
+                return Err(STOP);
+            }
+            if now.window == target {
+                self.armed = Some(now);
+                self.transfer = None;
+            }
+        }
+        verify(self.armed, sample)
+    }
+    fn arm(
+        &mut self,
+        sample: Option<Activity>,
+        hwnd: usize,
+        ordered: bool,
+    ) -> Result<(), &'static str> {
+        self.check(sample)?;
+        let live = sample.ok_or(STOP)?;
+        if live.window == hwnd && hwnd != 0 {
+            self.armed = Some(live);
+            self.transfer = None;
+        } else if ordered
+            && !self.offered
+            && self.armed == Some(live)
+            && self.transfer.is_none()
+            && hwnd != 0
+        {
+            // A completion sample can race with a late focus change. It
+            // must never be treated as permission to reverse this transfer.
+            self.offered = true;
+            self.vacancy = None;
+            self.transfer = Some((hwnd, Instant::now() + Duration::from_secs(3)));
+        } else {
+            return Err(STOP);
+        }
+        Ok(())
+    }
+}
+fn dispatch(req: Value, task: &mut Task, guard: &mut Guard) -> Reply {
+    guard.check(activity())?;
     match req["op"].as_str() {
         Some("arm") => {
             let hwnd = req["hwnd"].as_u64().filter(|x| *x > 0).ok_or(STOP)?;
-            let now = activity().filter(|a| a.window as u64 == hwnd).ok_or(STOP)?;
-            *guard = Some(now);
+            guard.arm(activity(), hwnd as usize, task.ordered_click())?;
             Ok(json!({"kind":"guarding"}))
         }
         Some("pause") => {
-            *guard = None;
+            *guard = Guard::default();
             Ok(json!({"kind":"paused"}))
         }
-        Some("check") if guard.is_some() => Ok(json!({"kind":"guarding"})),
+        Some("check") if guard.armed.is_some() => Ok(json!({"kind":"guarding"})),
+        Some("acted") => {
+            if guard.transfer.is_some() {
+                return Err(STOP);
+            }
+            let result = task.step(req)?;
+            guard.offered = false;
+            Ok(result)
+        }
         _ => task.step(req),
     }
 }
@@ -92,7 +196,7 @@ fn work() -> Result<(), &'static str> {
         }
     });
     let mut task = Task::new();
-    let mut guard = None;
+    let mut guard = Guard::default();
     let start = Instant::now();
     loop {
         if start.elapsed() >= Duration::from_secs(120) {
@@ -105,7 +209,7 @@ fn work() -> Result<(), &'static str> {
                     return Ok(());
                 }
             }
-            Err(RecvTimeoutError::Timeout) => verify(guard, activity())?,
+            Err(RecvTimeoutError::Timeout) => guard.poll(activity())?,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
@@ -119,6 +223,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_button_child_is_only_a_transient_of_its_approved_destination() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let mut guard = Guard::default();
+        guard.arm(sample(7, 12), 12, false).unwrap();
+        guard.arm(sample(7, 14), 16, true).unwrap_err();
+        guard.arm(sample(7, 12), 16, true).unwrap();
+        assert!(guard
+            .poll_with(sample(7, 20), |_, parent| parent == 16)
+            .is_ok());
+        assert!(guard
+            .poll_with(sample(7, 21), |_, parent| parent == 12)
+            .is_err());
+        assert!(guard.poll_with(sample(8, 20), |_, _| true).is_err());
+        assert!(guard.check(sample(7, 20)).is_err());
+        guard.poll(sample(7, 16)).unwrap();
+        assert!(guard.poll_with(sample(7, 20), |_, _| true).is_err());
+    }
+    #[test]
+    fn activation_gap_does_not_hide_input_or_a_third_window() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let mut g = Guard::default();
+        g.arm(sample(7, 12), 12, false).unwrap();
+        assert!(g.poll(sample(7, 0)).is_err());
+        g.arm(sample(7, 12), 14, true).unwrap();
+        g.poll(sample(7, 0)).unwrap();
+        assert!(g.check(sample(7, 0)).is_err());
+        assert!(g.poll(sample(8, 0)).is_err());
+        assert!(g.poll(sample(7, 13)).is_err());
+        g.poll(sample(7, 14)).unwrap();
+        assert!(g.poll(sample(7, 0)).is_err());
+    }
+    #[test]
+    fn one_armed_navigation_can_only_transfer_focus_to_the_expected_window() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let mut g = Guard::default();
+        g.arm(sample(10, 5), 5, false).unwrap();
+        assert!(g.arm(sample(10, 5), 7, false).is_err());
+        g.arm(sample(10, 5), 7, true).unwrap();
+        assert!(g.check(sample(11, 7)).is_err());
+        assert!(g.check(sample(10, 9)).is_err());
+        assert!(g.check(None).is_err());
+        g.check(sample(10, 7)).unwrap();
+        assert!(g.arm(sample(10, 7), 5, true).is_err());
+        assert!(g.check(sample(10, 5)).is_err());
+        g.arm(sample(10, 7), 7, false).unwrap();
+        assert!(g.check(sample(11, 7)).is_err());
+    }
     #[test]
     fn focus_change_input_or_unavailable_monitor_stops_dispatch() {
         let before = Some(Activity {

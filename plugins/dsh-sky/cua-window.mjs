@@ -1,4 +1,5 @@
 import { win32 } from "node:path";
+import { randomUUID } from "node:crypto";
 
 const unavailable = "未能安全读取所选应用的窗口，请重新选择。";
 const stale = "窗口或控件已变化，本次操作已停止。";
@@ -11,6 +12,8 @@ const invalidFrame = "无法核实本次窗口画面，请检查截图权限和�
 async function windowProgram(cua, inspect, input) {
   const reply = (data) => inspect("DSHSKY:" + JSON.stringify(data) + ":END");
   const fail = (error) => reply({ error });
+  const invokeOnly = input.action?.kind === "invokeOnly";
+  if (invokeOnly && input.visual) return fail("unsafe");
   const caps = await cua.getCapabilities();
   if (caps.sessionLocked !== false || caps.permissions?.accessibility !== true)
     return fail("locked");
@@ -21,29 +24,58 @@ async function windowProgram(cua, inspect, input) {
   )
     return fail("frame");
 
-  // Windows omits PIDs. The outer guard owns native HWND/PID/lifetime checks.
-  // Never select by display name or launch an application that is not running.
-  const found = await cua.findApps(input.path);
-  const sameProcess = (a) =>
-    a.isRunning === true && (a.pid === undefined || a.pid === input.pid);
-  if (found.length !== 1 || !sameProcess(found[0])) return fail("app");
-  const id = found[0].id;
-  // An explicit executable lookup is authoritative for running state.
-  // listApps can identify the very same window by its shell AUMID instead.
-  if (typeof id !== "string" || !id) return fail("app");
-  const running = (await cua.listApps()).filter((a) => a.id === id);
-  if (
-    running.length > 1 ||
-    (running.length && !sameProcess(running[0])) ||
-    (!running.length && id.toLowerCase() !== input.path.toLowerCase())
-  )
-    return fail("app");
-  const app = await cua.getApp(id);
+  // Harness keeps one PTC context per private MCP process. Retain its
+  // authorized application object only. Its bridge resolves the *current*
+  // tool authority for every method. getApp(id) can launch a closed app,
+  // so never use it a second time, even if the interpreter lost its state.
+  const saved = globalThis[input.slot];
+  if (input.binding) {
+    if (
+      !saved ||
+      saved.path !== input.path ||
+      saved.pid !== input.pid ||
+      saved.id !== input.binding[0] ||
+      saved.windowId !== input.binding[1] ||
+      saved.app.appHandle !== saved.handle
+    )
+      return fail("changed");
+  } else if (saved) return fail("changed");
+  let app = saved?.app,
+    id = saved?.id,
+    checkPid = saved?.checkPid;
+  // Windows omits PIDs. The host verifies HWND, PID, process creation time
+  // and executable on every request. Keep fresh discovery when a provider
+  // exposes an independent PID that must also be checked.
+  if (!saved || checkPid) {
+    const found = await cua.findApps(input.path);
+    const sameProcess = (a) =>
+      a.isRunning === true && (a.pid === undefined || a.pid === input.pid);
+    if (found.length !== 1 || !sameProcess(found[0])) return fail("app");
+    id = found[0].id;
+    // An explicit executable lookup is authoritative for running state.
+    // listApps can identify the very same window by its shell AUMID instead.
+    if (typeof id !== "string" || !id) return fail("app");
+    const running = (await cua.listApps()).filter((a) => a.id === id);
+    if (
+      running.length > 1 ||
+      (running.length && !sameProcess(running[0])) ||
+      (!running.length && id.toLowerCase() !== input.path.toLowerCase())
+    )
+      return fail("app");
+    checkPid = found[0].pid !== undefined || running[0]?.pid !== undefined;
+    if (saved && (saved.id !== id || !checkPid)) return fail("changed");
+    if (!saved) {
+      app = await cua.getApp(id);
+      if (typeof app.appHandle !== "string" || !app.appHandle)
+        return fail("app");
+    }
+  }
   const currentBinding = async () => {
     const matches = (await app.getWindows()).filter(
       (w) => w.title === input.title,
     );
     if (
+      (saved && app.appHandle !== saved.handle) ||
       matches.length !== 1 ||
       !matches[0].isOnScreen ||
       matches[0].onCurrentSpace === false
@@ -62,13 +94,28 @@ async function windowProgram(cua, inspect, input) {
     JSON.stringify(input.binding) !== JSON.stringify(binding)
   )
     return fail("changed");
+  function retainApp() {
+    if (saved) return;
+    const value = Object.freeze({
+      path: input.path,
+      pid: input.pid,
+      id,
+      windowId,
+      checkPid,
+      app,
+      handle: app.appHandle,
+    });
+    Object.defineProperty(globalThis, input.slot, { value });
+  }
   const window = await app.getWindow(windowId);
   if (window.windowId !== windowId) return fail("changed");
+  const maxElements = invokeOnly ? 10000 : 600;
+  const maxDepth = invokeOnly ? 100 : 28;
   const tree = await window.getAccessibilityTree({
     details: true,
     showDiff: false,
-    maxElements: 600,
-    maxDepth: 28,
+    maxElements,
+    maxDepth,
   });
   // Reading accessibility data can take seconds. Recheck before exposing
   // an observation or acting on it, even inside a single MCP request.
@@ -76,6 +123,18 @@ async function windowProgram(cua, inspect, input) {
     return fail("changed");
   const seen = new Set();
   const nodes = [];
+  // Track all button names before filtering or reducing the plan to 100
+  // controls. A background invocation needs a complete, unambiguous tree.
+  const names = new Map();
+  const key = (s) => s.normalize("NFKC").trim().toLowerCase();
+  const navigation =
+    /^(?:next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoom ?in|zoom ?out|上一页|下一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新)$/i;
+  const dangerous =
+    /提交|发送|删除|移除|支付|付款|购买|下载|上传|分享|授权|同意|登录|退出|确认|保存|submit|send|delete|remove|pay|purchase|buy|download|upload|share|grant|approve|install|authorize|sign.?in|sign.?out|login|confirm|save/i;
+  let incomplete =
+    /\[(?:Child list incomplete|One child could not be read|[^\]\n]*truncat)/i.test(
+      tree,
+    );
   const point = input.action?.kind === "point" ? input.action : null;
   if (
     point &&
@@ -96,12 +155,18 @@ async function windowProgram(cua, inspect, input) {
       /^\s*- \[(-?\d+(?:\/-?\d+)+)\] ([A-Za-z]+)((?: (?:disabled|focused|(?:selected|expanded|valueWritable|selectionWritable)=[A-Za-z]+))*)(.*)$/.exec(
         line,
       );
-    if (!row) continue;
+    if (!row) {
+      if (/^\s*- \[/.test(line)) incomplete = true;
+      continue;
+    }
+    if (line.search(/\S/) >= 2 * (maxDepth - 1)) incomplete = true;
     const [, id, role, flags, rest] = row;
     if (seen.has(id)) return fail("changed");
     seen.add(id);
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
+    if (role === "Button")
+      names.set(key(name), (names.get(key(name)) ?? 0) + 1);
     const privateField = sensitive.test(rest) || sensitive.test(name);
     if (
       input.visual &&
@@ -165,7 +230,27 @@ async function windowProgram(cua, inspect, input) {
       / valueWritable=true\b/i.test(flags) &&
       patterns.includes("Value") &&
       /^ = ""(?: |$)/.test(tail);
-    nodes.push({ id, role, name, focused, typeable, scrollable, rect });
+    const node = { id, role, name, focused, typeable, scrollable, rect };
+    if (
+      role === "Button" &&
+      navigation.test(name) &&
+      !dangerous.test(rest) &&
+      patterns.includes("Invoke") &&
+      rect[0] >= binding[2] &&
+      rect[1] >= binding[3] &&
+      rect[0] + rect[2] <= binding[2] + binding[4] &&
+      rect[1] + rect[3] <= binding[3] + binding[5]
+    ) {
+      node.navigation = true;
+    }
+    nodes.push(node);
+  }
+  for (const n of nodes) {
+    if (
+      n.navigation &&
+      (incomplete || seen.size >= maxElements || names.get(key(n.name)) !== 1)
+    )
+      delete n.navigation;
   }
   if (!nodes.length && !input.allowEmpty && !input.visual) return fail("empty");
   if (input.visual) {
@@ -179,6 +264,7 @@ async function windowProgram(cua, inspect, input) {
     )
       return fail("frame");
     if (!input.action) {
+      retainApp();
       // DSH projects the inspected image as a separate inline MCP block.
       // Never send image paths, image IDs or program objects to the planner.
       reply({
@@ -212,7 +298,17 @@ async function windowProgram(cua, inspect, input) {
     // input. Use the target's UIA patterns only. No keystroke fallback.
     const action = input.action;
     let result;
-    if (action.kind === "click" && node.name.trim()) {
+    if (invokeOnly) {
+      if (
+        node.role !== "Button" ||
+        node.navigation !== true ||
+        !(await window.listActions(node.id)).includes("Invoke.Invoke")
+      )
+        return fail("unsafe");
+      if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
+        return fail("changed");
+      result = await window.performAction(node.id, "Invoke.Invoke");
+    } else if (action.kind === "click" && node.name.trim()) {
       if (
         node.role === "Button" &&
         (await window.listActions(node.id)).includes("Invoke.Invoke")
@@ -243,10 +339,14 @@ async function windowProgram(cua, inspect, input) {
     } else {
       return fail("unsafe");
     }
-    if (result?.dispatched !== true || result.foregroundChanged === true)
-      return fail("dispatch");
+    if (result?.dispatched !== true) return fail("dispatch");
+    if (result.foregroundChanged === true) {
+      if (!invokeOnly) return fail("dispatch");
+      return reply({ dispatched: true, foregroundChanged: true });
+    }
     return reply({ dispatched: true });
   }
+  retainApp();
   return reply({ binding, nodes: rankedNodes() });
   function rankedNodes() {
     if (nodes.length > 100) {
@@ -459,7 +559,30 @@ function boxFor([left, top, width, height], bounds) {
   if (w > 0 && h > 0) return [x, y, w, h];
 }
 
+function navigationCenter(view, action) {
+  if (
+    !view ||
+    view.shot ||
+    action?.kind !== "click" ||
+    Object.keys(action).length !== 2
+  )
+    return;
+  const node = view.nodes.find((n) => n.id === action.id);
+  if (node?.role !== "Button" || node.navigation !== true) return;
+  const [left, top, width, height] = node.rect;
+  const x = Math.floor(left + width / 2),
+    y = Math.floor(top + height / 2);
+  if (
+    Number.isSafeInteger(x) &&
+    Number.isSafeInteger(y) &&
+    x >= left &&
+    y >= top
+  )
+    return { x, y };
+}
+
 export function createCuaWindow(mcp, target) {
+  const slot = "dshSkyApp_" + randomUUID();
   const { app, path, pid, title } = target;
   if (
     !Number.isSafeInteger(pid) ||
@@ -494,6 +617,7 @@ export function createCuaWindow(mcp, target) {
       throw Error(unavailable);
     signal.throwIfAborted();
     const args = JSON.stringify({
+      slot,
       path,
       pid,
       title: currentTitle,
@@ -551,11 +675,19 @@ export function createCuaWindow(mcp, target) {
       );
       return visual ? { nodes, frame: data.frame, bounds } : { nodes };
     },
-    async act(action, signal) {
+    buttonCenter(action) {
+      return navigationCenter(pending, action);
+    },
+    async act(action, signal, { invokeOnly = false } = {}) {
       // Consume before the first await. A timeout or an uncertain dispatch
       // must never permit retrying the same observation.
       const previous = pending;
       pending = undefined;
+      if (
+        typeof invokeOnly !== "boolean" ||
+        (invokeOnly && !navigationCenter(previous, action))
+      )
+        throw Error(unsafe);
       if (action?.kind === "point") {
         const { kind, x, y } = action;
         if (
@@ -579,10 +711,14 @@ export function createCuaWindow(mcp, target) {
       const result = await execute(
         signal,
         previous.title,
-        instruction(node, action),
+        invokeOnly ? { kind: "invokeOnly" } : instruction(node, action),
         node,
       );
       if (result.dispatched !== true) throw Error(unavailable);
+      if (result.foregroundChanged === true) {
+        if (!invokeOnly) throw Error(stale);
+        return { dispatched: true, foregroundChanged: true };
+      }
       return { dispatched: true };
     },
   };

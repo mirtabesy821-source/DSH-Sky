@@ -63,6 +63,7 @@ const signal = new AbortController().signal;
 
 function fixture() {
   const state = {
+    reads: { capabilities: 0, find: 0, list: 0, open: 0, windows: 0, tree: 0 },
     captures: 0,
     shot: { ...screenshot },
     image: { type: "image", mimeType: frame.mediaType, data: frame.data },
@@ -80,6 +81,7 @@ function fixture() {
       },
     ],
     capabilities: {
+      platform: "windows",
       sessionLocked: false,
       coordinateSpace: "screenshot-pixels",
       permissions: { accessibility: true, screenRecording: true },
@@ -97,6 +99,7 @@ function fixture() {
       return state.shot;
     },
     async getAccessibilityTree(options) {
+      state.reads.tree++;
       assert.equal(options.details, true);
       assert.equal(options.showDiff, false);
       return state.rows.join("\n");
@@ -113,29 +116,51 @@ function fixture() {
   };
   const cua = {
     async getCapabilities() {
+      state.reads.capabilities++;
       return state.capabilities;
     },
     async findApps(path) {
+      state.reads.find++;
       assert.equal(path, target.path);
       return state.apps;
     },
     async listApps() {
+      state.reads.list++;
       return state.apps;
     },
     async getApp(id) {
+      state.reads.open++;
       assert.equal(id, target.path);
-      return {
+      return (state.bound = {
+        appHandle: "test-process-" + state.reads.open,
         async getWindows() {
+          state.reads.windows++;
+          if (state.revoked) throw Error("APP_ACCESS_REVOKED");
+          // A native app handle cannot enumerate the windows of an exited
+          // or replaced process. This is separate from the discovery API.
+          if (
+            !state.apps.some(
+              (a) =>
+                a.id === id &&
+                a.isRunning &&
+                (a.pid === undefined || a.pid === target.pid),
+            )
+          )
+            return [];
           return state.windows;
         },
         async getWindow(windowId) {
           assert.equal(windowId, "123");
           return window;
         },
-      };
+      });
     },
   };
+  let realm = vm.createContext({ cua });
   const mcp = {
+    reset() {
+      realm = vm.createContext({ cua });
+    },
     async run(code, cancel) {
       cancel.throwIfAborted();
       state.commands.push(code);
@@ -146,10 +171,8 @@ function fixture() {
             ? state.image
             : { type: "text", text: value + "\n" },
         );
-      await vm.runInNewContext("(async () => {\n" + code + "\n})()", {
-        cua,
-        inspect,
-      });
+      realm.inspect = inspect;
+      await vm.runInContext("(async () => {\n" + code + "\n})()", realm);
       blocks.push({
         type: "text",
         text: "File sandbox enforcement is partial on this host.",
@@ -161,6 +184,228 @@ function fixture() {
   return { state, window, cua, mcp, client: createCuaWindow(mcp, target) };
 }
 
+test("reuse one authorized PTC application object while refreshing windows, capabilities and UIA before every action", async () => {
+  const { state, client } = fixture();
+  await client.observe(signal);
+  await client.act({ kind: "click", id: "1/2/-3" }, signal);
+  state.rows[0] = button.replace("选项", "下一页");
+  const second = await client.observe(signal);
+  assert.equal(second.nodes[0].name, "下一页");
+  state.rows[0] = button;
+  await assert.rejects(client.act({ kind: "click", id: "1/2/-3" }, signal));
+  assert.deepEqual(state.reads, {
+    capabilities: 4,
+    find: 1,
+    list: 1,
+    open: 1,
+    windows: 8,
+    tree: 4,
+  });
+  assert.equal(state.calls.length, 1);
+});
+test("a lost PTC environment, revoked authority or replaced app handle stops without reacquiring a target", async () => {
+  for (const mutate of [
+    ({ mcp }) => mcp.reset(),
+    ({ state }) => {
+      state.revoked = true;
+    },
+    ({ state }) => {
+      state.bound.appHandle = "replacement";
+    },
+  ]) {
+    const h = fixture();
+    await h.client.observe(signal);
+    mutate(h);
+    await assert.rejects(h.client.act({ kind: "click", id: "1/2/-3" }, signal));
+    assert.equal(h.state.reads.open, 1);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("providers exposing a PID must keep proving it on every use of the original handle", async () => {
+  for (const pid of [target.pid + 1, undefined]) {
+    const { client, state } = fixture();
+    state.apps[0].pid = target.pid;
+    await client.observe(signal);
+    state.apps[0].pid = pid;
+    await assert.rejects(client.act({ kind: "click", id: "1/2/-3" }, signal));
+    assert.equal(state.reads.open, 1);
+    assert.equal(state.reads.find, 2);
+    assert.equal(state.calls.length, 0);
+  }
+});
+test("two adapters sharing one task keep independent native handles", async () => {
+  const { state, client, mcp } = fixture();
+  const other = createCuaWindow(mcp, target);
+  await client.observe(signal);
+  await other.observe(signal);
+  await client.observe(signal);
+  await other.observe(signal);
+  assert.equal(state.reads.open, 2);
+  assert.equal(state.reads.tree, 4);
+});
+const background = { invokeOnly: true },
+  nextButton = { kind: "click", id: "1/2/-3" };
+function navigationFixture(label = "Next") {
+  const h = fixture();
+  h.state.rows = [button.replace("选项", label)];
+  h.window.listActions = async () => ["Invoke.Invoke"];
+  return h;
+}
+test("Invoke reports an owner focus transfer to the native guard for verification", async () => {
+  const h = navigationFixture();
+  h.state.result = { dispatched: true, foregroundChanged: true };
+  await h.client.observe(signal);
+  const status = await h.client.act(nextButton, signal, background);
+  assert.equal(status.foregroundChanged, true);
+  assert.equal(h.state.calls.length, 1);
+});
+test("background actions dispatch a single named UIA navigation Invoke and never store a stale center", async () => {
+  for (const label of [
+    "Next",
+    "Back",
+    "展开",
+    "Home",
+    "上一页",
+    "查找",
+    "Zoom In",
+  ]) {
+    const { client, state, window } = navigationFixture(label);
+    state.windows[0].bounds.x = -300;
+    state.rows[0] = state.rows[0].replace("[2,3,", "[-298,3,");
+    const read = window.getAccessibilityTree;
+    window.getAccessibilityTree = async (options) => {
+      if (state.reads.tree === 1) {
+        assert.equal(options.maxElements, 10000);
+        assert.equal(options.maxDepth, 100);
+      }
+      return read(options);
+    };
+    const view = await client.observe(signal);
+    assert.deepEqual(client.buttonCenter(nextButton), { x: -292, y: 10 });
+    assert.equal(
+      client.buttonCenter({ ...nextButton, kind: "type" }),
+      undefined,
+    );
+    assert.equal(view.nodes[0].rect, undefined);
+    await client.act(nextButton, signal, background);
+    assert.equal(client.buttonCenter(nextButton), undefined);
+    await assert.rejects(client.act(nextButton, signal, background));
+    assert.deepEqual(state.calls, [
+      ["performAction", "1/2/-3", "Invoke.Invoke"],
+    ]);
+    assert.equal(state.captures, 0);
+  }
+});
+test("background buttons reject non-navigation, deceptive controls, duplicate names outside the plan and incomplete UIA", async () => {
+  for (const patch of [
+    (h) => {
+      h.state.rows = [button];
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Next", "Next: Pay");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Next", "下一页并提交");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Button", "Hyperlink");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Invoke", "Toggle");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace(
+        "patterns=",
+        'automationId="SubmitPayment" patterns=',
+      );
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("2,3", "-99,3");
+    },
+    (h) => {
+      h.state.rows.push("[Child list incomplete.]");
+    },
+    (h) => {
+      h.state.rows.push("[One child could not be read.]");
+    },
+    (h) => {
+      h.state.rows.push("[Tree truncated.]");
+    },
+    (h) => {
+      h.state.rows.push(
+        ...Array.from(
+          { length: 110 },
+          (_, i) => "- [3/" + i + '] Text "info" bounds=[1,2,3,4]',
+        ),
+        '- [2/3] Button disabled "next" bounds=[2,3,12,14]',
+      );
+    },
+  ]) {
+    const h = navigationFixture();
+    patch(h);
+    await h.client.observe(signal);
+    assert.equal(h.client.buttonCenter(nextButton), undefined);
+    await assert.rejects(h.client.act(nextButton, signal, background));
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("Invoke-only rechecks the entire refreshed tree, native capability and binding and never falls back to a click", async () => {
+  for (const patch of [
+    (h) => {
+      h.window.listActions = async () => [];
+    },
+    (h) => {
+      h.window.listActions = async () => {
+        h.state.windows[0].bounds.width++;
+        return ["Invoke.Invoke"];
+      };
+    },
+    (h) => {
+      h.state.rows.push('- [2/44] Button "Next" bounds=[10,10,10,10]');
+    },
+    (h) => {
+      h.state.rows.push("[Child list incomplete.]");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Invoke", "Toggle");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("Next", "Back");
+    },
+    (h) => {
+      h.state.rows[0] = h.state.rows[0].replace("2,3", "3,4");
+    },
+  ]) {
+    const h = navigationFixture();
+    await h.client.observe(signal);
+    patch(h);
+    await assert.rejects(h.client.act(nextButton, signal, background));
+    assert.deepEqual(h.state.calls, []);
+  }
+  const h = navigationFixture();
+  h.state.result = { dispatched: false };
+  await h.client.observe(signal);
+  await assert.rejects(h.client.act(nextButton, signal, background));
+  assert.deepEqual(h.state.calls, [
+    ["performAction", "1/2/-3", "Invoke.Invoke"],
+  ]);
+});
+test("Invoke-only rejects visual observations, points, typing and scrolling before making a new call", async () => {
+  for (const [action, options] of [
+    [point, visual],
+    [nextButton, visual],
+    [{ kind: "type", id: "2/1", text: "hello" }],
+    [{ kind: "scroll", id: "2/2", lines: 1 }],
+    [{ ...nextButton, key: "Enter" }],
+  ]) {
+    const h = navigationFixture();
+    h.state.rows.push(edit, list);
+    await h.client.observe(signal, target.title, options);
+    await assert.rejects(h.client.act(action, signal, background));
+    assert.equal(h.state.commands.length, 1);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
 test("no screenshots or point actions before explicit visual consent, including an empty UIA tree", async () => {
   const { client, state } = fixture();
   await client.observe(signal);

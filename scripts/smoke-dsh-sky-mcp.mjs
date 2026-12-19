@@ -18,7 +18,11 @@ const target = {
   hwnd: 47n,
   started: 1n,
 };
-function fixture() {
+function fixture(first) {
+  function discover(value) {
+    if (!first) throw Error("Unexpected application rediscovery");
+    return value;
+  }
   const app = { id: "C:\\Example\\Example.exe", isRunning: true };
   const win = {
     windowId: "demo",
@@ -52,12 +56,14 @@ function fixture() {
       sessionLocked: false,
       permissions: { accessibility: true },
     }),
-    findApps: async () => [app],
-    listApps: async () => [app],
-    getApp: async () => ({
-      getWindows: async () => [win],
-      getWindow: async () => win,
-    }),
+    findApps: async () => discover([app]),
+    listApps: async () => discover([app]),
+    getApp: async () =>
+      discover({
+        appHandle: "example-handle",
+        getWindows: async () => [win],
+        getWindow: async () => win,
+      }),
   };
 }
 const selected = { provider: "deepseek-account", model: "fixture" };
@@ -141,7 +147,13 @@ const result = await runControl(
         async run(code, s) {
           if (!calls++) assert.ok(await confirm("Example", "Example"));
           const sandbox =
-            "await (async (cua) => { " + code + " })((" + fixture + ")());";
+            "await (async (cua) => { " +
+            code +
+            " })((" +
+            fixture +
+            ")(" +
+            (calls === 1) +
+            "));";
           return service.run(sandbox, s);
         },
       };

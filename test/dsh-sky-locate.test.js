@@ -6,6 +6,21 @@ const {
   parseLaunch,
 } = require("../plugins/dsh-sky/actions.mjs");
 
+test("a background button must stay inside the same visible window and be unobscured", () => {
+  const d = desktop(note, wechat);
+  const target = d.locate("在微信里搜索天气").target;
+  d.win.WindowFromPoint = (p) => {
+    assert.equal(p, 13n + (20n << 32n));
+    return 101n;
+  };
+  assert.equal(d.inspect(target, { x: 13, y: 20 }).hwnd, 101n);
+  assert.throws(() => d.inspect(target, { x: 0, y: 20 }));
+  d.win.WindowFromPoint = () => 100n;
+  assert.throws(() => d.inspect(target, { x: 13, y: 20 }), /遮挡/);
+  d.state.items.get(101n).minimized = true;
+  assert.throws(() => d.inspect(target));
+  assert.deepEqual(d.state.activated, []);
+});
 function desktop(...windows) {
   const items = new Map(
     windows.map((item, i) => [

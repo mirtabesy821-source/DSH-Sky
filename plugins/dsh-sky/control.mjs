@@ -75,6 +75,9 @@ export async function runControl(
     model,
     desktop,
     current,
+    ordered = false,
+    foregroundGuard,
+    invokePoint,
     reviewing = false;
   const apps = [];
   let stepStart = 0,
@@ -152,7 +155,19 @@ export async function runControl(
     pinned();
     await checkTarget(scope, current.target.app);
     pinned();
-    const target = desktop.current();
+    if (foregroundGuard) {
+      await checkTarget(scope, foregroundGuard.app);
+      pinned();
+      const front = desktop.current();
+      if (
+        !sameWindow(front, foregroundGuard) ||
+        front.title !== foregroundGuard.title
+      )
+        throw Error(changed);
+    }
+    const target = foregroundGuard
+      ? desktop.inspect(current.target, invokePoint)
+      : desktop.current();
     if (
       !sameWindow(target, current.target) ||
       (current.observedTitle !== undefined &&
@@ -167,6 +182,7 @@ export async function runControl(
     await request({ op: "arm", hwnd: Number(target.hwnd) });
   }
   async function review(prompt, options = {}, point) {
+    if (foregroundGuard) throw Error("后台仅允许明确的普通导航按钮，已停止。");
     if (reviewing || !prompt || prompt.length > (options.appGrant ? 165 : 90))
       return false;
     reviewing = true;
@@ -206,7 +222,10 @@ export async function runControl(
     const who = appName === label ? label : appName + " / " + label;
     const offerVisual = model.vision === true;
     const suffix =
-      "仅本任务允许按需启动、连续操作。任务和控件名交给 DeepSeek，可能计费。" +
+      (ordered
+        ? "仅本任务连续操作，可后台调用已授权窗口的指定导航按钮。"
+        : "仅本任务允许按需启动、连续操作。") +
+      "任务和控件名可交给 DeepSeek，可能计费。" +
       (offerVisual ? "选画面会一并发送窗口截图，可能缓存。" : "");
     const header = "授权「" + who + "」";
     const room = 165 - header.length - suffix.length - 7;
@@ -239,7 +258,32 @@ export async function runControl(
     if (current) {
       const live = await verify();
       current.target = live;
+      const returning = matches[0];
+      // A fully named route can revisit a controls-only window without
+      // moving focus. Keep the original foreground guard armed throughout.
+      if (
+        ordered &&
+        returning?.granted &&
+        !returning.visual &&
+        !current.visual &&
+        typeof desktop.inspect === "function"
+      ) {
+        const front = foregroundGuard ?? live;
+        const found = desktop.locate(text, name);
+        if (
+          !found.target ||
+          !sameWindow(found.target, returning.target) ||
+          found.target.title !== returning.target.title
+        )
+          throw Error(changed);
+        current = returning;
+        current.observedTitle = current.target.title;
+        foregroundGuard = sameWindow(front, current.target) ? undefined : front;
+        await verify();
+        return;
+      }
       await request({ op: "pause" });
+      foregroundGuard = undefined;
     }
     const found = desktop.locate(text, name);
     if (name && found.reason === "unknown")
@@ -334,21 +378,32 @@ export async function runControl(
   async function run() {
     desktop = deps.desktop();
     rust = deps.backend({ signal, onStop: (error) => local.abort(error) });
-    client = deps.mcp({ signal, confirm: grant, beforeRun: () => verify() });
+    client = deps.mcp({
+      signal,
+      confirm: grant,
+      async beforeRun() {
+        await verify();
+        if (invokePoint)
+          await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+      },
+    });
+    // A cached model can resolve before Rust replies. Its pipe accepts one
+    // request at a time, so even the first arm must wait for start.
+    const started = request({ op: "start", goal: text });
     async function prepare() {
       model = await deps.resolve(scope, signal, true);
       if (!["deepseek-account", "deepseek-official"].includes(model.provider))
         throw Error(unavailable);
+      const first = await started;
       pinned();
-      await choose();
+      // A fully named sequence starts with its own destination. Do not
+      // bind the current foreground window while waiting for that switch.
+      ordered = first.kind === "switch";
+      if (first.kind === "observe") await choose();
     }
     // Warm only this task's private connection while resolving the configured
     // model and finding its target. No MCP tools run until all gates are ready.
-    let [next] = await Promise.all([
-      request({ op: "start", goal: text }),
-      client.ready(),
-      prepare(),
-    ]);
+    let [next] = await Promise.all([started, client.ready(), prepare()]);
     startStep();
     while (!signal.aborted) {
       switch (next.kind) {
@@ -386,9 +441,36 @@ export async function runControl(
         case "execute": {
           await verify();
           caption("正在操作 " + current.target.app + " · 移动鼠标可接管");
-          const result = await current.view.act(next.action, signal);
+          let result;
+          try {
+            if (foregroundGuard) {
+              if (!ordered || current.visual || next.action.kind !== "click")
+                throw Error(changed);
+              invokePoint = current.view.buttonCenter(next.action);
+              if (!invokePoint) throw Error("无法核对后台按钮，已停止。");
+              await verify();
+            }
+            result = await current.view.act(next.action, signal, {
+              invokeOnly: !!foregroundGuard,
+            });
+          } finally {
+            invokePoint = undefined;
+          }
           if (result?.dispatched !== true)
             throw Error("无法确认操作已投递，请检查窗口。");
+          if (foregroundGuard) {
+            // Some UIA implementations focus the invoked owner. End the
+            // one-way transfer as soon as the dispatch returns.
+            const front = desktop.current();
+            if (sameWindow(front, current.target)) foregroundGuard = undefined;
+            else if (
+              result.foregroundChanged === true ||
+              !sameWindow(front, foregroundGuard) ||
+              front.title !== foregroundGuard.title
+            )
+              throw Error(changed);
+            await request({ op: "arm", hwnd: Number(front.hwnd) });
+          }
           onTiming?.({
             stepMs: Math.max(0, performance.now() - stepStart - approvalMs),
             modelMs,
@@ -397,15 +479,17 @@ export async function runControl(
           // An action can change the document title. The next observation
           // must still come from the same native and MCP window.
           current.observedTitle = undefined;
-          await deps.delay(next.action.kind === "type" ? 65 : 100, signal);
-          await verify();
+          const settle = next.action.kind === "type" ? 65 : 100;
           next = await request({ op: "acted" });
+          // Changing applications already includes a foreground-settle wait.
+          // Stay guarded through both the outgoing and incoming window checks.
+          if (next.kind !== "switch") await deps.delay(settle, signal);
+          await verify();
           break;
         }
         case "switch":
           await choose(next.app);
           next = await request({ op: "switched" });
-          startStep();
           break;
         case "done":
           return next.message;
