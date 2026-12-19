@@ -165,7 +165,7 @@ test("continuous silence reaches the default 30-second deadline without submitti
   const result = mic.record({ handsFree: true });
   await mic.ready;
   t.mock.timers.tick(30000);
-  await assert.rejects(result, /没.*声音/);
+  await assert.rejects(result, { code: "NO_SPEECH", message: /没.*声音/ });
   mic.cleanup();
 });
 

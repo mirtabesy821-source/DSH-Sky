@@ -108,3 +108,18 @@ test("the desktop program stays under the current sandbox policy", () => {
   claim(agent, 2, { kind: "user", rpcId: randomUUID() });
   assert.equal(check(agent, "cua_run_code", request), undefined);
 });
+
+test("an interruption admitted after its intended turn cannot operate the desktop", () => {
+  const { claim, check } = host();
+  const agent = { session: {} };
+  const message = { kind: "user", rpcId: "opensky:steer:5:" + randomUUID() };
+  claim(agent, 5, message);
+  assert.equal(check(agent, "cua_run_code"), undefined);
+  assert.match(check(agent, "bash"), /Opensky/);
+  claim(agent, 6, message);
+  claim(agent, 6, voice());
+  assert.match(check(agent, "cua_run_code"), /Opensky/);
+  assert.match(check(agent, "cua", {}, {}), /Opensky/);
+  claim(agent, 7, { kind: "user", rpcId: randomUUID() });
+  assert.equal(check(agent, "bash"), undefined);
+});

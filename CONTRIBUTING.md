@@ -1,5 +1,9 @@
 # Contributing to Opensky
 
+For this fork's **DeepSeek Harness plugin**, start with the [plugin development guide](docs/opensky-plugin.md). Run `node scripts/test-opensky.js` with Node.js 24. Include a regression test and a short account of any permissions, desktop effects or data transfers that change. Keep local profiles and real recordings out of pull requests.
+
+The remaining instructions cover the upstream standalone client.
+
 If a click lands a few pixels off on your display or Opensky cuts you off mid-sentence, I’d like to hear about it. A [bug report](https://github.com/saadkamal/opensky/issues/new?template=bug.yml) with a command I can try is a good place to start.
 
 ## What helps most right now

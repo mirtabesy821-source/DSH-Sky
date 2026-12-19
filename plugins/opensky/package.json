@@ -1,8 +1,8 @@
 {
   "name": "dsh-plugin-opensky",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Opensky · 在当前 Harness 会话中用中文语音或文字操作电脑，支持中途引导和停止。",
+  "description": "Opensky · 在 DeepSeek Harness 内通过全局快捷键唤起中文连续对话，支持跨应用插话、语音朗读和停止。",
   "license": "MIT",
   "icon": "./icon.svg",
   "main": "./index.mjs",
@@ -14,6 +14,8 @@
   },
   "files": [
     "index.mjs",
+    "wake.mjs",
+    "native.mjs",
     "client.js",
     "icon.svg",
     "cordis.patch.yml"

@@ -1,17 +1,32 @@
-# Opensky · DeepSeek Harness 原生插件
+# Opensky for DeepSeek Harness
 
-**[打开插件目录与安装说明](plugins/opensky/README.md)** · Windows x64 · Harness Desktop 0.3.0-rc.4
+**在其他应用里按 Ctrl + Alt + J，唤起 Harness 里的语音面板。** 点击「开始连续对话」，说出第一条指令。你可以在任务进行中补充要求，再按同一个全局快捷键结束。
 
-在 Harness 新建「标准模式」会话。点击输入栏里的波形图标，或在窗口内按 **Ctrl + Shift + L**，即可用语音或文字操作电脑。插件沿用当前会话、模型和应用授权，可以中途补充指令或停止。无需启动独立应用。
+[安装和使用](plugins/opensky/README.md) · [开发与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
 
-| 目录 | 用途 |
-| --- | --- |
-| [plugins/opensky](plugins/opensky/) | 当前推荐的 Cordis 插件，附可直接加载的客户端 |
-| [app](app/) | 保留的独立版，基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2)，见[独立版说明](docs/deepseek-harness.md) |
+Opensky is a Windows plugin for DeepSeek Harness. Start a voice conversation, steer a desktop task while it runs, and optionally hear replies in a local Chinese voice. It reuses the current session and application approvals. Cloud transcription sends audio to DeepSeek and may incur charges.
 
-插件使用 Harness 自带语音服务。界面会在录音前标明本地或云端转写。独立版使用本地 Whisper。阅读[两种运行方式的权限说明](SECURITY.md#opensky-native-plugin)。
+<img src="docs/opensky-preview.png" width="500" alt="Opensky 面板，包含单次语音、连续对话、全局快捷键和云端转写提示">
 
-本分支暂未发布安装包。下方是上游项目介绍，其中的下载链接提供上游版本，不包含这次改动。
+*界面预览来自隔离环境，使用示例会话。*
+
+## 快速开始
+
+1. 在 Windows x64 版 DeepSeek Harness 中安装 [plugins/opensky](plugins/opensky) 目录，启用「自动电脑操作」和「语音输入」。已验证版本为 Desktop 0.3.0-rc.4。
+2. 新建「标准模式」会话，点击输入栏波形图标。查看面板下方的转写方式。云端模式会将录音发送给 DeepSeek，可能计费。
+3. 想先核对文字时，点「说话」。想连续下达指令时，点「开始连续对话」。连续模式会逐句自动发送，桌面浮条显示何时正在收音。
+4. 试试「在空白记事本里列出三条出行准备事项，不保存」。接着说「把第二条改成带充电器」。需要授权时，请在 Harness 里确认目标窗口。
+
+插件复用 Harness 的模型、会话和 Windows 电脑操作服务。它支持分句转写、可选本机朗读和跨应用状态提示。推理速度、屏幕观察频率和实际操作能力取决于宿主和模型。当前没有连续视频理解、任意屏幕标注或全双工语音。
+
+## 参与开发
+
+用 Node.js 24 运行 `node scripts/test-opensky.js`，无需安装独立桌面版的依赖。用 PowerShell 运行 `./scripts/package-opensky.ps1`，在 `dist/` 得到插件压缩包和 SHA-256 校验文件。仓库当前供私有验证，尚未公开发布。
+
+此分支保留了基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2) 的[独立客户端](docs/deepseek-harness.md)。下方折叠内容和下载链接属于上游独立版，不含本插件。
+
+<details>
+<summary>上游 Opensky 独立版介绍与致谢</summary>
 
 ---
 
@@ -384,3 +399,5 @@ I built Opensky with **[GPT-6.3 Astra](https://developers.openai.com/api/docs/mo
 Opensky is an independent project. You can use, change and fork the app under the [MIT license](LICENSE). The desktop drivers, tests and artwork are here too. You don’t need an Opensky account or a private backend. Third-party tools, models and hosted services have their own terms. [Benchmark credits](demo/README.md#credits).
 
 Copyright 2026 Saad Kamal and Opensky contributors.
+
+</details>

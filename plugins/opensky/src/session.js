@@ -60,7 +60,7 @@ function createBridge(ctx, sessionId) {
       throw Error(selectMode);
   }
 
-  async function send(input, mode, signal) {
+  async function send(input, mode, signal, watch, beforeSubmit, active) {
     const text = input.trim();
     if (
       !text ||
@@ -81,15 +81,40 @@ function createBridge(ctx, sessionId) {
     )
       throw Error("会话状态已变化或还有排队指令，请核对后重试。");
     const prompt = guide + "\n" + text;
-    // This tag can only add tool restrictions on the host. It grants nothing.
-    const result = await session.prompt(
-      [{ type: "text", text: prompt }],
-      mode,
-      signal,
-      "opensky:" + crypto.randomUUID(),
-    );
-    if (!result.ok || !result.value?.accepted)
-      throw Error("Harness 未确认接收，请检查当前对话后再试。");
+    if (
+      watch &&
+      (!binding.eventSource?.subscribe ||
+        !binding.eventSource.getSnapshot ||
+        !session.subscribe)
+    )
+      throw Error("当前会话无法跟踪回复，未发送指令。");
+    beforeSubmit?.();
+    current(signal);
+    // Automatic steering is bound to an admitted turn. This tag can only
+    // add tool restrictions on the host. It grants nothing.
+    let prefix = "opensky:";
+    if (mode === "steer" && (watch || active)) {
+      const turn = active?.turnNumber?.();
+      if (!Number.isSafeInteger(turn) || turn < 0 || !active.owns())
+        throw Error("原任务已变化，未发送插话，请核对当前对话。");
+      prefix += "steer:" + turn + ":";
+    }
+    const requestId = prefix + crypto.randomUUID();
+    const tracker = watch?.(binding, requestId, signal, active, current);
+    try {
+      const result = await session.prompt(
+        [{ type: "text", text: prompt }],
+        mode,
+        signal,
+        requestId,
+      );
+      if (!result.ok || !result.value?.accepted)
+        throw Error("Harness 未确认接收，请检查当前对话后再试。");
+      return tracker;
+    } catch (error) {
+      tracker?.dispose();
+      throw error;
+    }
   }
 
   async function cancel() {

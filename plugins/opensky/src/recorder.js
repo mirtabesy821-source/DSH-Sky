@@ -153,7 +153,12 @@ async function captureVoice(
     recorder.onstop = () => encode().then(result.resolve, result.reject);
     recorder.start();
     deadline = setTimeout(
-      () => result.reject(Error(heard ? tooLong : silent)),
+      () =>
+        result.reject(
+          heard
+            ? Error(tooLong)
+            : Object.assign(Error(silent), { code: "NO_SPEECH" }),
+        ),
       maxSeconds * 1000,
     );
     const samples = new Float32Array(analyser.fftSize);

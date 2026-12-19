@@ -67,7 +67,7 @@ function createBridge(ctx, sessionId) {
       throw Error(selectMode);
   }
 
-  async function send(input, mode, signal) {
+  async function send(input, mode, signal, watch, beforeSubmit, active) {
     const text = input.trim();
     if (
       !text ||
@@ -88,15 +88,40 @@ function createBridge(ctx, sessionId) {
     )
       throw Error("会话状态已变化或还有排队指令，请核对后重试。");
     const prompt = guide + "\n" + text;
-    // This tag can only add tool restrictions on the host. It grants nothing.
-    const result = await session.prompt(
-      [{ type: "text", text: prompt }],
-      mode,
-      signal,
-      "opensky:" + crypto.randomUUID(),
-    );
-    if (!result.ok || !result.value?.accepted)
-      throw Error("Harness 未确认接收，请检查当前对话后再试。");
+    if (
+      watch &&
+      (!binding.eventSource?.subscribe ||
+        !binding.eventSource.getSnapshot ||
+        !session.subscribe)
+    )
+      throw Error("当前会话无法跟踪回复，未发送指令。");
+    beforeSubmit?.();
+    current(signal);
+    // Automatic steering is bound to an admitted turn. This tag can only
+    // add tool restrictions on the host. It grants nothing.
+    let prefix = "opensky:";
+    if (mode === "steer" && (watch || active)) {
+      const turn = active?.turnNumber?.();
+      if (!Number.isSafeInteger(turn) || turn < 0 || !active.owns())
+        throw Error("原任务已变化，未发送插话，请核对当前对话。");
+      prefix += "steer:" + turn + ":";
+    }
+    const requestId = prefix + crypto.randomUUID();
+    const tracker = watch?.(binding, requestId, signal, active, current);
+    try {
+      const result = await session.prompt(
+        [{ type: "text", text: prompt }],
+        mode,
+        signal,
+        requestId,
+      );
+      if (!result.ok || !result.value?.accepted)
+        throw Error("Harness 未确认接收，请检查当前对话后再试。");
+      return tracker;
+    } catch (error) {
+      tracker?.dispose();
+      throw error;
+    }
   }
 
   async function cancel() {
@@ -331,7 +356,12 @@ async function captureVoice(
     recorder.onstop = () => encode().then(result.resolve, result.reject);
     recorder.start();
     deadline = setTimeout(
-      () => result.reject(Error(heard ? tooLong : silent)),
+      () =>
+        result.reject(
+          heard
+            ? Error(tooLong)
+            : Object.assign(Error(silent), { code: "NO_SPEECH" }),
+        ),
       maxSeconds * 1000,
     );
     const samples = new Float32Array(analyser.fftSize);
@@ -386,10 +416,669 @@ module.exports = { captureVoice };
 
 return module.exports;
 })();
+const { watchTurn, readReply } = (() => {
+const module = {exports:{}};
+const stopped = () => new DOMException("已停止等待或朗读。", "AbortError");
+const lost = "未能确认本轮回复，请查看当前对话。";
+const offline = "无法读取 Harness 会话，请检查连接和当前对话。";
+const uncertain = "未能确认停止，请核对当前任务和排队指令。";
+const wrongTurn = "插话未能关联原任务，请核对当前对话和队列。";
+const owners = new WeakMap();
+
+// A session-wide cancel has no turn parameter. Verify the latest durable
+// user input and the open boundary again immediately before dispatching it.
+function stillOpen(binding, owner) {
+  if (!owner) return false;
+  const { entries } = binding.eventSource.getSnapshot();
+  let latest;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type !== "event") continue;
+    const { type, data } = entries[i].event;
+    if (type === "turn/end") return false;
+    if (type === "turn/start")
+      return data.turn === owner.turn && latest === owner.requestId;
+    if (type === "user/message" && data.source?.kind === "user")
+      latest ??= data.source.rpcId ?? "";
+  }
+  return false;
+}
+
+async function stopOwned(binding, requestId, owner, current) {
+  // Capture the owner before the UI aborts microphone and observer together.
+  // Never reuse their signal for explicit stop requests.
+  const { session } = binding;
+  function state() {
+    const snapshot = current ? current() : session.getSnapshot();
+    if (
+      snapshot.openState !== "open" ||
+      snapshot.removed ||
+      snapshot.subagent ||
+      (binding.sessionId && snapshot.sessionId !== binding.sessionId)
+    )
+      throw Error(uncertain);
+    return snapshot;
+  }
+  try {
+    state();
+    const inbox = session.projections.faceOf("inbox").getSnapshot();
+    const pending = [...inbox["next-step"], ...inbox["next-turn"]].filter(
+      (m) => m.source?.kind === "user" && m.source.rpcId === requestId,
+    );
+    if (pending.length > 1) throw Error(uncertain);
+    const item = pending[0];
+    // Host cancellation keeps the inbox intact. Delete only this request,
+    // using the exact message id, never its position or a text comparison.
+    if (item) {
+      if (typeof item.id !== "string" || !item.id) throw Error(uncertain);
+      const result = await session.updateQueue(item.id, { kind: "remove" });
+      if (!result.ok || !result.value?.accepted) throw Error(uncertain);
+      if (!owner) return;
+    }
+    if (!state().running || !stillOpen(binding, owner)) throw Error(uncertain);
+    const result = await session.cancel();
+    if (
+      !result.ok ||
+      !result.value?.accepted ||
+      (!item && owner.requestId !== requestId)
+    )
+      throw Error(uncertain);
+  } catch {
+    throw Error(uncertain);
+  }
+}
+
+function turnError(reason) {
+  if (reason?.kind === "aborted") return "本轮已被中断。";
+  if (reason?.kind === "blocked") return "Harness 已阻止本轮操作，请检查权限。";
+  if (reason?.kind === "max-tokens")
+    return "回复达到长度限制，请查看当前对话。";
+  if (reason?.error?.code === "ACCOUNT_SIGN_IN_REQUIRED")
+    return "请先在 Harness 中登录 DeepSeek。";
+  return "Harness 未完成本轮请求，请检查网络和会话中的错误提示。";
+}
+
+// A receipt can arrive after every event in a short turn. Subscribe before
+// prompt() and match only the durable user message bearing this request id.
+function watchTurn(binding, requestId, signal, active, current) {
+  const inherited = active && owners.get(active);
+  if (active && (inherited?.binding !== binding || !active.owns()))
+    throw Error("原任务已变化，未发送插话，请核对当前对话。");
+  const { promise: done, resolve, reject } = Promise.withResolvers();
+  // A failed prompt can dispose this tracker without ever awaiting done.
+  done.catch(() => {});
+  const source = binding?.eventSource;
+  const session = binding?.session;
+  const unsubscribe = [];
+  let finished = false;
+  let timer;
+  let turn;
+  let admission;
+  let answer;
+  let lastRevision;
+  let previousError;
+  let completed;
+  let stopping;
+  const tracker = {
+    done,
+    dispose,
+    turnNumber() {
+      if (finished || stopping || completed !== undefined) return;
+      const owner = owners.get(tracker);
+      try {
+        if (stillOpen(binding, owner)) return owner.turn;
+      } catch {
+        throw Error(offline);
+      }
+    },
+    owns() {
+      return tracker.turnNumber() !== undefined;
+    },
+    stop() {
+      if (stopping) return stopping;
+      if (finished || completed !== undefined)
+        return Promise.reject(Error(uncertain));
+      stopping = stopOwned(binding, requestId, owners.get(tracker), current);
+      return stopping;
+    },
+  };
+  if (inherited) owners.set(tracker, inherited);
+
+  function settle(error, text) {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", dispose);
+    for (const off of unsubscribe.splice(0)) {
+      try {
+        off();
+      } catch {
+        error ??= Error("会话监听未能正常关闭，请重新打开面板。");
+      }
+    }
+    if (error) reject(error);
+    else resolve({ text });
+  }
+
+  function dispose() {
+    settle(stopped());
+  }
+
+  function checkSession() {
+    if (finished || !session) return;
+    try {
+      const state = session.getSnapshot();
+      if (
+        state.removed ||
+        (binding.sessionId && state.sessionId !== binding.sessionId) ||
+        state.openState === "cold"
+      )
+        return settle(Error("会话已关闭或切换，请在当前会话重试。"));
+      if (state.openState === "error") return settle(Error(offline));
+      if (state.lastAgentError && state.lastAgentError !== previousError)
+        return settle(Error(turnError()));
+      previousError = state.lastAgentError;
+      // turn/end and the running flag arrive on separate subscriptions.
+      if (
+        completed !== undefined &&
+        state.running === false &&
+        state.openState === "open"
+      )
+        settle(null, answer);
+    } catch {
+      settle(Error(offline));
+    }
+  }
+
+  function scan() {
+    if (finished) return;
+    try {
+      const snapshot = source.getSnapshot();
+      const change = snapshot.change;
+      const next =
+        lastRevision !== undefined && snapshot.revision === lastRevision + 1;
+      lastRevision = snapshot.revision;
+      // Streaming chunks are transient. A settle or reconnect may insert a
+      // durable event before an existing sequence, so rescan the ordered window.
+      if (
+        next &&
+        change?.kind === "append" &&
+        change.entries.every((e) => e.type === "transient")
+      )
+        return;
+      let open;
+      let queued;
+      let claimed;
+      for (const entry of snapshot.entries) {
+        if (entry.type !== "event") continue;
+        const { type, data, seq, surfaceOp } = entry.event;
+        if (type === "turn/start") {
+          if (seq > completed)
+            return settle(Error("会话已开始其他任务，请核对当前对话。"));
+          if (inherited && seq > inherited.seq && data.turn !== inherited.turn)
+            return settle(Error(wrongTurn));
+          open = data.turn;
+        }
+        if (type === "agent/inbox/spliced") {
+          // Pre-step errors can close a claimed turn before user/message.
+          const { target, start, removedCount = 0, inserted } = data;
+          if (queued?.target === target && queued.index >= start) {
+            if (queued.index < start + removedCount) {
+              if (data.outcome === "canceled")
+                return settle(Error("本轮指令已从队列移除。"));
+              claimed = open;
+              queued = undefined;
+            } else queued.index += inserted.length - removedCount;
+          }
+          const i = inserted.findIndex((m) => m.source?.rpcId === requestId);
+          if (i >= 0) queued = { target, index: start + i };
+        }
+        if (type === "user/message" && data.source?.kind === "user") {
+          if (data.source.rpcId === requestId) {
+            if (
+              !Number.isSafeInteger(seq) ||
+              !Number.isSafeInteger(open ?? turn) ||
+              (open ?? turn) < 0
+            )
+              return settle(Error(lost));
+            if (turn !== undefined && (open ?? turn) !== turn)
+              return settle(Error(lost));
+            turn = open ?? turn;
+            admission = seq;
+            if (inherited && turn !== inherited.turn)
+              return settle(Error(wrongTurn));
+            owners.set(tracker, { binding, turn, requestId, seq });
+          } else if (
+            inherited &&
+            seq > inherited.seq &&
+            open === inherited.turn
+          ) {
+            return settle(Error("本轮收到其他指令，已暂停连续对话。"));
+          } else if (seq > admission && open === turn) {
+            return settle(Error("本轮收到其他指令，已暂停连续对话。"));
+          }
+        }
+        if (type === "turn/end") {
+          open = undefined;
+          if (inherited && data.turn === inherited.turn && turn === undefined)
+            return settle(Error(wrongTurn));
+          if (data.turn === claimed && turn === undefined)
+            return settle(
+              Error(
+                data.reason?.kind === "completed"
+                  ? lost
+                  : turnError(data.reason),
+              ),
+            );
+        }
+        if (turn === undefined || data?.turn !== turn || !(seq > admission))
+          continue;
+        if (type === "assistant/message" && surfaceOp === "append") {
+          const blocks = data.message?.content;
+          answer =
+            !data.interrupted &&
+            Array.isArray(blocks) &&
+            !blocks.some((b) => b.type === "tool-call")
+              ? blocks
+                  .filter(
+                    (b) => b.type === "text" && typeof b.text === "string",
+                  )
+                  .map((b) => b.text)
+                  .join("")
+                  .trim()
+              : "";
+        }
+        if (type === "turn/end") {
+          if (data.reason?.kind !== "completed")
+            return settle(Error(turnError(data.reason)));
+          if (!answer)
+            return settle(Error("本轮没有完整的文字回复，请查看当前对话。"));
+          completed = seq;
+        }
+      }
+      if (completed !== undefined) {
+        if (session) checkSession();
+        else settle(null, answer);
+      }
+    } catch {
+      settle(Error(offline));
+    }
+  }
+
+  function listen(store, callback) {
+    const off = store.subscribe(callback);
+    if (finished) off();
+    else unsubscribe.push(off);
+  }
+
+  try {
+    if (signal?.aborted) dispose();
+    else if (!source || typeof requestId !== "string" || !requestId)
+      settle(Error(lost));
+    else {
+      signal?.addEventListener("abort", dispose, { once: true });
+      timer = setTimeout(
+        () =>
+          settle(Error("等待回复超过 3 分钟，请查看 Harness，避免重复发送。")),
+        180000,
+      );
+      previousError = session?.getSnapshot().lastAgentError;
+      listen(source, scan);
+      if (!finished && session) listen(session, checkSession);
+      checkSession();
+      scan();
+    }
+  } catch {
+    settle(Error(offline));
+  }
+  return tracker;
+}
+
+// SpeechSynthesis controls a shared queue. Never interrupt existing playback
+// or use the device's default voice when a local Chinese voice is unavailable.
+function readReply(text, signal, browser = globalThis) {
+  return new Promise((resolve, reject) => {
+    const missing = "未找到本机中文语音，请安装中文语音包或关闭朗读。";
+    const failure = "本机朗读失败，请检查系统语音设置。";
+    let synth, Utterance;
+    let utterance;
+    let speaking = false;
+    let finished = false;
+    let timer;
+    function finish(error, cancel = false) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      try {
+        synth?.removeEventListener?.("voiceschanged", start);
+        if (utterance) utterance.onend = utterance.onerror = null;
+        // cancel() clears the entire queue. Leave a second queued voice alone.
+        if (cancel && speaking && !(synth.speaking && synth.pending))
+          synth.cancel();
+      } catch {
+        error = Error("未能正常停止本机朗读，请检查系统语音设置。");
+      }
+      if (error) reject(error);
+      else resolve();
+    }
+    function abort() {
+      finish(stopped(), true);
+    }
+    function start() {
+      if (finished || utterance) return;
+      try {
+        if (synth.speaking || synth.pending || synth.paused)
+          return finish(Error("已有语音正在播放，请稍后重试。"));
+        const voices = synth.getVoices();
+        if (!voices.length) return;
+        const local = voices.filter(
+          (v) => v.localService === true && /^zh(?:[-_]|$)/i.test(v.lang),
+        );
+        const voice =
+          local.find((v) => /^zh[-_](CN|Hans)(?:[-_]|$)/i.test(v.lang)) ??
+          local[0];
+        if (!voice) return finish(Error(missing));
+        clearTimeout(timer);
+        const chars = Array.from(text.trim().slice(0, 722));
+        const message =
+          chars.length > 360
+            ? chars.slice(0, 360).join("") + "。后续内容请查看文字。"
+            : chars.join("");
+        utterance = new Utterance(message);
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+        utterance.onerror = () => finish(Error(failure));
+        utterance.onend = () => {
+          speaking = false;
+          clearTimeout(timer);
+          timer = setTimeout(() => finish(), 350);
+        };
+        timer = setTimeout(
+          () => finish(Error("本机朗读超时，请检查语音设置。"), true),
+          120000,
+        );
+        speaking = true;
+        synth.speak(utterance);
+      } catch {
+        finish(Error(failure));
+      }
+    }
+    if (signal?.aborted) return abort();
+    if (typeof text !== "string" || !text.trim())
+      return finish(Error("没有可朗读的文字。"));
+    try {
+      synth = browser.speechSynthesis;
+      Utterance = browser.SpeechSynthesisUtterance;
+      if (!synth || typeof Utterance !== "function")
+        return finish(Error(missing));
+      signal?.addEventListener("abort", abort, { once: true });
+      synth.addEventListener?.("voiceschanged", start);
+      timer = setTimeout(() => finish(Error(missing)), 2000);
+      start();
+    } catch {
+      finish(Error(failure));
+    }
+  });
+}
+
+module.exports = { watchTurn, readReply };
+
+return module.exports;
+})();
+const { converse } = (() => {
+const module = {exports:{}};
+// A single invocation owns one explicitly started conversation. Capture,
+// submission, playback and the next capture share the same abort signal.
+async function converse({
+  bridge,
+  provider,
+  signal,
+  capture,
+  watch,
+  speak,
+  indicator,
+  stage,
+  check,
+  draft,
+  reply,
+  own = () => {},
+  interruptAfter = 1800,
+}) {
+  let active;
+  function verify() {
+    signal.throwIfAborted();
+    check();
+    return bridge.current(signal);
+  }
+  async function set(value) {
+    verify();
+    await indicator(value);
+    verify();
+    stage(value);
+  }
+  async function listen(cancel, started) {
+    const now = await bridge.voice(cancel);
+    cancel.throwIfAborted();
+    if (
+      now.id !== provider.id ||
+      now.cloud !== provider.cloud ||
+      now.language !== provider.language
+    )
+      throw Error("转写设置已改变，请核对后重新开始。");
+    await set("listening");
+    cancel.throwIfAborted();
+    const clip = await capture(cancel, now.maxSeconds, started);
+    cancel.throwIfAborted();
+    started();
+    await set("transcribing");
+    cancel.throwIfAborted();
+    const text = (await bridge.transcribe(clip, provider, cancel)).trim();
+    cancel.throwIfAborted();
+    verify();
+    return text;
+  }
+  async function waitOrInterrupt() {
+    const result = active.done;
+    let timer;
+    try {
+      const early = await Promise.race([
+        result,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), interruptAfter);
+        }),
+      ]);
+      if (early) return early;
+    } finally {
+      clearTimeout(timer);
+    }
+    // Do not send a stale interruption to the next turn. If the original
+    // task ends during speech, preserve the transcript for manual review.
+    if (!verify().running || !active.owns()) return result;
+    const mic = new AbortController();
+    let heard = false;
+    const next = listen(AbortSignal.any([signal, mic.signal]), () => {
+      heard = true;
+    });
+    try {
+      const outcome = await Promise.race([result, next]);
+      if (typeof outcome === "string") return { interruption: outcome };
+      if (heard) {
+        draft(await next);
+        throw Error("上一轮刚刚结束，插话已保留，请核对后再发。");
+      }
+      return outcome;
+    } catch (error) {
+      if (error.code !== "NO_SPEECH") throw error;
+      await set("working");
+      return result;
+    } finally {
+      mic.abort();
+      // Wait until even a partially prepared microphone has been released.
+      await Promise.allSettled([next]);
+    }
+  }
+  try {
+    if (verify().running) throw Error("请等当前任务结束再开始连续对话。");
+    await bridge.desktop(signal);
+    for (;;) {
+      verify();
+      let text;
+      if (active) {
+        const result = await waitOrInterrupt();
+        verify();
+        if (result.interruption === undefined) {
+          active.dispose();
+          active = undefined;
+          own(null);
+          reply(result.text);
+          if (speak) {
+            await set("speaking");
+            await speak(result.text, signal);
+          }
+          continue;
+        }
+        text = result.interruption;
+      } else {
+        if (verify().running)
+          throw Error("会话已开始其他任务，已停止连续对话。");
+        text = await listen(signal, () => {});
+      }
+      if (
+        /^(?:停止|暂停|结束|退出)(?:连续)?(?:语音)?(?:对话|收音|录音|任务)?[。！？.!?]*$/u.test(
+          text,
+        )
+      ) {
+        if (active) await active.stop();
+        return;
+      }
+      draft(text);
+      await set("sending");
+      function checkTurn() {
+        if (verify().running !== !!active || (active && !active.owns()))
+          throw Error("任务状态已改变，已保留文字，请核对后再发。");
+      }
+      checkTurn();
+      const next = await bridge.send(
+        text,
+        active ? "steer" : "queue",
+        signal,
+        watch,
+        checkTurn,
+        active,
+      );
+      active?.dispose();
+      active = next;
+      own(active);
+      verify();
+      draft("");
+      await set("working");
+    }
+  } finally {
+    active?.dispose();
+    own(null);
+  }
+}
+module.exports = { converse };
+
+return module.exports;
+})();
+const { connectWake } = (() => {
+const module = {exports:{}};
+// The Desktop shell forwards this relative URL to its authenticated host.
+// No open port, localhost address, microphone data or user text is needed.
+function connectWake(onAction, browser = globalThis) {
+  const allowed =
+    browser.location?.protocol === "dsh-app:" &&
+    browser.location.hostname === "app";
+  const listeners = new Set();
+  const life = new AbortController();
+  let state = allowed ? "starting" : "unsupported";
+  let cursor = "";
+  let retry;
+  function publish(next) {
+    if (state === next) return;
+    state = next;
+    for (const listener of listeners) listener();
+  }
+  async function request(method, headers, timeout) {
+    const signal = AbortSignal.any([life.signal, AbortSignal.timeout(timeout)]);
+    const r = await browser.fetch("/opensky/v2/wake", {
+      method,
+      headers,
+      signal,
+      cache: "no-store",
+      redirect: "error",
+      credentials: "same-origin",
+    });
+    if (!r.ok) throw Error("无法连接全局快捷键服务。");
+    const data = await r.json();
+    signal.throwIfAborted();
+    if (
+      typeof data.cursor !== "string" ||
+      !data.cursor ||
+      !["starting", "ready", "conflict", "unsupported"].includes(data.state)
+    )
+      throw Error("全局快捷键服务响应无效。");
+    return data;
+  }
+  async function poll() {
+    try {
+      while (!life.signal.aborted) {
+        const data = await request("GET", { "x-opensky-since": cursor }, 11000);
+        const changed = cursor !== "" && cursor !== data.cursor;
+        cursor = data.cursor;
+        publish(data.state);
+        if (changed && ["stop", "suspend", "wake"].includes(data.action))
+          onAction(data.action);
+        if (["conflict", "unsupported"].includes(state)) return;
+      }
+    } catch {
+      if (life.signal.aborted) return;
+      cursor = "";
+      publish("offline");
+      onAction("suspend");
+      retry = setTimeout(poll, 5000);
+    }
+  }
+  if (allowed) void poll();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot: () => state,
+    async status(value) {
+      if (state !== "ready")
+        throw Error("浮条不可用，请回到 Harness 使用单次语音。");
+      try {
+        const data = await request("POST", { "x-opensky-state": value }, 3500);
+        if (data.state !== "ready") throw Error("浮条未就绪。");
+      } catch {
+        throw Error("无法确认桌面浮条状态，已停止连续对话。");
+      }
+    },
+    dispose() {
+      life.abort();
+      clearTimeout(retry);
+      listeners.clear();
+    },
+  };
+}
+module.exports = { connectWake };
+
+return module.exports;
+})();
 const { makePlugin } = (() => {
 const module = {exports:{}};
 const settings = "@deepseek-ai/dsh-experimental-voice-input-bundle";
-function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
+function makePlugin(
+  React,
+  ReactDOM,
+  createBridge,
+  captureVoice,
+  { watchTurn, readReply, converse, connectWake },
+  css,
+) {
   const {
     createElement: h,
     useRef,
@@ -422,6 +1111,27 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
 
   function apply(ctx) {
     const buttons = new Map();
+    const controls = new Map();
+    function target() {
+      const targets = [...buttons].filter(
+        ([button, id]) =>
+          button.getClientRects().length &&
+          ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView > 0,
+      );
+      return targets.length === 1 ? targets[0][0] : null;
+    }
+    const wake = connectWake((action) => {
+      if (action === "wake") {
+        if (!document.querySelector('[aria-modal="true"][role="dialog"]'))
+          controls.get(target())?.open();
+      } else {
+        for (const control of controls.values()) control.stop(action);
+      }
+    });
+    ctx.effect(
+      () => wake.dispose,
+      "Opensky: authenticated desktop shortcut events",
+    );
     const command = "opensky.toggle";
     const catalog = ctx.shortcuts.catalog;
     ctx.effect(
@@ -446,14 +1156,8 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
               source === "iframe"
             )
               return { status: "pass" };
-            const targets = [...buttons].filter(
-              ([button, id]) =>
-                button.getClientRects().length &&
-                ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView >
-                  0,
-            );
-            if (targets.length !== 1) return { status: "pass" };
-            const [[button]] = targets;
+            const button = target();
+            if (!button) return { status: "pass" };
             return { status: "handled", run: () => button.click() };
           },
         }),
@@ -480,6 +1184,17 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
       const [notice, report] = useState("");
       const [level, meter] = useState(0);
       const [direct, setDirect] = useState(false);
+      const [live, setLive] = useState(false);
+      const [lastReply, setReply] = useState("");
+      const [readOut, setReadOut] = useState(false);
+      const [background, setBackground] = useState(true);
+      const [quick, setQuick] = useState(null);
+      const [activation, activate] = useState(0);
+      const [line, setLine] = useState("");
+      const native = useSyncExternalStore(wake.subscribe, wake.getSnapshot);
+      const ready = native === "ready";
+      const access = useRef(canSend);
+      access.current = canSend;
       const idle = phase === "idle";
       const recording = phase === "recording";
 
@@ -487,9 +1202,40 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
         const active = work.current;
         work.current = null;
         active?.controller.abort();
+        if (active?.indicator)
+          void wake
+            .status("idle")
+            .catch(() => report("浮条连接已断开，请检查 Harness。"));
+      }
+      function finishLive(interrupt, reason = "已结束连续对话。") {
+        const current = work.current;
+        if (!current?.live) return;
+        const cancel = interrupt && canStop !== false && current.turn?.stop();
+        const uncertain = current.submitting;
+        abort();
+        setLive(false);
+        setPhase("idle");
+        meter(0);
+        report(reason);
+        if (cancel)
+          void cancel.then(
+            () =>
+              report(
+                uncertain
+                  ? "语音已停止，提交结果未确认，请核对会话队列。"
+                  : "已结束连续对话并请求停止当前任务。",
+              ),
+            (error) => report(error.message),
+          );
+        else if (uncertain)
+          report("语音已停止，提交结果未确认，请核对会话队列。");
+        else if (interrupt && running)
+          report("已停止语音。请在对话中核对正在执行的任务。");
       }
       function close() {
         abort();
+        setLive(false);
+        activate(0);
         setPhase("idle");
         show(false);
         setDirect(false);
@@ -500,6 +1246,11 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
       useLayoutEffect(() => {
         close();
         edit("");
+        setReply("");
+        setQuick(null);
+        setLine("");
+        setReadOut(false);
+        setBackground(true);
         const button = trigger.current;
         buttons.set(button, sessionId);
         return () => {
@@ -507,10 +1258,35 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
           abort();
         };
       }, [bridge, sessionId]);
+      useLayoutEffect(() => {
+        const button = trigger.current;
+        controls.set(button, {
+          open() {
+            if (work.current?.live) return finishLive(true);
+            if (work.current) return;
+            show(true);
+            if (quick) activate(Date.now());
+            else draft.current?.focus();
+          },
+          stop(action) {
+            if (!work.current?.live) return;
+            finishLive(
+              action === "stop",
+              action === "stop"
+                ? "已结束连续对话。"
+                : "连接中断或电脑已锁定，已停止收音。",
+            );
+          },
+        });
+        return () => {
+          controls.delete(button);
+        };
+      });
 
       // Only a visible control in the main session may respond. Opening
       // the panel checks readiness, but never starts audio capture.
       useEffect(() => {
+        let lastEscape = 0;
         function key(e) {
           if (
             e.defaultPrevented ||
@@ -519,12 +1295,21 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
             !trigger.current?.getClientRects().length
           )
             return;
-          if (opened && e.key === "Escape" && !running) {
+          if (opened && e.key === "Escape" && work.current?.live) {
+            e.preventDefault();
+            if (Date.now() - lastEscape < 750) finishLive(true);
+            lastEscape = Date.now();
+          } else if (opened && e.key === "Escape" && !running) {
             e.preventDefault();
             close();
           }
         }
         function blur() {
+          if (work.current?.live) {
+            if (!work.current.background)
+              finishLive(false, "已离开 Harness，连续对话已停止。");
+            return;
+          }
           if (!work.current?.audio) return;
           abort();
           setPhase("idle");
@@ -542,7 +1327,7 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
           window.removeEventListener("blur", blur);
           document.removeEventListener("visibilitychange", hidden);
         };
-      }, [opened, running]);
+      }, [opened, running, canStop]);
 
       useEffect(() => {
         if (!opened) return;
@@ -550,6 +1335,7 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
         const { signal } = ctl;
         setSpeechInfo("正在检查语音输入…");
         setDesktopInfo("正在检查电脑操作…");
+        setProvider(null);
         bridge
           .voice(signal)
           .then((value) => {
@@ -576,10 +1362,13 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
         return () => ctl.abort();
       }, [bridge, opened]);
 
-      function run(audio, operation) {
+      function run(audio, operation, continuous = false) {
         if (work.current) return;
         const token = {
           audio,
+          live: continuous,
+          indicator: continuous && ready,
+          background: continuous && ready && background,
           controller: new AbortController(),
           end: Promise.withResolvers(),
         };
@@ -592,15 +1381,164 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
           })
           .finally(() => {
             if (work.current !== token) return;
+            if (token.indicator)
+              void wake
+                .status("idle")
+                .catch(() => report("浮条连接已断开，请检查 Harness。"));
             work.current = null;
+            if (continuous) setLive(false);
             meter(0);
             setPhase("idle");
           });
       }
-      async function send(value, signal) {
+      function beginLive() {
+        if (
+          !provider ||
+          !idle ||
+          running ||
+          text ||
+          desktopInfo ||
+          canSend === false ||
+          work.current
+        )
+          return;
+        activate(0);
+        setLive(true);
+        setPhase("preparing");
+        setReply("");
+        setLine("");
+        setDirect(false);
+        run(
+          true,
+          async (token, signal) => {
+            function check() {
+              if (access.current === false)
+                throw Error("当前会话不允许发送指令。");
+              if (
+                !token.background &&
+                (document.hidden || !document.hasFocus())
+              )
+                throw Error("已离开 Harness，连续对话已停止。");
+              if (token.indicator && wake.getSnapshot() !== "ready")
+                throw Error("快捷键服务未就绪，已停止连续对话。");
+            }
+            // Use an independent expiry so a missing permission reply or host
+            // response cannot leave an unattended session running forever.
+            const expiry = setTimeout(() => {
+              if (work.current === token)
+                finishLive(false, "连续对话已达 10 分钟，请重新开启。");
+            }, 600000);
+            const health = setInterval(() => {
+              if (work.current !== token) return;
+              try {
+                check();
+                bridge.current(signal);
+              } catch (error) {
+                finishLive(false, error.message);
+              }
+            }, 750);
+            const clear = () => {
+              clearInterval(health);
+              clearTimeout(expiry);
+            };
+            signal.addEventListener("abort", clear, { once: true });
+            try {
+              await converse({
+                signal,
+                bridge,
+                provider,
+                watch: watchTurn,
+                check,
+                own: (turn) => {
+                  token.turn = turn;
+                },
+                capture: (cancel, maxSeconds, heard) =>
+                  captureVoice({
+                    signal: cancel,
+                    handsFree: true,
+                    maxSeconds,
+                    onLevel: (value) => {
+                      if (cancel.aborted) return;
+                      if (value >= 0.06) heard();
+                      meter(value);
+                    },
+                  }),
+                speak: readOut ? readReply : undefined,
+                stage: (value) => {
+                  token.submitting = value === "sending";
+                  setPhase(value);
+                  meter(0);
+                },
+                indicator: (value) =>
+                  token.indicator ? wake.status(value) : Promise.resolve(),
+                draft: (value) => {
+                  if (value) setLine(value);
+                  edit(value);
+                },
+                reply: (value) => setReply(value),
+              });
+              if (!signal.aborted) report("已结束连续对话。");
+            } finally {
+              clear();
+              signal.removeEventListener("abort", clear);
+            }
+          },
+          true,
+        );
+      }
+      // Quick start is scoped to this mounted conversation and the confirmed
+      // recognizer. A service restart or an ordinary panel open cannot arm it.
+      useEffect(() => {
+        if (!activation || !opened || !quick) return;
+        function accept() {
+          if (Date.now() - activation > 4500) {
+            activate(0);
+            return;
+          }
+          if (
+            !provider ||
+            desktopInfo ||
+            !document.hasFocus() ||
+            document.hidden
+          )
+            return;
+          activate(0);
+          if (
+            !ready ||
+            provider.id !== quick.id ||
+            provider.cloud !== quick.cloud ||
+            provider.language !== quick.language
+          ) {
+            setQuick(null);
+            report("语音设置已改变，请重新确认快捷启动。");
+            return;
+          }
+          beginLive();
+        }
+        const timer = setInterval(accept, 150);
+        return () => clearInterval(timer);
+      }, [
+        activation,
+        opened,
+        quick,
+        provider,
+        desktopInfo,
+        ready,
+        idle,
+        running,
+        text,
+        canSend,
+      ]);
+      async function send(value, signal, beforeSubmit) {
         if (canSend === false) throw Error("当前会话不允许发送指令。");
         setPhase("sending");
-        await bridge.send(value, running ? "steer" : "queue", signal);
+        await bridge.send(
+          value,
+          running ? "steer" : "queue",
+          signal,
+          undefined,
+          beforeSubmit,
+        );
         signal.throwIfAborted();
         edit("");
         report(
@@ -649,7 +1587,14 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
             !document.hidden
           ) {
             token.audio = false;
-            await send(next, signal);
+            await send(next, signal, () => {
+              if (
+                document.hidden ||
+                !document.hasFocus() ||
+                access.current === false
+              )
+                throw Error("已离开当前窗口或权限改变，转写文字留在草稿中。");
+            });
           } else report("转写完成，可编辑后发送。");
         });
       }
@@ -680,6 +1625,9 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
       const cannotSend =
         !idle || !text.trim() || !!desktopInfo || canSend === false;
       const stage = {
+        listening: "正在听 · 说完停顿即可发送",
+        working: "正在执行 · 请留意对话中的授权请求",
+        speaking: "正在本机朗读回复…",
         preparing: "正在连接麦克风…",
         recording: "正在听，说完停顿即可",
         transcribing: "正在转写…",
@@ -723,7 +1671,7 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
                 h(
                   "span",
                   { className: "osky-tag" },
-                  running ? "正在执行" : "当前会话",
+                  live ? "连续对话中" : running ? "正在执行" : "当前会话",
                 ),
                 h(
                   "button",
@@ -737,28 +1685,45 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
                   icon("M6 6l12 12M6 18 18 6", 16),
                 ),
               ),
-              h("textarea", {
-                ref: draft,
-                rows: 2,
-                maxLength: 2000,
-                value: text,
-                disabled: !idle,
-                placeholder: running
-                  ? "补充要求，例如「只修改标题」"
-                  : "试试「在记事本里写下会议提纲」",
-                "aria-label": "电脑操作指令",
-                onChange: (e) => edit(e.target.value),
-                onKeyDown: (e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing
-                  ) {
-                    e.preventDefault();
-                    if (!cannotSend) action();
-                  }
-                },
-              }),
+              live &&
+                h(
+                  "div",
+                  { className: "osky-turn", "aria-live": "polite" },
+                  line && h("div", null, h("b", null, "你"), line),
+                  lastReply &&
+                    h(
+                      "div",
+                      null,
+                      h("b", null, "回复"),
+                      lastReply.slice(0, 600),
+                    ),
+                  !line &&
+                    !lastReply &&
+                    "试试说「打开记事本」。说「结束对话」即可停止。",
+                ),
+              !live &&
+                h("textarea", {
+                  ref: draft,
+                  rows: 2,
+                  maxLength: 2000,
+                  value: text,
+                  disabled: !idle,
+                  placeholder: running
+                    ? "补充要求，例如「只修改标题」"
+                    : "试试「在记事本里写下会议提纲」",
+                  "aria-label": "电脑操作指令",
+                  onChange: (e) => edit(e.target.value),
+                  onKeyDown: (e) => {
+                    if (
+                      e.key === "Enter" &&
+                      !e.shiftKey &&
+                      !e.nativeEvent.isComposing
+                    ) {
+                      e.preventDefault();
+                      if (!cannotSend) action();
+                    }
+                  },
+                }),
               h(
                 "div",
                 { className: "osky-status", "aria-live": "polite" },
@@ -767,70 +1732,75 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
                   desktopInfo ||
                   "只操作已授权的应用。请在对话中核对结果。",
               ),
-              recording &&
+              (recording || phase === "listening") &&
                 h("meter", {
                   min: 0,
                   max: 1,
                   value: level,
                   "aria-label": "录音音量",
                 }),
-              h(
-                "div",
-                { className: "osky-actions" },
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "osky-voice",
-                    disabled: !provider || (!idle && !recording),
-                    onClick: listen,
-                  },
-                  icon(recording ? "M6 6h12v12H6z" : mic, 16),
-                  recording ? "结束录音" : "说话",
-                ),
-                (work.current?.audio || running) &&
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "osky-stop",
-                      disabled:
-                        !work.current?.audio && (!idle || canStop === false),
-                      onClick: stop,
-                    },
-                    work.current?.audio ? "取消录音" : "停止任务",
+              live
+                ? h(
+                    "div",
+                    { className: "osky-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "osky-stop osky-end",
+                        onClick: () => finishLive(true),
+                      },
+                      "结束对话",
+                    ),
+                    h(
+                      "span",
+                      { className: "osky-hint" },
+                      ready
+                        ? "Ctrl + Alt + J 或连按两次 Esc"
+                        : "在窗口里连按两次 Esc",
+                    ),
+                  )
+                : h(
+                    "div",
+                    { className: "osky-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "osky-voice",
+                        disabled: !provider || (!idle && !recording),
+                        onClick: listen,
+                      },
+                      icon(recording ? "M6 6h12v12H6z" : mic, 16),
+                      recording ? "结束录音" : "说话",
+                    ),
+                    (work.current?.audio || running) &&
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "osky-stop",
+                          disabled:
+                            !work.current?.audio &&
+                            (!idle || canStop === false),
+                          onClick: stop,
+                        },
+                        work.current?.audio ? "取消录音" : "停止任务",
+                      ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "osky-send",
+                        disabled: cannotSend,
+                        onClick: action,
+                      },
+                      running ? "中途引导" : "发送指令",
+                      icon("M12 20V4m-7 7 7-7 7 7", 15),
+                    ),
                   ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "osky-send",
-                    disabled: cannotSend,
-                    onClick: action,
-                  },
-                  running ? "中途引导" : "发送指令",
-                  icon("M12 20V4m-7 7 7-7 7 7", 15),
-                ),
-              ),
-              h(
-                "footer",
-                null,
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    title: "语音输入设置",
-                    onClick: () => navigate("voice"),
-                  },
-                  speechInfo,
-                ),
-                h(
-                  "button",
-                  { type: "button", onClick: () => navigate("desktop") },
-                  "电脑操作设置",
-                ),
-              ),
-              !running &&
+              !live &&
+                !running &&
                 provider &&
                 h(
                   "label",
@@ -842,6 +1812,113 @@ function makePlugin(React, ReactDOM, createBridge, captureVoice, css) {
                     onChange: (e) => setDirect(e.target.checked),
                   }),
                   "空白指令说完即发送，收起后关闭",
+                ),
+              !live &&
+                provider &&
+                !running &&
+                h(
+                  "div",
+                  { className: "osky-continuous" },
+                  h(
+                    "div",
+                    { className: "osky-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "osky-live",
+                        disabled:
+                          !idle || !!text || !!desktopInfo || canSend === false,
+                        onClick: beginLive,
+                      },
+                      "开始连续对话",
+                    ),
+                    h(
+                      "span",
+                      { className: "osky-hint" },
+                      text ? "请先处理草稿" : "逐句自动发送，可在执行中插话",
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "osky-options" },
+                    ready &&
+                      h(
+                        "label",
+                        null,
+                        h("input", {
+                          type: "checkbox",
+                          checked: background,
+                          disabled: !idle,
+                          onChange: (e) => {
+                            setBackground(e.target.checked);
+                            setQuick(null);
+                          },
+                        }),
+                        "跨应用继续听",
+                      ),
+                    h(
+                      "label",
+                      null,
+                      h("input", {
+                        type: "checkbox",
+                        checked: readOut,
+                        disabled: !idle,
+                        onChange: (e) => setReadOut(e.target.checked),
+                      }),
+                      "本机中文朗读",
+                    ),
+                    ready &&
+                      h(
+                        "label",
+                        null,
+                        h("input", {
+                          type: "checkbox",
+                          checked: !!quick,
+                          disabled: !idle,
+                          onChange: (e) =>
+                            setQuick(e.target.checked ? provider : null),
+                        }),
+                        "本会话按全局键直接开麦",
+                      ),
+                  ),
+                ),
+              h(
+                "footer",
+                null,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    title: "语音输入设置",
+                    disabled: live,
+                    onClick: () => navigate("voice"),
+                  },
+                  speechInfo,
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    disabled: live,
+                    onClick: () => navigate("desktop"),
+                  },
+                  "电脑操作设置",
+                ),
+              ),
+              !live &&
+                h(
+                  "div",
+                  { className: "osky-key" },
+                  ready
+                    ? quick
+                      ? "Ctrl + Alt + J 直接开始连续对话"
+                      : "Ctrl + Alt + J 全局唤起面板"
+                    : native === "starting"
+                      ? "正在连接桌面快捷键…"
+                      : native === "conflict"
+                        ? "全局键已被占用 · 仅限窗口内使用"
+                        : "全局键不可用 · 仅限窗口内使用",
                 ),
             ),
             document.body,
@@ -874,6 +1951,6 @@ module.exports = { makePlugin };
 
 return module.exports;
 })();
-return makePlugin(require("react"), require("react-dom"), createBridge, captureVoice, ".osky-trigger,\n.osky-card button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 5px;\n  cursor: pointer;\n  font: inherit;\n  color: inherit;\n  border: 0;\n  background: transparent;\n  border-radius: 9px;\n  transition: background 0.12s ease;\n}\n.osky-trigger {\n  height: 28px;\n  width: 28px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary, #65728b);\n}\n.osky-trigger[aria-expanded=\"true\"],\n.osky-trigger:hover {\n  background: #4269ff18;\n  color: #5274ee;\n}\n.osky-card {\n  --tone: #3159dc;\n  --ink: var(--dsw-alias-label-primary, #1a263e);\n  --dim: var(--dsw-alias-label-secondary, #606c85);\n  --line: var(--dsw-alias-border-l1, #dce3ef);\n  --surface: #fff;\n  background: var(--surface);\n  color: var(--ink);\n  border: 1px solid var(--line);\n  border-radius: 20px;\n  position: fixed;\n  top: clamp(48px, 10vh, 105px);\n  left: 50%;\n  transform: translateX(-50%);\n  width: min(412px, calc(100vw - 32px));\n  max-height: calc(100vh - 105px);\n  overflow: auto;\n  z-index: 100;\n  padding: 16px 18px;\n  box-shadow:\n    0 15px 64px #17264f28,\n    0 3px 8px #17264f0a;\n  font:\n    13px/1.5 system-ui,\n    \"Microsoft YaHei\",\n    sans-serif;\n  text-align: left;\n}\n.osky-card,\n.osky-card * {\n  box-sizing: border-box;\n}\n.osky-card :is(header, footer, .osky-actions, label) {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.osky-card header {\n  margin-bottom: 14px;\n}\n.osky-card strong {\n  font-size: 16px;\n  letter-spacing: -0.35px;\n  font-weight: 650;\n}\n.osky-logo {\n  display: grid;\n  place-items: center;\n  width: 30px;\n  height: 30px;\n  background: #3159dc;\n  color: white;\n  border-radius: 10px;\n}\n.osky-tag {\n  font-size: 11px;\n  color: var(--dim);\n  border: 1px solid var(--line);\n  border-radius: 20px;\n  padding: 2px 8px;\n}\n.osky-card button {\n  padding: 7px 12px;\n  white-space: nowrap;\n  font-weight: 550;\n}\n.osky-card button:hover:not(:disabled) {\n  background: #8799bb1c;\n}\n.osky-card button:disabled {\n  opacity: 0.46;\n  cursor: default;\n}\n.osky-card .osky-close {\n  margin-left: auto;\n  padding: 6px;\n}\n.osky-card textarea {\n  display: block;\n  resize: vertical;\n  max-height: 26vh;\n  min-height: 68px;\n  width: 100%;\n  border: 1px solid var(--line);\n  border-radius: 11px;\n  background: #7e91ac0c;\n  color: inherit;\n  padding: 10px 12px;\n  font: inherit;\n  font-size: 14px;\n  line-height: 1.65;\n}\n.osky-card :focus-visible,\n.osky-trigger:focus-visible {\n  outline: 2px solid var(--tone, #3159dc);\n  outline-offset: 2px;\n}\n.osky-status {\n  color: var(--dim);\n  font-size: 12px;\n  margin: 9px 0 12px;\n  overflow-wrap: anywhere;\n}\n.osky-card meter {\n  width: 100%;\n  height: 6px;\n  display: block;\n  margin-bottom: 10px;\n}\n.osky-card .osky-actions {\n  flex-wrap: wrap;\n}\n.osky-card .osky-voice {\n  background: #557cff16;\n  color: var(--tone);\n}\n.osky-card .osky-stop {\n  color: #cd4249;\n}\n.osky-card .osky-send {\n  margin-left: auto;\n  background: #3159dc;\n  color: white;\n}\n.osky-card .osky-send:hover:not(:disabled) {\n  background: #234cc5;\n}\n.osky-card footer {\n  border-top: 1px solid var(--line);\n  margin-top: 14px;\n  padding-top: 10px;\n  justify-content: space-between;\n  flex-wrap: wrap;\n}\n.osky-card footer button {\n  padding: 0;\n  font-size: 11px;\n  white-space: normal;\n  text-align: left;\n  color: var(--dim);\n  font-weight: 400;\n}\n.osky-card footer button:hover:not(:disabled) {\n  text-decoration: underline;\n  background: transparent;\n}\n.osky-card label {\n  color: var(--dim);\n  font-size: 11px;\n  margin-top: 8px;\n  cursor: pointer;\n}\n.osky-card input {\n  accent-color: var(--tone);\n  margin: 0;\n}\n@media (prefers-color-scheme: dark) {\n  .osky-card {\n    --surface: #212630;\n    --tone: #a9bfff;\n    --ink: #fafbfe;\n    --dim: #b0bbcf;\n    --line: #434b5e;\n  }\n  .osky-card .osky-stop {\n    color: #ff9297;\n  }\n}\n");
+return makePlugin(require("react"), require("react-dom"), createBridge, captureVoice, {watchTurn, readReply, converse, connectWake}, ".osky-trigger,\n.osky-card button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 5px;\n  cursor: pointer;\n  font: inherit;\n  color: inherit;\n  border: 0;\n  background: transparent;\n  border-radius: 9px;\n  transition: background 0.12s ease;\n}\n.osky-trigger {\n  height: 28px;\n  width: 28px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary, #65728b);\n}\n.osky-trigger[aria-expanded=\"true\"],\n.osky-trigger:hover {\n  background: #4269ff18;\n  color: #5274ee;\n}\n.osky-card {\n  --tone: #3159dc;\n  --ink: var(--dsw-alias-label-primary, #1a263e);\n  --dim: var(--dsw-alias-label-secondary, #606c85);\n  --line: var(--dsw-alias-border-l1, #dce3ef);\n  --surface: #fff;\n  background: var(--surface);\n  color: var(--ink);\n  border: 1px solid var(--line);\n  border-radius: 20px;\n  position: fixed;\n  top: clamp(48px, 10vh, 105px);\n  left: 50%;\n  transform: translateX(-50%);\n  width: min(412px, calc(100vw - 32px));\n  max-height: calc(100vh - 105px);\n  overflow: auto;\n  z-index: 100;\n  padding: 16px 18px;\n  box-shadow:\n    0 15px 64px #17264f28,\n    0 3px 8px #17264f0a;\n  font:\n    13px/1.5 system-ui,\n    \"Microsoft YaHei\",\n    sans-serif;\n  text-align: left;\n}\n.osky-card,\n.osky-card * {\n  box-sizing: border-box;\n}\n.osky-card :is(header, footer, .osky-actions, label) {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.osky-card header {\n  margin-bottom: 14px;\n}\n.osky-card strong {\n  font-size: 16px;\n  letter-spacing: -0.35px;\n  font-weight: 650;\n}\n.osky-logo {\n  display: grid;\n  place-items: center;\n  width: 30px;\n  height: 30px;\n  background: #3159dc;\n  color: white;\n  border-radius: 10px;\n}\n.osky-tag {\n  font-size: 11px;\n  color: var(--dim);\n  border: 1px solid var(--line);\n  border-radius: 20px;\n  padding: 2px 8px;\n}\n.osky-card button {\n  padding: 7px 12px;\n  white-space: nowrap;\n  font-weight: 550;\n}\n.osky-card button:hover:not(:disabled) {\n  background: #8799bb1c;\n}\n.osky-card button:disabled {\n  opacity: 0.46;\n  cursor: default;\n}\n.osky-card .osky-close {\n  margin-left: auto;\n  padding: 6px;\n}\n.osky-card textarea {\n  display: block;\n  resize: vertical;\n  max-height: 26vh;\n  min-height: 68px;\n  width: 100%;\n  border: 1px solid var(--line);\n  border-radius: 11px;\n  background: #7e91ac0c;\n  color: inherit;\n  padding: 10px 12px;\n  font: inherit;\n  font-size: 14px;\n  line-height: 1.65;\n}\n.osky-card :focus-visible,\n.osky-trigger:focus-visible {\n  outline: 2px solid var(--tone, #3159dc);\n  outline-offset: 2px;\n}\n.osky-status {\n  color: var(--dim);\n  font-size: 12px;\n  margin: 9px 0 12px;\n  overflow-wrap: anywhere;\n}\n.osky-card meter {\n  width: 100%;\n  height: 6px;\n  display: block;\n  margin-bottom: 10px;\n}\n.osky-card .osky-actions {\n  flex-wrap: wrap;\n}\n.osky-continuous {\n  border-top: 1px solid var(--line);\n  padding-top: 12px;\n  margin-top: 12px;\n}\n.osky-card .osky-live {\n  background: #557cff16;\n  color: var(--tone);\n}\n.osky-card .osky-end {\n  background: #e0464914;\n}\n.osky-card .osky-options {\n  display: flex;\n  flex-wrap: wrap;\n  column-gap: 14px;\n}\n.osky-card .osky-options label {\n  gap: 5px;\n}\n.osky-hint,\n.osky-key {\n  color: var(--dim);\n  font-size: 12px;\n}\n.osky-key {\n  margin-top: 8px;\n}\n.osky-turn {\n  max-height: 30vh;\n  overflow: auto;\n  overflow-wrap: anywhere;\n  padding: 12px;\n  line-height: 1.7;\n  background: #557cff0d;\n  border-radius: 11px;\n  white-space: pre-wrap;\n}\n.osky-turn b {\n  color: var(--tone);\n  margin-right: 8px;\n}\n.osky-turn div + div {\n  margin-top: 8px;\n}\n.osky-card .osky-voice {\n  background: #557cff16;\n  color: var(--tone);\n}\n.osky-card .osky-stop {\n  color: #cd4249;\n}\n.osky-card .osky-send {\n  margin-left: auto;\n  background: #3159dc;\n  color: white;\n}\n.osky-card .osky-send:hover:not(:disabled) {\n  background: #234cc5;\n}\n.osky-card footer {\n  border-top: 1px solid var(--line);\n  margin-top: 14px;\n  padding-top: 10px;\n  justify-content: space-between;\n  flex-wrap: wrap;\n}\n.osky-card footer button {\n  padding: 0;\n  font-size: 11px;\n  white-space: normal;\n  text-align: left;\n  color: var(--dim);\n  font-weight: 400;\n}\n.osky-card footer button:hover:not(:disabled) {\n  text-decoration: underline;\n  background: transparent;\n}\n.osky-card label {\n  color: var(--dim);\n  font-size: 11px;\n  margin-top: 8px;\n  cursor: pointer;\n}\n.osky-card input {\n  accent-color: var(--tone);\n  margin: 0;\n}\n@media (prefers-color-scheme: dark) {\n  .osky-card {\n    --surface: #212630;\n    --tone: #a9bfff;\n    --ink: #fafbfe;\n    --dim: #b0bbcf;\n    --line: #434b5e;\n  }\n  .osky-card .osky-stop {\n    color: #ff9297;\n  }\n}\n");
 }
 });

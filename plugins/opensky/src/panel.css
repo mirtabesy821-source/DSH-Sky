@@ -135,6 +135,51 @@
 .osky-card .osky-actions {
   flex-wrap: wrap;
 }
+.osky-continuous {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 12px;
+}
+.osky-card .osky-live {
+  background: #557cff16;
+  color: var(--tone);
+}
+.osky-card .osky-end {
+  background: #e0464914;
+}
+.osky-card .osky-options {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 14px;
+}
+.osky-card .osky-options label {
+  gap: 5px;
+}
+.osky-hint,
+.osky-key {
+  color: var(--dim);
+  font-size: 12px;
+}
+.osky-key {
+  margin-top: 8px;
+}
+.osky-turn {
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  line-height: 1.7;
+  background: #557cff0d;
+  border-radius: 11px;
+  white-space: pre-wrap;
+}
+.osky-turn b {
+  color: var(--tone);
+  margin-right: 8px;
+}
+.osky-turn div + div {
+  margin-top: 8px;
+}
 .osky-card .osky-voice {
   background: #557cff16;
   color: var(--tone);

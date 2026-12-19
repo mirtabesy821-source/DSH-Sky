@@ -21,8 +21,11 @@ const output = [
   '"use strict";',
   "const { createBridge } = " + local("session") + ";",
   "const { captureVoice } = " + local("recorder") + ";",
+  "const { watchTurn, readReply } = " + local("turn") + ";",
+  "const { converse } = " + local("live") + ";",
+  "const { connectWake } = " + local("wake") + ";",
   "const { makePlugin } = " + local("panel") + ";",
-  'return makePlugin(require("react"), require("react-dom"), createBridge, captureVoice, ' +
+  'return makePlugin(require("react"), require("react-dom"), createBridge, captureVoice, {watchTurn, readReply, converse, connectWake}, ' +
     JSON.stringify(read("src/panel.css")) +
     ");",
   "}",
