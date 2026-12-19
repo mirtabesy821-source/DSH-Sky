@@ -46,8 +46,7 @@ const LocalVision = require("./local-vision");
 const MiniCPM = require("./minicpm");
 const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
 const { DeepSeek, deepseekModels } = require("./deepseek");
-const { Harness } = require("./dsh");
-const { resolveHarness } = require("./dsh-launch");
+const { Harness, checkHarness } = require("./dsh");
 const { createConsent } = require("./dsh-consent");
 const {
   ready,
@@ -775,7 +774,11 @@ handle("connect", async (choice) => {
   };
   // Check the form first, so a key is only ever sent to its own service.
   const next = saveConfig(config, prefs, safeStorage, providerEnv);
-  if (connection === "dsh") resolveHarness();
+  if (connection === "dsh") {
+    const previousConfig = config;
+    await checkHarness(app.getPath("userData"));
+    if (previousConfig !== config) throw Error(tr("Task cancelled."));
+  }
   const secret = readKey(connection, next, safeStorage, providerEnv);
   if (slots[connection] && connection !== "custom" && (key || !same))
     await checkKey(connection, model, secret).catch((error) => {
@@ -1884,14 +1887,17 @@ function connect() {
 // Moving to an approval button is expected. Keep Esc active, and resume
 // takeover detection only when the user has granted access.
 function harnessConsent() {
-  const ask = createConsent(
-    (options) => dialog.showMessageBox(options),
-    locale.startsWith("zh") || config.language?.startsWith("zh"),
-  );
+  const ask = createConsent((options) => dialog.showMessageBox(options), tr);
   return async (request, signal) => {
     disarm();
     const allowed = await ask(request, signal);
     if (signal.aborted || !allowed) return false;
+    if (!globalShortcut.isRegistered("Escape"))
+      throw Error(
+        tr(
+          "Could not register Esc to stop DeepSeek Harness. Close the app using that shortcut and retry.",
+        ),
+      );
     arm();
     return true;
   };

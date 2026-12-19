@@ -1,6 +1,6 @@
 const { visible } = require("./controls/question");
 
-function createConsent(showMessageBox, chinese) {
+function createConsent(showMessageBox, tr = (s) => s) {
   let busy = false;
   return async (request, signal) => {
     if (busy || signal?.aborted) return false;
@@ -15,26 +15,23 @@ function createConsent(showMessageBox, chinese) {
       !text.isWellFormed() ||
       visible(text) !== text
     )
-      return false;
-    const [message, warning] = app
-      ? chinese
-        ? [
-            "允许 DeepSeek Harness 操作此应用？",
-            "仅限本次会话。它可以查看并操作下面的应用，按 Esc 停止。",
-          ]
-        : [
-            "Allow DeepSeek Harness access?",
-            "It can view and control the app below for this session only. Press Esc to stop.",
-          ]
-      : chinese
-        ? [
-            "让 DeepSeek Harness 执行这次任务？",
-            "仅限本次任务。它可以读取应用画面并发送给 DeepSeek 模型，点击和输入时不会逐步确认。按 Esc 停止。",
-          ]
-        : [
-            "Let DeepSeek Harness run this task?",
-            "For this task only, it can send app screenshots to the DeepSeek model and click and type without asking at each step. Press Esc to stop.",
-          ];
+      throw Error(
+        tr(
+          app
+            ? "Harness requested access with an invalid app name. Access denied."
+            : "Use one line of visible text, up to 500 characters.",
+        ),
+      );
+    const message = tr(
+      app
+        ? "Allow DeepSeek Harness access?"
+        : "Let DeepSeek Harness run this task?",
+    );
+    const warning = tr(
+      app
+        ? "It can view and control the app below for this session only. Press Esc to stop."
+        : "For this task only, it can send app screenshots to the DeepSeek model and click and type without asking at each step. Press Esc to stop.",
+    );
     const dialog = new AbortController();
     const stopped = Promise.withResolvers();
     const cancel = () => {
@@ -42,14 +39,15 @@ function createConsent(showMessageBox, chinese) {
       dialog.abort();
     };
     signal?.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, 45_000);
+    const timer = setTimeout(cancel, 24_000);
+    const opened = Date.now();
     busy = true;
     try {
       const shown = showMessageBox({
         signal: dialog.signal,
         type: "warning",
         title: "Opensky",
-        buttons: chinese ? ["取消", "允许"] : ["Cancel", "Allow"],
+        buttons: [tr("Cancel"), tr("Allow")],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
@@ -57,14 +55,16 @@ function createConsent(showMessageBox, chinese) {
         detail: warning + "\n\n“" + text + "”",
       });
       const result = await Promise.race([shown, stopped.promise]);
-      return !dialog.signal.aborted && result?.response === 1;
+      const elapsed = Date.now() - opened;
+      return (
+        !dialog.signal.aborted &&
+        result?.response === 1 &&
+        elapsed >= 400 &&
+        elapsed < 24_000
+      );
     } catch {
       if (dialog.signal.aborted) return false;
-      throw Error(
-        chinese
-          ? "无法显示授权窗口。已拒绝访问。"
-          : "Could not show the permission dialog. Access denied.",
-      );
+      throw Error(tr("Could not show the permission dialog. Access denied."));
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);

@@ -74,6 +74,9 @@ function settings(platform, connect) {
     $: () => view,
     h: (tag, props, text) => ({ tag, ...props, text }),
     opens: (title, detail, click) => ({ title, detail, click }),
+    toggles: (title, detail) => ({ title, detail }),
+    btn: (style, title) => ({ title }),
+    two: (button) => button,
     tip: (text) => text,
     tr: (text) => text,
     reason: (error) => error.message,
@@ -128,4 +131,26 @@ test("a failed Harness switch shows the error and keeps the previous AI", async 
   assert.equal(view.problem.role, "alert");
   assert.equal(view.problem.text, "Cannot connect");
   assert.equal(sandbox.prefs.provider, "here");
+});
+
+test("Harness hides unused settings and distinguishes local controls from app access", () => {
+  const { view, sandbox } = settings("win32");
+  const row = (title) => view.rows.find((item) => item.title === title);
+  Object.assign(sandbox.prefs, {
+    provider: "dsh",
+    permissions: {},
+    controlNames: true,
+  });
+  sandbox.go("more");
+  assert.equal(row("Instructions"), undefined);
+  assert.equal(row("Share button names"), undefined);
+  assert.equal(row("Slower mouse").detail, "Local actions only");
+  sandbox.go("access");
+  assert.ok(view.rows.some((text) => /app access separately/.test(text)));
+
+  sandbox.prefs.provider = "deepseek";
+  sandbox.go("more");
+  assert.ok(row("Instructions"));
+  assert.ok(row("Share button names"));
+  assert.equal(row("Slower mouse").detail, "So you can follow along");
 });

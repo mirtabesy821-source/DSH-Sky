@@ -62,7 +62,6 @@ function locations(env) {
   const roots = [env.ProgramFiles, env.ProgramW6432];
   if (localPath(env.LOCALAPPDATA))
     roots.push(path.join(env.LOCALAPPDATA, "Programs"));
-  roots.push("D:\\");
   return roots
     .filter(localPath)
     .map((dir) => path.join(dir, "DeepSeek Harness", exe));
@@ -105,4 +104,23 @@ function resolveHarness({
   };
 }
 
-module.exports = { resolveHarness };
+// Only the desktop app can read the other Electron app's asar as a directory.
+// Changes to bundled plugins need a fresh review of dsh-profile.yml.
+function checkDesktopVersion(command, read = require("node:fs").readFileSync) {
+  let version;
+  try {
+    const file = path.join(
+      path.dirname(command),
+      "resources/app.asar/package.json",
+    );
+    version = JSON.parse(read(file, "utf8")).version;
+  } catch {
+    throw Error("Could not check the DeepSeek Harness installation.");
+  }
+  if (version !== "0.3.0-rc.4")
+    throw Error(
+      "This version of DeepSeek Harness is not supported. Use 0.3.0-rc.4.",
+    );
+}
+
+module.exports = { resolveHarness, checkDesktopVersion };

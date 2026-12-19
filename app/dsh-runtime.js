@@ -1,6 +1,7 @@
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
+const { defaults } = require("./providers");
 
 const startup =
   "DeepSeek Harness could not start. Check the desktop version and sign-in.";
@@ -18,6 +19,7 @@ function runHarness({
   text,
   signal,
   confirm,
+  checkOnly = false,
   timeoutMs = 180000,
 }) {
   return new Promise((resolve, reject) => {
@@ -34,8 +36,10 @@ function runHarness({
         stdio: ["pipe", "pipe", "ignore"],
       },
     );
-    let stage = 0,
+    let sequence = 0,
+      pending,
       finished = false,
+      closed = false,
       receipt,
       inserted,
       reason,
@@ -62,8 +66,23 @@ function runHarness({
     function fail(message) {
       if (finished) return;
       clean();
-      child.kill();
-      reject(Error(message));
+      if (closed) return reject(Error(message));
+      // Keep the patch until the SDK process has actually released it.
+      const timer = setTimeout(
+        () =>
+          reject(
+            Error(
+              "Could not confirm that DeepSeek Harness stopped. Check the desktop app.",
+            ),
+          ),
+        3000,
+      );
+      child.once("close", () => {
+        clearTimeout(timer);
+        reject(Error(message));
+      });
+      if (child.pid && child.exitCode === null && !child.kill())
+        child.stdin.destroy();
     }
     function send(message) {
       if (!finished)
@@ -71,7 +90,10 @@ function runHarness({
           JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n",
         );
     }
-    const request = (method, params) => send({ id: ++stage, method, params });
+    function request(method, params) {
+      pending = method;
+      send({ id: ++sequence, method, params });
+    }
 
     function hostRequest({ method, id, params }) {
       if (method === "approval/request")
@@ -83,7 +105,7 @@ function runHarness({
       const name = q?.intent?.subject?.name;
       const allow = "Allow for this session";
       if (
-        (stage !== 2 && stage !== 3) ||
+        (pending !== "session/prompt" && pending !== "session/wait") ||
         owner !== sessionId ||
         question ||
         typeof requestId !== "string" ||
@@ -108,7 +130,7 @@ function runHarness({
           if (approved !== true) return abort();
           send({ id, result: { answers: [{ id: q.id, selected: [allow] }] } });
         })
-        .catch(() => fail(failed));
+        .catch((error) => fail(error.message));
     }
 
     // Events for a prompt can arrive before its messageId is returned.
@@ -152,25 +174,34 @@ function runHarness({
       const { method, id, result, error } = message;
       if (method && id === undefined) return notification(message);
       if (method) return hostRequest(message);
-      if (id !== stage) return fail(incompatible);
-      if (error) return fail(stage === 1 ? startup : failed);
-      if (stage === 1) {
-        if (result?.serverInfo?.name !== "deepseek-harness-sdk-runtime")
+      if (id !== sequence) return fail(incompatible);
+      if (error) return fail(pending === "initialize" ? startup : failed);
+      if (pending === "initialize") {
+        if (
+          result?.serverInfo?.name !== "deepseek-harness-sdk-runtime" ||
+          result.serverInfo.version !== "0.0.1"
+        )
           return fail(incompatible);
+        if (checkOnly) return request("shutdown");
         request("session/prompt", {
           sessionId,
           contentBlocks: [{ type: "text", text }],
         });
-      } else if (stage === 2) {
+      } else if (pending === "session/prompt") {
         receipt = result?.messageId;
         if (typeof receipt !== "string" || !receipt) return fail(incompatible);
         request("session/wait", { sessionId });
-      } else if (stage === 3) {
-        if (!inserted?.includes(receipt) || reason !== "completed" || !answer)
+      } else if (pending === "session/wait") {
+        if (
+          question ||
+          !inserted?.includes(receipt) ||
+          reason !== "completed" ||
+          !answer
+        )
           return fail(failed);
         request("shutdown");
-      } else if (stage === 4) {
-        stage++;
+      } else if (pending === "shutdown") {
+        pending = undefined;
         child.stdin.end();
       } else fail(incompatible);
     }
@@ -185,16 +216,17 @@ function runHarness({
       }
     });
     child.once("close", (code) => {
+      closed = true;
       if (finished) return;
-      if (stage !== 5 || code !== 0)
-        return fail(stage === 1 ? startup : failed);
+      if (pending || code !== 0)
+        return fail(pending === "initialize" ? startup : failed);
       clean();
       resolve(answer);
     });
     request("initialize", {
       cwd,
       provider: "deepseek-account",
-      model: "deepseek-flash",
+      model: defaults.dsh,
       approvalRequests: true,
       capabilities: { userQuestions: true },
     });

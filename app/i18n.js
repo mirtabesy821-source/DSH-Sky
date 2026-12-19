@@ -461,6 +461,26 @@ const korean = {
   "DeepSeek Harness needs an update. The desktop protocol did not match.":
     "데스크톱 앱의 통신 규격이 맞지 않습니다. DeepSeek Harness를 업데이트하세요.",
   "Task cancelled.": "작업을 취소했습니다.",
+  "Could not register Esc to stop DeepSeek Harness. Close the app using that shortcut and retry.":
+    "DeepSeek Harness 중지 단축키로 Esc를 등록할 수 없습니다. 이 단축키를 사용하는 앱을 닫고 다시 시도하세요.",
+  "Could not confirm that DeepSeek Harness stopped. Check the desktop app.":
+    "DeepSeek Harness가 중지되었는지 확인할 수 없습니다. 데스크톱 앱을 확인하세요.",
+  "Allow DeepSeek Harness access?":
+    "DeepSeek Harness가 이 앱에 접근하도록 허용할까요?",
+  "It can view and control the app below for this session only. Press Esc to stop.":
+    "이번 세션에서만 아래 앱을 보고 조작할 수 있습니다. 중지하려면 Esc 키를 누르세요.",
+  "Let DeepSeek Harness run this task?":
+    "DeepSeek Harness가 이 작업을 실행하도록 허용할까요?",
+  "For this task only, it can send app screenshots to the DeepSeek model and click and type without asking at each step. Press Esc to stop.":
+    "이번 작업에 한해 앱 화면을 캡처해 DeepSeek 모델에 보내고 매번 확인을 요청하지 않고 클릭하거나 입력할 수 있습니다. 중지하려면 Esc 키를 누르세요.",
+  "Use one line of visible text, up to 500 characters.":
+    "보이는 문자만 사용해 한 줄에 500자 이내로 입력하세요.",
+  "Harness requested access with an invalid app name. Access denied.":
+    "Harness가 잘못된 앱 이름으로 접근을 요청했습니다. 접근을 거부했습니다.",
+  "Could not show the permission dialog. Access denied.":
+    "권한 요청 창을 표시할 수 없어 접근을 거부했습니다.",
+  "This version of DeepSeek Harness is not supported. Use 0.3.0-rc.4.":
+    "이 버전의 DeepSeek Harness는 지원되지 않습니다. 0.3.0-rc.4 버전을 사용하세요.",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper가 이 PC에서 음성을 텍스트로 변환합니다. Harness는 입력한 텍스트와 허용한 앱의 화면을 DeepSeek에 보내고 이 PC에서 작업을 수행합니다.",
   "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
@@ -1220,6 +1240,24 @@ const simplifiedChinese = {
   "DeepSeek Harness needs an update. The desktop protocol did not match.":
     "桌面版通信协议不兼容，请更新 DeepSeek Harness。",
   "Task cancelled.": "任务已取消。",
+  "Could not register Esc to stop DeepSeek Harness. Close the app using that shortcut and retry.":
+    "无法将 Esc 注册为停止 DeepSeek Harness 的快捷键。请关闭占用此快捷键的应用后重试。",
+  "Could not confirm that DeepSeek Harness stopped. Check the desktop app.":
+    "无法确认 DeepSeek Harness 是否已经停止。请检查桌面应用。",
+  "Allow DeepSeek Harness access?": "允许 DeepSeek Harness 操作此应用？",
+  "It can view and control the app below for this session only. Press Esc to stop.":
+    "仅限本次会话，Harness 可以查看并操作下方应用。按 Esc 停止。",
+  "Let DeepSeek Harness run this task?": "让 DeepSeek Harness 执行这次任务？",
+  "For this task only, it can send app screenshots to the DeepSeek model and click and type without asking at each step. Press Esc to stop.":
+    "仅限本次任务，Harness 可以将应用截图发给 DeepSeek 模型，点击和输入时不会逐步确认。按 Esc 停止。",
+  "Use one line of visible text, up to 500 characters.":
+    "请在一行内输入最多 500 个可见字符。",
+  "Harness requested access with an invalid app name. Access denied.":
+    "Harness 请求访问的应用名称无效，已拒绝访问。",
+  "Could not show the permission dialog. Access denied.":
+    "无法显示授权窗口，已拒绝访问。",
+  "This version of DeepSeek Harness is not supported. Use 0.3.0-rc.4.":
+    "不支持当前版本的 DeepSeek Harness。请使用 0.3.0-rc.4 版。",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper 在本机将语音转为文字。Harness 会将输入或转写的文字和已授权应用的画面发给 DeepSeek，并在本机执行操作。",
   "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
@@ -2026,6 +2064,24 @@ const traditionalChinese = {
   "DeepSeek Harness needs an update. The desktop protocol did not match.":
     "桌面版通訊協定不相容，請更新 DeepSeek Harness。",
   "Task cancelled.": "工作已取消。",
+  "Could not register Esc to stop DeepSeek Harness. Close the app using that shortcut and retry.":
+    "無法將 Esc 設為停止 DeepSeek Harness 的快速鍵。請關閉使用此快速鍵的應用程式後重試。",
+  "Could not confirm that DeepSeek Harness stopped. Check the desktop app.":
+    "無法確認 DeepSeek Harness 是否已停止。請檢查桌面應用程式。",
+  "Allow DeepSeek Harness access?": "允許 DeepSeek Harness 操作此應用程式嗎？",
+  "It can view and control the app below for this session only. Press Esc to stop.":
+    "僅限本次工作階段，Harness 可以查看並操作下方的應用程式。按 Esc 停止。",
+  "Let DeepSeek Harness run this task?": "讓 DeepSeek Harness 執行這項工作嗎？",
+  "For this task only, it can send app screenshots to the DeepSeek model and click and type without asking at each step. Press Esc to stop.":
+    "僅限本次工作，Harness 可以將應用程式的螢幕截圖傳給 DeepSeek 模型，點按和輸入時不會逐步確認。按 Esc 停止。",
+  "Use one line of visible text, up to 500 characters.":
+    "請在一行內輸入最多 500 個可見字元。",
+  "Harness requested access with an invalid app name. Access denied.":
+    "Harness 要求存取的應用程式名稱無效，已拒絕存取。",
+  "Could not show the permission dialog. Access denied.":
+    "無法顯示授權視窗，已拒絕存取。",
+  "This version of DeepSeek Harness is not supported. Use 0.3.0-rc.4.":
+    "不支援目前版本的 DeepSeek Harness。請使用 0.3.0-rc.4 版。",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper 在本機將語音轉為文字。Harness 會將輸入或轉錄的文字和已授權應用程式的畫面傳給 DeepSeek，並在本機執行操作。",
   "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":

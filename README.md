@@ -1,3 +1,13 @@
+# Opensky × DeepSeek Harness
+
+这是基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2) 的 Windows 开发版。用语音或文字提交任务，确认后由本机 DeepSeek Harness 桌面版执行。使用 Harness 账号，无需在 Opensky 粘贴 API 密钥。
+
+**[中文启动说明、权限范围和测试方法](docs/deepseek-harness.md)** · [本分支的安全说明](SECURITY.md#deepseek-harness-on-windows)
+
+本分支暂未发布安装包。下方是上游项目介绍，其中的下载链接提供上游版本，不包含这次改动。
+
+---
+
 <p align="center">
   <a href="https://saadkamal.github.io/opensky/"><img src="docs/social.png" width="600" alt="Opensky — Your computer, by voice. Open source. Use your ChatGPT plan, your own key or local AI."></a>
 </p>

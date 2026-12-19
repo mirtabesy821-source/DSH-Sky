@@ -178,7 +178,9 @@ const pages = {
       section(
         "access",
         tr("Access"),
-        tr(off ? "Something is off" : "Everything is on"),
+        !off && prefs.provider === "dsh"
+          ? tr("Local actions only")
+          : tr(off ? "Something is off" : "Everything is on"),
         { warn: off },
       ),
       section(
@@ -502,7 +504,12 @@ const pages = {
         test.textContent = tr("Test everything");
       }
     });
-    return [...accessRows().map((r) => r.node), note, two(test)];
+    return [
+      prefs.provider === "dsh" && tip(harnessApprovals()),
+      ...accessRows().map((r) => r.node),
+      note,
+      two(test),
+    ];
   },
   shortcut() {
     if (prefs.shortcutFixed)
@@ -520,17 +527,19 @@ const pages = {
     ];
   },
   more() {
+    const harness = prefs.provider === "dsh";
     return [
       section(
         "commands",
         tr("What you can say"),
         tr("Quick commands that skip your AI"),
       ),
-      section(
-        "instructions",
-        tr("Instructions"),
-        tr("How Opensky should work with you"),
-      ),
+      !harness &&
+        section(
+          "instructions",
+          tr("Instructions"),
+          tr("How Opensky should work with you"),
+        ),
       // Elsewhere Opensky has its own pointer, so there is nothing to pause.
       prefs.platform === "linux" &&
         row(
@@ -549,13 +558,13 @@ const pages = {
         ),
       toggles(
         tr("Slower mouse"),
-        tr("So you can follow along"),
+        harness ? tr("Local actions only") : tr("So you can follow along"),
         prefs.slow,
         attempt((on) => set("slow", on)),
       ),
       prefs.controlNames &&
         prefs.provider !== "minicpm" &&
-        prefs.provider !== "dsh" &&
+        !harness &&
         toggles(
           tr("Share button names"),
           tr("Helps your AI find things. Names can include private text."),

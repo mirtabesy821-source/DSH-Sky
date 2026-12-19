@@ -244,6 +244,15 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 **From before 0.9.** If someone connected Ollama, MonstarX Studio or MiniCPM Live in 0.8, it keeps working. New connections to Ollama and Studio go through **Connect your own server**. MiniCPM Live can’t be chosen any more.
 
+**DeepSeek Harness on Windows (this fork).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
+
+| Rule | What must stay true |
+| --- | --- |
+| **DSH-1** | Built-in commands stay local. For other requests Whisper transcribes speech here. Only the reviewed text goes to Harness. No conversation history, custom instructions, audio or Opensky screenshots are attached. |
+| **DSH-2** | Always ask before sending the task. Ask again when Harness requests access to a named app. No answer in 24 seconds means no. Reject a click in the first 400 ms. Never grant permanent access. |
+| **DSH-3** | Explain that Harness controls the authorized app for the task, including clicks and typing without step-by-step review. The local action approval settings cover only actions performed by Opensky. Esc stops the task. |
+| **DSH-4** | Do not replay failed requests or use the DeepSeek API connection as a fallback. Reject unsupported desktop versions before sending any text. |
+
 ### Rules
 
 | Rule | What must stay true |

@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { resolveHarness } = require("../app/dsh-launch");
+const { resolveHarness, checkDesktopVersion } = require("../app/dsh-launch");
 
 const exe = "DeepSeek Harness.exe";
 const root = "E:\\软件 & 工具\\DeepSeek Harness";
@@ -75,7 +75,6 @@ test("finds desktop installs on Windows without consulting PATH or npm", () => {
   for (const dir of [
     "C:\\Program Files\\DeepSeek Harness",
     "C:\\Users\\Example\\AppData\\Local\\Programs\\DeepSeek Harness",
-    "D:\\DeepSeek Harness",
   ]) {
     const exists = installed(dir);
     const result = resolveHarness({ platform: "win32", env, exists });
@@ -85,6 +84,18 @@ test("finds desktop installs on Windows without consulting PATH or npm", () => {
     () =>
       resolveHarness({ platform: "win32", env, exists: installed(env.Path) }),
     /OPENSKY_DSH_EXE/,
+  );
+});
+
+test("only the reviewed desktop profile may run", () => {
+  checkDesktopVersion(desktop, () => JSON.stringify({ version: "0.3.0-rc.4" }));
+  assert.throws(
+    () => checkDesktopVersion(desktop, () => '{"version":"0.4"}'),
+    /not supported/,
+  );
+  assert.throws(
+    () => checkDesktopVersion(desktop, () => "malformed"),
+    /Could not check/,
   );
 });
 

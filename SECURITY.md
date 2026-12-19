@@ -38,10 +38,21 @@ Opensky can click and type in apps with your desktop permissions. A model can mi
 | [OpenAI-compatible API](#custom-gateways) | The server you choose receives your prompt or transcript, custom instructions, recent conversation, tool results and current screenshots. Whisper processes microphone audio locally. Exact built-in commands bypass the server. |
 | Vercel AI Gateway | The model list comes from Vercel’s public catalog without credentials. Whisper transcribes speech on this computer. For model requests, Vercel and the selected upstream provider receive your text, recent conversation, tool results and a current screenshot. Exact built-in commands bypass the gateway. |
 | DeepSeek API | Whisper transcribes speech on this computer. For model requests, DeepSeek receives your text, recent conversation, tool results and a current screenshot. Your key is used to list models. Exact built-in commands bypass DeepSeek. |
+| DeepSeek Harness (Windows fork) | [Harness desktop](#deepseek-harness-on-windows) receives a confirmed text task. It can send the request and views of authorized applications to DeepSeek. Its own sign-in and data handling apply. |
 | OpenRouter API | OpenRouter and the providers it routes to receive text and screenshots. On macOS and Windows, Whisper transcribes speech on this computer. On Linux, they also receive voice clips if the model accepts audio. Opensky uses OpenRouter’s public catalog to list models. |
 | TrustedRouter API | Opensky uses TrustedRouter’s public model catalog without credentials. For model requests, TrustedRouter and the model provider receive your prompt or transcript, custom instructions, recent conversation, tool results and current screenshots. Whisper transcribes microphone audio on this computer. Exact built-in commands bypass the gateway. |
 | Gemini Live · Google AI Studio | Google receives your microphone audio and updates from your primary screen throughout a listening session. |
 | Gemini Live · OpenRouter | OpenRouter and Google receive the same kinds of audio and screen updates. |
+
+### DeepSeek Harness on Windows
+
+This fork starts the installed desktop runtime for a single task. Use a trusted installation. An explicit `OPENSKY_DSH_EXE` selects the executable. Opensky checks its layout, the reviewed desktop version and the SDK handshake. These checks cannot authenticate a modified installation. The runtime receives local profile and proxy settings and uses its own account. Opensky does not read the account token, forward provider API keys or submit a task when you select the connection.
+
+The confirmed text travels over a child process pipe. The profile file in the application's `harness` folder contains configuration only and is removed after the child exits. The SDK can use its own storage. Check DeepSeek’s account and data settings before sharing private information.
+
+**The unit of consent changes when you delegate.** The native dialog names the task. A separate dialog can grant control of a named application for this task. Cancel is the default. Harness can see and operate that application, including typing and clicking, without passing each action through Opensky’s local review panel. Actions may take effect before cancellation. Avoid sensitive windows and tasks such as payments, sending messages and deleting data. If interrupted, check the application's state before retrying.
+
+The reviewed profile disables system input and the SDK’s shell, file, web and subagent tools. It keeps the Windows application control tool. This is not an OS security boundary. Treat access to a terminal, file manager or browser as access to what that application can do. The connector denies general SDK approvals and never chooses permanent access. See the [setup and test notes](docs/deepseek-harness.md).
 
 ### Custom gateways
 
