@@ -164,6 +164,7 @@ const controls = [
   ["share", "窗口解说"],
   ["chat", "边看边聊"],
 ];
+const realtimeButton = [256, 8, 84, 30];
 function plainText(text) {
   if (typeof text !== "string") return "";
   return text
@@ -259,17 +260,27 @@ function paletteImage(win, scale, voice, reading, isError) {
     [8, 16, 22, 14, 7].forEach((h, i) =>
       rounded(20 + 4 * i, 23 - h / 2, 2.8, h, 1.4, 0x66d7ff),
     );
-    label("Opensky", 48, 8, 108, 30, 0xffffff, 16, true);
+    label("Opensky", 48, 8, 78, 30, 0xffffff, 16, true);
     label(
       voiceLabels[voice],
-      140,
+      130,
       8,
-      177,
+      124,
       30,
       voice === "cloud" ? 0xffca88 : 0xbfd3f4,
       13,
     );
-    label("Ctrl+Alt+J", 320, 8, 95, 30, 0xa1b8d8, 13, false, true);
+    const ready = voice !== "off";
+    rounded(...realtimeButton, 10, ready ? 0x253c61 : 0x1b2d4c);
+    label(
+      "实时音视频",
+      ...realtimeButton,
+      ready ? 0x98e5d7 : 0x8399b9,
+      13,
+      true,
+      true,
+    );
+    label("Ctrl+Alt+J", 342, 8, 78, 30, 0xa1b8d8, 13, false, true);
     label("×", 420, 6, 34, 34, 0xddeaff, 22, false, true);
     rounded(14, 45, 436, 45, 13, 0xffffff);
     rounded(372, 50, 73, 35, 10, 0x225adc);
@@ -594,6 +605,8 @@ export function createPalette(win, post) {
       return;
     }
     if (x >= 420 && x < 454 && y >= 6 && y < 40) return "close";
+    const [left, top, w, h] = realtimeButton;
+    if (x >= left && x < left + w && y >= top && y < top + h) return "realtime";
     if (x >= 372 && x < 445 && y >= 50 && y < 85) return "send";
     if (reading?.pages > 1 && y >= reading.footer && y < reading.footer + 28) {
       if (x >= 19 && x < 107) return "previous";

@@ -305,4 +305,4 @@ async function captureVoice(
   }
 }
 
-module.exports = { captureVoice };
+module.exports = { captureVoice, encodePcm };

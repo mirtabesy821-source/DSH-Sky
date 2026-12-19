@@ -164,4 +164,4 @@ async function converse({
     text = await listen();
   }
 }
-module.exports = { converse };
+module.exports = { converse, possibleEcho, stopPhrase };

@@ -1,4 +1,4 @@
-# 开发与验证 Opensky 0.4.0
+# 开发与验证 Opensky 0.5.0
 
 Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
@@ -10,14 +10,14 @@ Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保
 node scripts/build-opensky.js
 node scripts/test-opensky.js
 ./scripts/package-opensky.ps1
-$file = './dist/Opensky-Harness-0.4.0.zip'
+$file = './dist/Opensky-Harness-0.5.0.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'
 }
 ```
 
-构建脚本把 `plugins/opensky/src/` 打成自包含的 `client.js`。测试入口先核对生成物，再运行所有 `test/opensky-*.test.js`。打包脚本逐一校验文件和哈希值，只包含明确列出的文件。按[安装说明](../plugins/opensky/README.md)载入解压后包含清单的目录。升级前请完全退出桌面版。回退时可重新安装保存的上一版包，0.3.0 的指令会写入聊天。
+构建脚本把 `plugins/opensky/src/` 打成自包含的 `client.js`。测试入口先核对生成物，再运行所有 `test/opensky-*.test.js`。打包脚本逐一校验文件和哈希值，只包含明确列出的文件。按[安装说明](../plugins/opensky/README.md)载入解压后包含清单的目录。升级前请完全退出桌面版。回退时可重新安装保存的 0.4.0 包。0.3.0 的指令会写入聊天。
 
 ## 架构
 
@@ -35,13 +35,22 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 
 浮窗和输入栏按钮都不会访问聊天控制器。文字指令直接由宿主处理。渲染器通过 `/opensky/v4/wake` 接收事件并交付语音转写，`/opensky/v4/view` 只为已批准的活动任务传输画面。客户端重新连接时不重放开麦事件。关闭浮窗会清除短期文字上下文，图片可能通过 Harness 附件服务落盘。拒绝策略查询失败时停止本机操作。
 
-## Rust 是否值得引入
+## 实时音视频与 Rust 构建
 
-现阶段保留 JavaScript 插件和现有 Win32 工作线程。改写语言不能把分段识别变成实时语音通道，也不能改变默认模型支持的输入类型。全量改写仍要维护 DSH 加载入口、客户端和原生组件的版本匹配、签名和分发。
+插件继续通过 JavaScript 连接 DSH 和 Win32。Rust 负责语音活动检测和画面变化评分。每次共享独立实例化一次无外部导入的 WebAssembly，结束后释放。发布包内含 `media.rs`、`media.wasm` 和已内嵌该模块的客户端，用户无需 Rust。修改 Rust 代码时使用 rustc 1.89.0 和 wasm32-unknown-unknown 标准库，不需要第三方 crate。
 
-在 Windows x64、Node.js 24.15.0 下，仅测量 `difference` 函数。输入为两张 1280 × 720 RGBA 合成图，一张全零，另一张上半部字节为 128。预热 40 次，随后 300 次比较的中位耗时约 0.47 毫秒，P95 约 0.61 毫秒。测量不含窗口取帧、跨线程传输、JPEG 编码、语音、网络或模型耗时。采样间隔约 400 毫秒。这不是 Rust 对照实验。
+```powershell
+./scripts/build-opensky-media.ps1
+./scripts/build-opensky-media.ps1 -Check
+node scripts/build-opensky.js
+node scripts/test-opensky.js
+```
 
-下一轮应先分段测量取帧、编码、转写、首字和首声延迟。如果瓶颈在 Windows 采集、颜色转换或音频缓冲，可单独评估使用 Rust 封装 [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/screen-capture) 和音频处理的成本。任何新依赖和原生组件需先做打包、授权及兼容性评估。
+- `src/stream-audio.js` 通过 AudioWorklet 收集单声道 PCM。宿主不支持该方式时使用已有的 ScriptProcessor。两者均要求设备回声消除，输出轨静音。缓冲过载、设备失联或用户停止时释放采集。
+- `src/media.js` 和 `media.rs` 处理 16 kHz PCM，每块 512 样本即 32 毫秒。普通开口门限为连续 3 块，播放中为 4 块。保留最多 10 块开头缓冲，停顿 14 块后分段。这些是算法参数，实际端到端延迟还包括转写、推理和本机语音合成。
+- `src/realtime.js` 在同一次收音期间接受新问题。检测到持续语音会停止当时的本机朗读，并请求宿主中止匹配轮次。宿主按任务和轮次隔离 `partial` 与 `interrupt`。取消确认前不会发出下一轮模型请求。模型已完成的文字可能保留在浮窗上下文，已处理的请求仍可能计费。
+- `src/stream-speech.js` 收到完整句子后即可朗读，跳过标注坐标并限制总长度。实时模式不需要额外语音提供商。可同时录音和播放，[DeepSeek 转写](https://api-docs.deepseek.com/zh-cn/guides/asr/)仍按段请求。
+- `src/view.js` 在每次采样完成 180 毫秒后继续取样。原始窗口像素经 64 × 64 网格评分，优先选择近期的开始帧、变化较大的中间帧和最新帧。默认模型只接收 JPEG 关键帧。自动解说最多 3 次，提交间隔至少 8 秒，仅变化时继续。普通窗口共享和实时模式共用每次 2 分钟与 8 轮的上限。
 
 ## 验收顺序
 
@@ -51,4 +60,4 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 4. 经使用者同意后才进行真实语音和模型测试。核对转写方式、草稿、连续对话、朗读打断和锁屏停止。单独记录转写和推理的成功率及延迟。
 5. 使用不含个人信息的窗口验证共享。测试拒绝、画面变化、切换应用、模型改变和过期标注。即使当次已授权，发生改变时也不应投递点击。
 
-[Skydive 的公开介绍](https://openai.com/index/meet-skydive/)描述了持续音视频理解。这里的关键帧和分句识别有时间间隙，模型思考期间不能靠说话打断。原生点击也不能保证应用接受。请区分隔离验证和真人实测。反馈问题时提供系统版本、插件版本、模式与匿名复现步骤，勿粘贴私人日志。
+实时音视频可在推理期间插话，但画面和转写有时间间隙。请区分隔离验证和真人实测。反馈问题时提供系统版本、插件版本、模式与匿名复现步骤，勿粘贴私人日志。

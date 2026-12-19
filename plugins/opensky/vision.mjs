@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 
-const sharing = new Set(["sharing", "seeing", "sharingDuplex"]);
+const sharing = new Set(["sharing", "seeing", "sharingDuplex", "realtime"]);
+const realtimeProviders = new Set(["deepseek-account", "deepseek-official"]);
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -21,6 +22,7 @@ export function createVision(
   isActive,
   checkTarget,
   currentModel,
+  describe,
 ) {
   let visible = "idle",
     active,
@@ -65,15 +67,24 @@ export function createVision(
     clearTimeout(job.lease);
     job.lease = setTimeout(stop, 5000);
   }
-  function valid(job) {
+  function sameDestination(job) {
     const current = currentModel();
+    const mode = describe?.(job.id);
+    return (
+      current?.provider === job.model.provider &&
+      current?.model === job.model.model &&
+      (!describe ||
+        (mode?.realtime === job.realtime &&
+          (!job.realtime || mode.voice === job.voice)))
+    );
+  }
+  function valid(job) {
     return (
       job === active &&
       isActive(job.id) &&
       job.approved &&
       sharing.has(visible) &&
-      current?.provider === job.model.provider &&
-      current?.model === job.model.model
+      sameDestination(job)
     );
   }
   function serialized(job, work) {
@@ -101,6 +112,7 @@ export function createVision(
       },
       async click(index, confirm, signal) {
         signal.throwIfAborted();
+        if (job.realtime) return "实时音视频为只读模式，只能解说和标注。";
         const marks = job.marks,
           seq = job.seq;
         const n = index === -1 && marks.length === 1 ? 0 : index;
@@ -186,16 +198,46 @@ export function createVision(
           if (typeof id !== "string" || !uuid.test(id) || !isActive(id))
             return reply(400);
           if (job || visible !== "choosing") return reply(409);
-          job = active = { token, id, chain: Promise.resolve(), marks: [] };
+          // Never let a request header select a less restrictive capture
+          // mode or relabel a cloud recognizer as a local one.
+          const mode = describe
+            ? describe(id)
+            : { realtime: false, voice: "off" };
+          if (
+            typeof mode?.realtime !== "boolean" ||
+            (mode.realtime &&
+              (!["local", "cloud"].includes(mode.voice) ||
+                !realtimeProviders.has(currentModel()?.provider)))
+          )
+            return reply(415);
+          job = active = {
+            token,
+            id,
+            chain: Promise.resolve(),
+            marks: [],
+            realtime: mode.realtime,
+            voice: mode.voice,
+          };
           job.expiry = setTimeout(stop, 48000);
           peer.signal.addEventListener("abort", disconnect, { once: true });
           const selected = await resolveModel();
-          if (active !== job || visible !== "choosing") return reply(409);
+          if (active !== job || visible !== "choosing") {
+            disconnect();
+            return reply(409);
+          }
+          if (job.realtime && !realtimeProviders.has(selected?.provider)) {
+            stop();
+            return reply(415);
+          }
           if (!selected?.vision) {
             stop();
             return reply(422);
           }
           job.model = selected;
+          if (!isActive(id) || !sameDestination(job)) {
+            stop();
+            return reply(412);
+          }
           const worker = (job.worker = spawn());
           worker.on("message", (msg) => job.pending?.(msg));
           worker.once("error", disconnect);
@@ -205,6 +247,8 @@ export function createVision(
             {
               type: "start",
               modelLabel: selected.provider + " / " + selected.model,
+              realtime: job.realtime,
+              voice: job.voice,
               motion: req.headers["x-opensky-motion"] === "1",
             },
             45000,
@@ -215,7 +259,14 @@ export function createVision(
           }
           job.app = chosen.app;
           await checkTarget(job.app);
-          if (active !== job || !isActive(id)) return reply(409);
+          if (active !== job || !isActive(id) || visible !== "choosing") {
+            disconnect();
+            return reply(409);
+          }
+          if (!sameDestination(job)) {
+            stop();
+            return reply(412);
+          }
           job.approved = true;
           clearTimeout(job.expiry);
           job.expiry = setTimeout(stop, 120000);

@@ -255,6 +255,11 @@ function installPreferences(ctx, React, css, active) {
           null,
           "「窗口解说」会在画面变化时自动发送截图给模型。「边看边聊」只在你说话时发送。",
         ),
+        h(
+          "p",
+          null,
+          "「实时音视频」使用现有 DeepSeek 视觉模型。确认后持续收音、本机朗读，允许插话。除口头提问外，最多自动解说 3 次。建议戴耳机。",
+        ),
         row(
           "motion",
           "标记画面变化",

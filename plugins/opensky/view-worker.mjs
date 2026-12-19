@@ -55,6 +55,7 @@ export function createViewer(source, overlay, confirm, pointer) {
     last,
     highlighted,
     motion,
+    readOnly,
     seq = 0,
     disposed = false;
   function dispose() {
@@ -107,15 +108,26 @@ export function createViewer(source, overlay, confirm, pointer) {
     if (disposed) throw Error("Closed");
     if (message.type === "start" && !target) {
       const chosen = source.select();
-      if (!confirm(chosen, message.modelLabel)) {
+      const mode = {
+        realtime: message.realtime === true,
+        voice: message.voice,
+      };
+      if (!confirm(chosen, message.modelLabel, mode)) {
         dispose();
         return { ok: false, reason: "declined" };
       }
       target = chosen;
+      readOnly = mode.realtime;
       motion = message.motion;
       return { ok: true, app: chosen.app };
     }
     if (!target) throw Error("Window not selected");
+    if (
+      readOnly &&
+      (message.type === "click" ||
+        (message.type === "mark" && message.highlight === true))
+    )
+      throw Error("Realtime window sharing is read-only");
     if (message.type === "click") return click(message);
     if (message.type === "unmark") {
       highlighted = undefined;
@@ -196,7 +208,8 @@ async function start() {
   const viewer = createViewer(
     createCapture(anchor),
     createOverlay(anchor),
-    (target, label) => confirmShare(anchor, target, label),
+    (target, label, mode) =>
+      confirmShare(anchor, target, label, undefined, mode),
     createPointer(anchor),
   );
   function close() {

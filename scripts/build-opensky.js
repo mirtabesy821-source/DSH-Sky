@@ -20,14 +20,24 @@ const output = [
   "factory(require) {",
   '"use strict";',
   "const { createSpeech } = " + local("session") + ";",
-  "const { captureVoice } = " + local("recorder") + ";",
+  "const { captureVoice,encodePcm } = " + local("recorder") + ";",
   "const { readReply } = " + local("turn") + ";",
-  "const { converse } = " + local("live") + ";",
+  "const { converse,possibleEcho,stopPhrase } = " + local("live") + ";",
   "const { connectWake } = " + local("wake") + ";",
   "const { openView, observe } = " + local("view") + ";",
   "const { installPreferences } = " + local("preferences") + ";",
+  "const { openStreamAudio } = " + local("stream-audio") + ";",
+  "const { createReader } = " + local("stream-speech") + ";",
+  "const { createRealtime,askRealtime } = " + local("realtime") + ";",
+  "const { createMedia } = " + local("media") + ";",
+  "const wasm = " +
+    JSON.stringify(
+      fs.readFileSync(path.join(root, "media.wasm")).toString("base64"),
+    ) +
+    ";",
+  "const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase,possibleEcho,readReply});",
   "const { makePlugin } = " + local("panel") + ";",
-  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, observe, installPreferences}, ' +
+  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, observe, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime}, ' +
     JSON.stringify(read("src/panel.css")) +
     "," +
     JSON.stringify(read("src/preferences.css")) +

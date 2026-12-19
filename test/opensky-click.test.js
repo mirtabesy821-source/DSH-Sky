@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createViewer } = require("../plugins/opensky/view-worker.mjs");
 
-function harness() {
+function harness(realtime = false) {
   const target = { hwnd: 12n, app: "notepad.exe" };
   const mark = { x: 50, y: 20, w: 120, h: 45 };
   const state = {
@@ -46,7 +46,7 @@ function harness() {
     },
   };
   const viewer = createViewer(source, overlay, () => true, pointer);
-  const start = viewer.handle({ type: "start" });
+  const start = viewer.handle({ type: "start", realtime, voice: "local" });
   const frame = () => viewer.handle({ type: "frame" });
   frame();
   const show = (opts = {}) =>
@@ -68,6 +68,17 @@ function harness() {
     });
   return { viewer, state, mark, target, show, click, frame, start, cancel };
 }
+
+test("a realtime viewer cannot arm a confirmation mark even if asked directly", () => {
+  const h = harness(true);
+  h.show({ highlight: false });
+  assert.equal(h.state.ttl, 3800);
+  assert.throws(() => h.show(), /read-only/);
+  assert.throws(() => h.click(), /read-only/);
+  assert.deepEqual(h.state.clicks, []);
+  assert.equal(h.state.observations, 1);
+  h.viewer.dispose();
+});
 
 test("only the shown confirmation mark can consume a fresh image for one targeted click", () => {
   const h = harness();

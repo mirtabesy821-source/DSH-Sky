@@ -33,7 +33,7 @@ function jpeg(width, height, pixels) {
   }
 }
 
-function keyframes(encode = jpeg) {
+function keyframes(encode = jpeg, media) {
   let frames = [];
   function accept(buffer, at) {
     if (buffer.byteLength < 12) throw Error("共享画面不完整。");
@@ -61,19 +61,32 @@ function keyframes(encode = jpeg) {
       seq !== (frames.at(-1)?.seq ?? 0) + 1
     )
       throw Error("共享画面格式异常，已停止。");
+    const pixels = new Uint8ClampedArray(buffer, 12);
+    const score = media?.motion(width, height, pixels) ?? 0;
     frames.push({
+      score,
       at,
       seq,
       width,
       height,
-      data: encode(width, height, new Uint8ClampedArray(buffer, 12)),
+      data: encode(width, height, pixels),
     });
     frames = frames.filter((frame) => at - frame.at <= 8500).slice(-18);
   }
   function take() {
     if (!frames.length) throw Error("尚未取得共享画面。");
     if (frames.length <= 3) return [...frames];
-    return [frames[0], frames[Math.floor(frames.length / 2)], frames.at(-1)];
+    const middle = frames[Math.floor(frames.length / 2)];
+    if (!media) return [frames[0], middle, frames.at(-1)];
+    const recent = frames.filter((f) => frames.at(-1).at - f.at <= 3500);
+    if (recent.length <= 3) return recent;
+    const peak = recent
+      .slice(1, -1)
+      .reduce(
+        (best, f) => (f.score > best.score ? f : best),
+        recent[Math.floor(recent.length / 2)],
+      );
+    return [recent[0], peak, recent.at(-1)];
   }
   return {
     accept,
@@ -111,6 +124,7 @@ async function openView({
   stage = () => {},
   browser = globalThis,
   encode,
+  media,
   delay = wait,
 }) {
   if (
@@ -119,7 +133,7 @@ async function openView({
   )
     throw Error("请在 Harness 桌面版使用窗口共享。");
   const token = crypto.randomUUID(),
-    cache = keyframes(encode);
+    cache = keyframes(encode, media);
   let closed = false,
     started = false,
     pending = Promise.resolve(),
@@ -149,6 +163,10 @@ async function openView({
         : AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     if (!response.ok && !stop) {
+      if (response.status === 415)
+        throw Error(
+          "实时音视频需要支持图片的 DeepSeek 默认模型及可用的语音输入。",
+        );
       if (response.status === 422)
         throw Error("请将 Harness 默认模型设为支持图片的模型。");
       if (response.status === 406) throw Error("已取消共享，没有发送画面。");
@@ -190,9 +208,12 @@ async function openView({
   }
   function pump() {
     if (closed) return;
-    timer = setTimeout(() => {
-      void enqueue(sample).then(pump, () => {});
-    }, 400);
+    timer = setTimeout(
+      () => {
+        void enqueue(sample).then(pump, () => {});
+      },
+      media ? 180 : 400,
+    );
   }
   try {
     await indicator("choosing");
@@ -219,7 +240,7 @@ async function openView({
     throw error;
   }
   let sentSeq = 0;
-  async function ask(text, cancel) {
+  async function ask(text, cancel, onDelta) {
     if (batches >= 8) throw Error("本次共享已达 8 轮，请按需重新开始。");
     await enqueue(sample);
     cancel.throwIfAborted();
@@ -228,7 +249,17 @@ async function openView({
     batches++;
     sentSeq = seq;
     const reply = cleanReply(
-      await bridge.ask(text, cancel, { frames: cache.take(), seq, token }),
+      await bridge.ask(
+        text,
+        cancel,
+        {
+          frames: cache.take(),
+          seq,
+          token,
+          ...(media ? { turn: batches } : {}),
+        },
+        onDelta,
+      ),
     );
     cancel.throwIfAborted();
     if (!closed && seq === cache.latest() && reply.marks.length) {
@@ -244,6 +275,8 @@ async function openView({
   return {
     bridge: { ...bridge, ask, exhausted: () => batches >= 8 },
     changed: () => sentSeq !== cache.latest(),
+    latest: cache.latest,
+    remaining: () => 8 - batches,
     close,
   };
 }

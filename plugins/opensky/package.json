@@ -1,8 +1,8 @@
 {
   "name": "dsh-plugin-opensky",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Opensky · 独立后台助手，全局浮窗、语音、窗口解说与逐次确认的本机操作，不写入聊天。",
+  "description": "Opensky · 独立后台助手，全局浮窗、实时音视频、插话打断、窗口解说与逐次确认的本机操作，不写入聊天。",
   "license": "MIT",
   "icon": "./icon.svg",
   "main": "./index.mjs",
@@ -28,7 +28,9 @@
     "inference.mjs",
     "engine.mjs",
     "pointer.mjs",
-    "src/view.js"
+    "src/view.js",
+    "media.rs",
+    "media.wasm"
   ],
   "dsh": {
     "bundle": {

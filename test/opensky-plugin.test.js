@@ -424,3 +424,110 @@ test("a synthetic mic recording defaults to a draft, and only explicit direct mo
     });
   }
 });
+test("realtime requires a fresh voice selection and an acknowledged share before opening a stream", async (t) => {
+  for (const mode of ["allowed", "decline", "switch", "external", "suspend"]) {
+    const f = fixture();
+    const log = [];
+    const end = Promise.withResolvers();
+    if (mode === "external") {
+      f.catalog.providers[1].id = "third-party";
+      f.catalog.selection.providerId = "third-party";
+    }
+    let receive;
+    let stopSignal;
+    const plugin = makePlugin(
+      {},
+      {
+        createSpeech,
+        installPreferences: () => ({
+          resetQuick() {},
+          getSnapshot: () => ({ background: true, motion: true }),
+        }),
+        createMedia: async () => ({
+          close() {
+            log.push("free");
+          },
+        }),
+        connectWake: (fn) => {
+          receive = fn;
+          return {
+            dispose() {},
+            async post(method, event, opts) {
+              log.push(method === "status" ? opts.state : method);
+              if (method === "finish") log.push(opts.data.kind);
+              if (method === "ask") {
+                assert.equal(opts.data.turn, 1);
+                return { answer: "屏幕说明。" };
+              }
+              return {};
+            },
+          };
+        },
+        openView: async ({ indicator, bridge, media }) => {
+          assert.ok(media);
+          await indicator("choosing");
+          if (mode === "decline") throw Error("已拒绝窗口");
+          if (mode === "switch")
+            f.catalog.selection.providerId = "deepseek-asr";
+          await indicator("sharing");
+          return {
+            bridge,
+            close() {
+              log.push("release");
+            },
+          };
+        },
+        askRealtime: require("../plugins/opensky/src/realtime").askRealtime,
+        realtime: async ({ view, signal, indicator, reply }) => {
+          stopSignal = signal;
+          await indicator("realtime");
+          log.push("mic");
+          if (mode === "suspend") return end.promise;
+          const text = await view.bridge.ask(
+            "问题",
+            signal,
+            { turn: 1, frames: [{}] },
+            (s) => log.push(s),
+          );
+          reply(text);
+        },
+      },
+    );
+    plugin.apply({
+      ...f.ctx,
+      effect: (fn) => t.after(fn()),
+      slots: { inject() {} },
+    });
+    receive({ action: "open", id: "palette" });
+    await flush();
+    receive({ action: "realtime", id: "palette", job: "test" });
+    await flush();
+    if (mode === "suspend") {
+      receive({ action: "suspend" });
+      assert.ok(stopSignal.aborted);
+      end.resolve();
+      await flush();
+      assert.ok(log.includes("release"));
+      assert.ok(!log.includes("ask"));
+    } else if (mode === "allowed") {
+      assert.deepEqual(log, [
+        "ready",
+        "choosing",
+        "sharing",
+        "realtime",
+        "mic",
+        "ask",
+        "屏幕说明。",
+        "release",
+        "free",
+        "finish",
+        "reply",
+      ]);
+    } else {
+      assert.ok(!log.includes("mic"));
+      assert.ok(!log.includes("ask"));
+      assert.equal(log.at(-1), "error");
+    }
+    assert.equal(f.uploads.length, 0);
+  }
+});

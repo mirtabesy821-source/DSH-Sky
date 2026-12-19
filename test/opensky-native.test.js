@@ -325,6 +325,39 @@ test("a worker refuses an untrusted Host anchor before loading native code", asy
   assert.deepEqual(events, [{ type: "unavailable", reason: "unsupported" }]);
 });
 
+test("realtime captions preserve the window and microphone warning, click stop and shortcut at 150% DPI", (t) => {
+  const { events, bar, post, deliver } = desktop(t, {
+    GetDpiForWindow: () => 144,
+  });
+  const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
+  const palette = (value, text) =>
+    post({ type: "palette", id, value, text, voice: "cloud" });
+  palette("open");
+  post({ type: "status", value: "realtime" });
+  assert.deepEqual(events.at(-1), { type: "shown", value: "realtime" });
+  assert.equal(bar.windows.size, 0);
+  assert.ok(bar.visible);
+  assert.ok(bar.flags & 0x10);
+  assert.ok(bar.style & 0x08000000);
+  const warning = bar.drawn.at(-2);
+  assert.match(warning, /窗口共享.*正在听|Sharing.*Mic/);
+  assert.match(bar.text, /Ctrl\+Alt\+J/);
+  const small = bar.height;
+  bar.drawn.length = 0;
+  palette("caption", "联机字幕".repeat(80) + "结尾");
+  assert.ok(bar.height > small);
+  assert.ok(bar.drawn.includes(warning));
+  assert.ok(bar.drawn.includes("Ctrl+Alt+J"));
+  assert.ok(bar.drawn.at(-1).endsWith("结尾"));
+  assert.ok(Math.abs(bar.x + bar.width / 2 - 600) <= 0.5);
+  deliver([0x201, 0, 7]);
+  assert.deepEqual(events.at(-1), { type: "wake" });
+  post({ type: "status", value: "idle" });
+  palette("close");
+  assert.equal(bar.visible, false);
+  post({ type: "dispose" });
+});
+
 test("the hotkey toggles just the native palette, and captions share the single live status layer", (t) => {
   const { events, bar, post, deliver } = desktop(t);
   const id = "ff72981d-0535-41bf-8ea8-536bb950f573";

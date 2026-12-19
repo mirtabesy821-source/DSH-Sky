@@ -253,6 +253,7 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 | **PLUGIN-3** | Require separate confirmation for a single foreground window. Stop after two minutes or eight visual requests. Warn about image caching. |
 | **PLUGIN-4** | Require an explicit user request, a fresh native confirmation and a permission check for each allowlisted launch or targeted click. Never turn generated text into an instruction. |
 | **PLUGIN-5** | Only four ordinary preferences persist. Reset automatic microphone activation and direct processing on recognizer change or reload. |
+| **PLUGIN-6** | Start realtime mode only from its own control and an explicit window and microphone confirmation. Preserve concurrent capture during local readback, allow speech to cancel the active generation, and keep this mode read-only. Count automatic descriptions and interrupted submissions toward the same eight-request limit. |
 
 **DeepSeek Harness on Windows (standalone application).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
 

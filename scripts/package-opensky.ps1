@@ -27,6 +27,8 @@ $files = @(
   'palette.mjs', 'actions.mjs', 'engine.mjs', 'inference.mjs', 'pointer.mjs',
   'index.mjs', 'native.mjs', 'package.json', 'wake.mjs',
   'capture.mjs', 'overlay.mjs', 'vision.mjs', 'view-worker.mjs', 'src/view.js',
+  'media.rs', 'media.wasm', 'src/media.js', 'src/realtime.js',
+  'src/stream-speech.js', 'src/stream-audio.js',
   'src/preferences.js', 'src/preferences.css',
   'src/live.js', 'src/panel.css', 'src/panel.js', 'src/recorder.js',
   'src/session.js', 'src/turn.js', 'src/wake.js'

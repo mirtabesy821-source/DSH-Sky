@@ -11,6 +11,9 @@ function makePlugin(
     openView,
     observe,
     installPreferences,
+    createMedia,
+    realtime,
+    askRealtime,
   },
   css,
   preferencesCSS,
@@ -36,7 +39,10 @@ function makePlugin(
         if (event.action === "open") void ready(event);
         return;
       }
-      if (["mic", "live", "share", "chat"].includes(event.action) && !current)
+      if (
+        ["mic", "live", "share", "chat", "realtime"].includes(event.action) &&
+        !current
+      )
         void run(event);
     });
     function same(a, b) {
@@ -85,9 +91,12 @@ function makePlugin(
       const ctl = (current = new AbortController()),
         signal = ctl.signal;
       const prefs = preferences.getSnapshot();
-      const visual = event.action === "share" || event.action === "chat",
+      const continuous = event.action === "realtime";
+      const visual =
+          continuous || event.action === "share" || event.action === "chat",
         audio = event.action !== "share";
       let view,
+        media,
         expiry,
         draft = "",
         last = "",
@@ -114,17 +123,19 @@ function makePlugin(
           prefs.readOut &&
           event.action !== "mic";
         const state =
-          visual && phase !== "choosing"
-            ? duplex
-              ? "sharingDuplex"
-              : phase === "listening"
-                ? "seeing"
-                : "sharing"
-            : duplex
-              ? "duplex"
-              : phase === "readback"
-                ? "speaking"
-                : phase;
+          phase === "realtime"
+            ? "realtime"
+            : visual && phase !== "choosing"
+              ? duplex
+                ? "sharingDuplex"
+                : phase === "listening"
+                  ? "seeing"
+                  : "sharing"
+              : duplex
+                ? "duplex"
+                : phase === "readback"
+                  ? "speaking"
+                  : phase;
         await wake.post("status", event, { state, signal });
         check();
       };
@@ -133,8 +144,15 @@ function makePlugin(
       }
       const bridge = {
         ...speech,
-        async ask(text, cancel, extra) {
+        async ask(text, cancel, extra, onDelta) {
           check();
+          if (continuous)
+            return askRealtime(
+              (method, opts) => wake.post(method, event, opts),
+              { text, ...extra },
+              cancel,
+              onDelta,
+            );
           const result = await wake.post("ask", event, {
             data: { text, ...extra },
             signal: cancel,
@@ -153,9 +171,16 @@ function makePlugin(
           throw Error("转写设置已改变，请重新打开浮窗。");
         }
         check();
+        if (continuous) {
+          if (provider.cloud && provider.id !== "deepseek-asr")
+            throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
+          media = await createMedia();
+          check();
+        }
         if (visual) {
           view = await openView({
             job: event.job,
+            media,
             signal,
             bridge,
             indicator,
@@ -175,7 +200,12 @@ function makePlugin(
           reply,
           speak: prefs.readOut ? readReply : null,
         };
-        if (event.action === "mic") {
+        if (continuous) {
+          if (!same(provider, await speech.voice(signal)))
+            throw Error("转写设置已改变，请重新确认。");
+          check();
+          await realtime({ ...options, view, media, provider });
+        } else if (event.action === "mic") {
           await indicator("listening");
           const clip = await capture(signal, provider.maxSeconds);
           await indicator("transcribing");
@@ -222,6 +252,7 @@ function makePlugin(
         if (audio && !prefs.background)
           globalThis.removeEventListener("blur", blur);
         view?.close();
+        media?.close();
         ctl.abort();
         if (current === ctl) current = null;
         if (!closed) {

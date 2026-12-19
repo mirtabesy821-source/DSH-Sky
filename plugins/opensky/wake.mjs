@@ -17,6 +17,7 @@ const states = new Set([
   "seeing",
   "duplex",
   "sharingDuplex",
+  "realtime",
 ]);
 const voices = new Set(["off", "local", "cloud"]);
 export function isDesktop(p) {
@@ -167,12 +168,24 @@ export function createWake(worker, engine, vision) {
     touch();
     palette(kind, String(text).slice(0, 4000).toWellFormed());
   }
-  async function ask(task, { text, frames, seq, token }) {
+  async function ask(task, { text, frames, seq, token, turn }) {
     const screen = task.visual ? vision.context(token, task.id) : null;
     if (task.visual && !screen) throw Error("本次窗口共享已经结束。");
+    const realtime = task.mode === "realtime";
+    if (
+      realtime &&
+      (!Number.isSafeInteger(turn) ||
+        turn <= task.retired ||
+        turn > 8 ||
+        !Array.isArray(frames) ||
+        !frames.length)
+    )
+      throw Error("实时请求已失效。");
     if (task.busy || job !== task) throw Error("请等待当前操作完成。");
     if (task.visual && ++task.count > 8) throw Error("本次共享已达 8 轮。");
-    task.busy = true;
+    const op = (task.busy = { turn, ctl: new AbortController(), preview: "" });
+    const signal = AbortSignal.any([task.ctl.signal, op.ctl.signal]);
+    if (realtime) task.retired = turn;
     let preview = "",
       last = 0;
     try {
@@ -181,19 +194,20 @@ export function createWake(worker, engine, vision) {
         frames,
         seq,
         screen,
-        auto: task.mode === "share",
-        signal: task.ctl.signal,
+        auto: task.mode === "share" || realtime,
+        signal,
         confirm: (prompt) => confirm(task, prompt),
         onText: (delta) => {
-          if (task !== job) return;
+          if (task !== job || task.busy !== op || signal.aborted) return;
           preview += delta;
+          if (realtime) op.preview = preview;
           if (Date.now() - last > 160) {
             last = Date.now();
             palette("caption", preview.split("[[")[0].slice(-120));
           }
         },
       });
-      task.ctl.signal.throwIfAborted();
+      signal.throwIfAborted();
       task.last = answer
         .split("[[box:")[0]
         .trim()
@@ -202,7 +216,7 @@ export function createWake(worker, engine, vision) {
       if (task.mode !== "send") palette("caption", task.last);
       return answer;
     } finally {
-      task.busy = false;
+      if (task.busy === op) task.busy = null;
     }
   }
   function begin(mode, text) {
@@ -212,7 +226,9 @@ export function createWake(worker, engine, vision) {
       id: randomUUID(),
       ctl: new AbortController(),
       mode,
-      visual: mode === "share" || mode === "chat",
+      visual: mode === "share" || mode === "chat" || mode === "realtime",
+      voice: desk.voice,
+      retired: 0,
       count: 0,
     });
     renew();
@@ -248,9 +264,15 @@ export function createWake(worker, engine, vision) {
     if (action === "close" || action === "stop") return close();
     if (action === "approve" || action === "decline")
       return approval?.(action === "approve");
-    if (job || !["send", "mic", "live", "share", "chat"].includes(action))
+    if (
+      job ||
+      !["send", "mic", "live", "share", "chat", "realtime"].includes(action)
+    )
       return;
-    if (["mic", "live", "chat"].includes(action) && desk.voice === "off")
+    if (
+      ["mic", "live", "chat", "realtime"].includes(action) &&
+      desk.voice === "off"
+    )
       return palette("error", "请检查系统设置中的语音输入。");
     begin(action, msg.text);
   }
@@ -340,6 +362,32 @@ export function createWake(worker, engine, vision) {
           close();
           return reply(200);
         }
+        // The desktop proxy can buffer HTTP replies. Pull only the unread
+        // suffix for this job and turn. Late stop packets never cancel a new turn.
+        if (method === "partial" || method === "interrupt") {
+          if (task.mode !== "realtime") return reply(400);
+          const { turn, offset } = await readRequest(req, 256);
+          if (job !== task || peer.signal.aborted) return reply(409);
+          if (!Number.isSafeInteger(turn) || turn < 1 || turn > 8)
+            return reply(400);
+          const op = task.busy;
+          if (method === "interrupt") {
+            if (turn > task.retired && (op || turn !== task.retired + 1))
+              return reply(409);
+            task.retired = Math.max(task.retired, turn);
+            if (op?.turn === turn) {
+              task.busy = null;
+              op.ctl.abort();
+              palette("caption", "");
+            }
+            return reply(200);
+          }
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > 8192)
+            return reply(400);
+          return reply(200, {
+            delta: op?.turn === turn ? op.preview.slice(offset) : "",
+          });
+        }
         if (!["finish", "ask"].includes(method)) return reply(400);
         const obj = await readRequest(
           req,
@@ -370,6 +418,10 @@ export function createWake(worker, engine, vision) {
   return {
     route,
     active: (id) => job?.id === id && job.visual,
+    describe: (id) =>
+      job?.id === id
+        ? { realtime: job.mode === "realtime", voice: job.voice }
+        : null,
     dispose() {
       if (closed) return;
       closed = true;
@@ -399,6 +451,7 @@ export function installWake(ctx) {
         (id) => wake.active(id),
         (app) => checkTarget(scope, app),
         () => scope.get("agentDefaultModel")?.currentSelection(),
+        (id) => wake.describe(id),
       );
       const wake = createWake(worker, engine, vision);
       const unregister = [];

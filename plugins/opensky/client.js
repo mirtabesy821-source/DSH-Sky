@@ -77,7 +77,7 @@ module.exports = { createSpeech };
 
 return module.exports;
 })();
-const { captureVoice } = (() => {
+const { captureVoice,encodePcm } = (() => {
 const module = {exports:{}};
 // Runs in the Harness renderer. Keep audio in memory until the user stops.
 const sampleRate = 16000;
@@ -386,7 +386,7 @@ async function captureVoice(
   }
 }
 
-module.exports = { captureVoice };
+module.exports = { captureVoice, encodePcm };
 
 return module.exports;
 })();
@@ -395,9 +395,9 @@ const module = {exports:{}};
 const stopped = () => new DOMException("已停止等待或朗读。", "AbortError");
 // SpeechSynthesis controls a shared queue. Never interrupt existing playback
 // or use the device's default voice when a local Chinese voice is unavailable.
-function readReply(text, signal, browser = globalThis) {
+function readReply(text, signal, browser = globalThis, pause = 350) {
   return new Promise((resolve, reject) => {
-    const missing = "未找到本机中文语音，请安装中文语音包或关闭朗读。";
+    const missing = "未找到本机中文语音，请安装系统中文语音包或改用窗口解说。";
     const failure = "本机朗读失败，请检查系统语音设置。";
     let synth, Utterance;
     let utterance;
@@ -451,7 +451,7 @@ function readReply(text, signal, browser = globalThis) {
         utterance.onend = () => {
           speaking = false;
           clearTimeout(timer);
-          timer = setTimeout(() => finish(), 350);
+          timer = setTimeout(() => finish(), pause);
         };
         timer = setTimeout(
           () => finish(Error("本机朗读超时，请检查语音设置。"), true),
@@ -485,7 +485,7 @@ module.exports = { readReply };
 
 return module.exports;
 })();
-const { converse } = (() => {
+const { converse,possibleEcho,stopPhrase } = (() => {
 const module = {exports:{}};
 // Acoustic cancellation is imperfect. Before automatic submission, hold back
 // recognizer output that repeats the reply, including a short mixed-in prefix.
@@ -653,7 +653,7 @@ async function converse({
     text = await listen();
   }
 }
-module.exports = { converse };
+module.exports = { converse, possibleEcho, stopPhrase };
 
 return module.exports;
 })();
@@ -787,7 +787,7 @@ function jpeg(width, height, pixels) {
   }
 }
 
-function keyframes(encode = jpeg) {
+function keyframes(encode = jpeg, media) {
   let frames = [];
   function accept(buffer, at) {
     if (buffer.byteLength < 12) throw Error("共享画面不完整。");
@@ -815,19 +815,32 @@ function keyframes(encode = jpeg) {
       seq !== (frames.at(-1)?.seq ?? 0) + 1
     )
       throw Error("共享画面格式异常，已停止。");
+    const pixels = new Uint8ClampedArray(buffer, 12);
+    const score = media?.motion(width, height, pixels) ?? 0;
     frames.push({
+      score,
       at,
       seq,
       width,
       height,
-      data: encode(width, height, new Uint8ClampedArray(buffer, 12)),
+      data: encode(width, height, pixels),
     });
     frames = frames.filter((frame) => at - frame.at <= 8500).slice(-18);
   }
   function take() {
     if (!frames.length) throw Error("尚未取得共享画面。");
     if (frames.length <= 3) return [...frames];
-    return [frames[0], frames[Math.floor(frames.length / 2)], frames.at(-1)];
+    const middle = frames[Math.floor(frames.length / 2)];
+    if (!media) return [frames[0], middle, frames.at(-1)];
+    const recent = frames.filter((f) => frames.at(-1).at - f.at <= 3500);
+    if (recent.length <= 3) return recent;
+    const peak = recent
+      .slice(1, -1)
+      .reduce(
+        (best, f) => (f.score > best.score ? f : best),
+        recent[Math.floor(recent.length / 2)],
+      );
+    return [recent[0], peak, recent.at(-1)];
   }
   return {
     accept,
@@ -865,6 +878,7 @@ async function openView({
   stage = () => {},
   browser = globalThis,
   encode,
+  media,
   delay = wait,
 }) {
   if (
@@ -873,7 +887,7 @@ async function openView({
   )
     throw Error("请在 Harness 桌面版使用窗口共享。");
   const token = crypto.randomUUID(),
-    cache = keyframes(encode);
+    cache = keyframes(encode, media);
   let closed = false,
     started = false,
     pending = Promise.resolve(),
@@ -903,6 +917,10 @@ async function openView({
         : AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     });
     if (!response.ok && !stop) {
+      if (response.status === 415)
+        throw Error(
+          "实时音视频需要支持图片的 DeepSeek 默认模型及可用的语音输入。",
+        );
       if (response.status === 422)
         throw Error("请将 Harness 默认模型设为支持图片的模型。");
       if (response.status === 406) throw Error("已取消共享，没有发送画面。");
@@ -944,9 +962,12 @@ async function openView({
   }
   function pump() {
     if (closed) return;
-    timer = setTimeout(() => {
-      void enqueue(sample).then(pump, () => {});
-    }, 400);
+    timer = setTimeout(
+      () => {
+        void enqueue(sample).then(pump, () => {});
+      },
+      media ? 180 : 400,
+    );
   }
   try {
     await indicator("choosing");
@@ -973,7 +994,7 @@ async function openView({
     throw error;
   }
   let sentSeq = 0;
-  async function ask(text, cancel) {
+  async function ask(text, cancel, onDelta) {
     if (batches >= 8) throw Error("本次共享已达 8 轮，请按需重新开始。");
     await enqueue(sample);
     cancel.throwIfAborted();
@@ -982,7 +1003,17 @@ async function openView({
     batches++;
     sentSeq = seq;
     const reply = cleanReply(
-      await bridge.ask(text, cancel, { frames: cache.take(), seq, token }),
+      await bridge.ask(
+        text,
+        cancel,
+        {
+          frames: cache.take(),
+          seq,
+          token,
+          ...(media ? { turn: batches } : {}),
+        },
+        onDelta,
+      ),
     );
     cancel.throwIfAborted();
     if (!closed && seq === cache.latest() && reply.marks.length) {
@@ -998,6 +1029,8 @@ async function openView({
   return {
     bridge: { ...bridge, ask, exhausted: () => batches >= 8 },
     changed: () => sentSeq !== cache.latest(),
+    latest: cache.latest,
+    remaining: () => 8 - batches,
     close,
   };
 }
@@ -1290,6 +1323,11 @@ function installPreferences(ctx, React, css, active) {
           null,
           "「窗口解说」会在画面变化时自动发送截图给模型。「边看边聊」只在你说话时发送。",
         ),
+        h(
+          "p",
+          null,
+          "「实时音视频」使用现有 DeepSeek 视觉模型。确认后持续收音、本机朗读，允许插话。除口头提问外，最多自动解说 3 次。建议戴耳机。",
+        ),
         row(
           "motion",
           "标记画面变化",
@@ -1321,6 +1359,728 @@ module.exports = { installPreferences };
 
 return module.exports;
 })();
+const { openStreamAudio } = (() => {
+const module = {exports:{}};
+// This graph captures only. System speech synthesis is independent, and
+// microphone samples are never routed back to the speakers.
+const disconnected = "实时录音中断，请检查麦克风后重试。";
+const echo = "无法确认麦克风已启用回声消除，请检查音频设备。";
+const unavailable = "当前窗口无法实时录音。";
+const overloaded = "无法及时处理音频，已停止实时录音。";
+
+function pcm16(samples) {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const value = Math.min(1, Math.max(-1, samples[i]));
+    view.setInt16(i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+  }
+  return bytes;
+}
+
+// Serialized verbatim into an in-memory worklet module. No supplied text or
+// network address can enter this module.
+function install(encode) {
+  class Input extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.block = new Float32Array(512);
+      this.offset = 0;
+      this.pending = 0;
+      this.port.onmessage = () => {
+        this.pending--;
+      };
+    }
+    process(inputs, outputs) {
+      for (const channel of outputs[0]) channel.fill(0);
+      const input = inputs[0][0];
+      if (!input) return true;
+      for (let i = 0; i < input.length; i++) {
+        this.block[this.offset++] = input[i];
+        if (this.offset !== 512) continue;
+        this.offset = 0;
+        // Do not build an unbounded queue of stale voice commands if the
+        // UI stalls. Eight unacknowledged 32ms packets are the hard limit.
+        if (this.pending >= 8) {
+          this.port.postMessage({ overflow: true });
+          return false;
+        }
+        this.pending++;
+        const bytes = encode(this.block);
+        this.port.postMessage({ bytes, at: currentTime }, [bytes.buffer]);
+      }
+      return true;
+    }
+  }
+  registerProcessor("opensky-pcm", Input);
+}
+
+// onAudio accepts one 32 ms mono PCM16LE packet synchronously. A false
+// return is backpressure: stop rather than deliver a partial command.
+// Startup errors reject openStreamAudio. Runtime errors go to onError.
+async function openStreamAudio(
+  { signal, onAudio, onError },
+  browser = globalThis,
+) {
+  signal.throwIfAborted();
+  const devices = browser.navigator?.mediaDevices;
+  if (
+    !devices?.getUserMedia ||
+    !browser.AudioContext ||
+    typeof onAudio !== "function" ||
+    typeof onError !== "function"
+  )
+    throw Error(unavailable);
+  const ready = Promise.withResolvers();
+  let stream, track, context, source, node, timer, url;
+  let opened = false,
+    closed = false,
+    closing;
+  function revoke() {
+    if (!url) return;
+    browser.URL.revokeObjectURL(url);
+    url = undefined;
+  }
+  function finish(error) {
+    if (closed) return closing;
+    closed = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+    track?.removeEventListener("ended", lost);
+    context?.removeEventListener?.("statechange", checkContext);
+    for (const input of stream?.getTracks() ?? []) input.stop();
+    revoke();
+    if (node) {
+      if (node.port) {
+        node.onprocessorerror =
+          node.port.onmessage =
+          node.port.onmessageerror =
+            null;
+        node.port.close();
+      } else node.onaudioprocess = null;
+      node.disconnect();
+    }
+    source?.disconnect();
+    closing = Promise.resolve(
+      context?.state === "closed" ? undefined : context?.close(),
+    ).catch(() => {
+      if (!error && !signal.aborted) onError(Error("无法正常关闭录音设备。"));
+    });
+    if (!opened) ready.reject(error ?? signal.reason);
+    else if (error && !signal.aborted) onError(error);
+    return closing;
+  }
+  const close = () => finish();
+  const abort = () => finish(signal.reason);
+  const lost = () => finish(Error(disconnected));
+  function checkContext() {
+    if (context.state === "closed") lost();
+  }
+  // Silence produces regular zero-valued frames. Only a stalled device,
+  // suspended audio graph or a muted track should trip this timer.
+  function heartbeat() {
+    clearTimeout(timer);
+    timer = setTimeout(lost, 5000);
+  }
+  function receive(bytes) {
+    if (closed) return;
+    if (track.readyState === "ended" || track.enabled === false) return lost();
+    if (track.muted) return;
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 1024) return lost();
+    heartbeat();
+    let accepted;
+    try {
+      accepted = onAudio(bytes);
+    } catch {
+      return finish(Error("音频处理失败，已停止实时录音。"));
+    }
+    if (accepted === false) finish(Error(overloaded));
+  }
+  function legacy() {
+    if (!context.createScriptProcessor) return finish(Error(unavailable));
+    node = context.createScriptProcessor(512, 1, 1);
+    node.onaudioprocess = ({ inputBuffer, outputBuffer, playbackTime }) => {
+      if (closed) return;
+      if (context.currentTime - playbackTime > 0.256)
+        return finish(Error(overloaded));
+      let bytes;
+      try {
+        outputBuffer.getChannelData(0).fill(0);
+        bytes = pcm16(inputBuffer.getChannelData(0));
+      } catch {
+        return lost();
+      }
+      receive(bytes);
+    };
+  }
+  async function attach() {
+    if (
+      !context.audioWorklet?.addModule ||
+      !browser.AudioWorkletNode ||
+      !browser.Blob ||
+      !browser.URL?.createObjectURL
+    )
+      return legacy();
+    const body = "(" + install.toString() + ")(" + pcm16.toString() + ");";
+    const module = new browser.Blob([body], { type: "text/javascript" });
+    url = browser.URL.createObjectURL(module);
+    try {
+      await context.audioWorklet.addModule(url, { credentials: "omit" });
+    } catch (error) {
+      if (closed) return;
+      if (
+        !["NotSupportedError", "SecurityError", "AbortError"].includes(
+          error.name,
+        )
+      )
+        throw error;
+      // Some desktop policies disable blob modules. Use the same local
+      // capture graph without modifying CSP or changing the recognizer.
+      browser.console?.warn(
+        "Opensky: using ScriptProcessor for local PCM capture.",
+      );
+      return legacy();
+    } finally {
+      revoke();
+    }
+    if (closed) return;
+    node = new browser.AudioWorkletNode(context, "opensky-pcm", {
+      channelCount: 1,
+      channelCountMode: "explicit",
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+    });
+    node.onprocessorerror = node.port.onmessageerror = lost;
+    node.port.onmessage = ({ data }) => {
+      if (closed) return;
+      if (data?.overflow || context.currentTime - data?.at > 0.256)
+        return finish(Error(overloaded));
+      receive(data?.bytes);
+      if (!closed) node.port.postMessage(1);
+    };
+  }
+  async function start() {
+    const grant = await devices.getUserMedia({
+      video: false,
+      audio: {
+        channelCount: 1,
+        autoGainControl: false,
+        noiseSuppression: true,
+        echoCancellation: { exact: true },
+      },
+    });
+    // OS permission prompts can resolve long after the user pressed Stop.
+    if (closed) {
+      for (const input of grant.getTracks()) input.stop();
+      return;
+    }
+    stream = grant;
+    track = stream.getAudioTracks()[0];
+    if (!track || track.readyState === "ended") return lost();
+    const settings = track.getSettings?.();
+    if (![true, "all"].includes(settings?.echoCancellation))
+      return finish(Error(echo));
+    if (settings.autoGainControl === true)
+      return finish(Error("请关闭麦克风的自动增益后重试。"));
+    track.addEventListener("ended", lost);
+    heartbeat();
+    context = new browser.AudioContext({
+      sampleRate: 16000,
+      latencyHint: "interactive",
+    });
+    context.addEventListener?.("statechange", checkContext);
+    if (context.sampleRate !== 16000)
+      return finish(Error("麦克风无法按 16 kHz 采样。"));
+    await context.resume();
+    if (closed) return;
+    source = context.createMediaStreamSource(stream);
+    await attach();
+    if (closed) return;
+    source.connect(node);
+    node.connect(context.destination);
+    opened = true;
+    ready.resolve({ close });
+  }
+  signal.addEventListener("abort", abort, { once: true });
+  start().catch((error) => {
+    const message =
+      error.name === "NotAllowedError"
+        ? "请允许 Harness 使用麦克风。"
+        : error.name === "NotFoundError"
+          ? "未找到麦克风。"
+          : error.name === "OverconstrainedError"
+            ? echo
+            : disconnected;
+    finish(Error(message));
+  });
+  return ready.promise;
+}
+module.exports = { openStreamAudio };
+
+return module.exports;
+})();
+const { createReader } = (() => {
+const module = {exports:{}};
+function createReader({ speak, signal, onSpeaking, onError }) {
+  const own = new AbortController();
+  const cancel = signal ? AbortSignal.any([signal, own.signal]) : own.signal;
+  let pending = "",
+    spoken = "";
+  let remaining = 360,
+    length = 0;
+  let tail = Promise.resolve();
+  let failure;
+  async function play(text) {
+    if (cancel.aborted) return;
+    try {
+      await onSpeaking?.(true);
+      if (cancel.aborted) return;
+      spoken += text;
+      await speak(text, cancel);
+    } finally {
+      await onSpeaking?.(false);
+    }
+  }
+  // A speaker can fail before the model finishes. Surface that immediately
+  // and retain the error for finish() without rejecting an unattended queue.
+  async function fail(error) {
+    if (cancel.aborted && error?.name === "AbortError") return;
+    stop();
+    failure = error ?? Error("本机朗读失败，请检查系统语音设置。");
+    try {
+      await onError?.(failure);
+    } catch (callbackError) {
+      failure = callbackError;
+    }
+  }
+  function flush() {
+    const text = pending.trim();
+    pending = "";
+    length = 0;
+    if (!text || /^\p{P}+$/u.test(text)) return;
+    tail = tail.then(async () => {
+      const previous = spoken;
+      try {
+        await play(text);
+      } catch (error) {
+        if (!cancel.aborted) spoken = previous;
+        await fail(error);
+      }
+    });
+  }
+  function append(char) {
+    if (!remaining || (!length && !char.trim())) return;
+    pending += char;
+    remaining--;
+    length++;
+    if (
+      !remaining ||
+      length >= 40 ||
+      /[。！？!?；;\n]/u.test(char) ||
+      (char === "." && !/\d\.$/.test(pending)) ||
+      (length >= 12 && /[，,：:]/u.test(char))
+    )
+      flush();
+  }
+  // Reserve double brackets for screen coordinates. A marker may span
+  // several chunks; even a truncated marker must never reach the speaker.
+  let marker = false,
+    bracket = false,
+    carry = "";
+  function push(delta) {
+    if (cancel.aborted || !remaining) return;
+    if (typeof delta !== "string") throw TypeError("朗读内容必须是文字。");
+    const input = carry + delta;
+    carry = /[\ud800-\udbff]$/u.test(input) ? input.at(-1) : "";
+    for (const char of input
+      .slice(0, input.length - carry.length)
+      .toWellFormed()) {
+      if (!remaining) return;
+      if (char === (marker ? "]" : "[")) {
+        if (bracket) marker = !marker;
+        bracket = !bracket;
+        continue;
+      }
+      if (bracket && !marker) append("[");
+      bracket = false;
+      if (!marker) append(char);
+    }
+  }
+  async function finish() {
+    remaining = 0;
+    flush();
+    await tail;
+    if (failure) throw failure;
+  }
+  function stop() {
+    pending = "";
+    own.abort();
+  }
+  return { push, finish, stop, spoken: () => spoken };
+}
+
+module.exports = { createReader };
+
+return module.exports;
+})();
+const { createRealtime,askRealtime } = (() => {
+const module = {exports:{}};
+// Only full speech segments cross the existing DSH recognizer boundary.
+// The microphone stays in one graph through model inference and local playback.
+async function askRealtime(post, data, signal, push) {
+  const { turn } = data;
+  const life = new AbortController();
+  const cancel = AbortSignal.any([signal, life.signal]);
+  let read = "",
+    timer,
+    error;
+  async function partial() {
+    try {
+      const next = await post("partial", {
+        data: { turn, offset: read.length },
+        signal: cancel,
+      });
+      if (cancel.aborted) return;
+      if (
+        typeof next.delta !== "string" ||
+        next.delta.length + read.length > 8192
+      )
+        throw Error("增量回复无效。");
+      if (next.delta) {
+        read += next.delta;
+        push(next.delta);
+      }
+      timer = setTimeout(partial, 130);
+    } catch (e) {
+      if (!cancel.aborted) {
+        error = e;
+        life.abort();
+      }
+    }
+  }
+  signal.throwIfAborted();
+  timer = setTimeout(partial, 140);
+  try {
+    const answer = (await post("ask", { data, signal: cancel })).answer;
+    cancel.throwIfAborted();
+    const prefix = read.trimStart();
+    if (
+      typeof answer !== "string" ||
+      !answer.trim() ||
+      !answer.startsWith(prefix.trimEnd())
+    )
+      throw Error("实时回复不完整，请重新开始。");
+    push(answer.slice(prefix.length));
+    return answer;
+  } catch (e) {
+    // A cancelled renderer fetch alone cannot guarantee cancellation inside
+    // the desktop host. This acknowledgement is ordered before the next ask.
+    life.abort();
+    if (signal.aborted || error) await post("interrupt", { data: { turn } });
+    throw error || e;
+  } finally {
+    clearTimeout(timer);
+    life.abort();
+  }
+}
+function createRealtime({
+  openStreamAudio,
+  createReader,
+  encodePcm,
+  stopPhrase,
+  possibleEcho,
+  readReply,
+}) {
+  return async function realtime({
+    view,
+    provider,
+    signal,
+    media,
+    indicator,
+    check,
+    reply,
+    now = () => performance.now(),
+  }) {
+    signal.throwIfAborted();
+    const session = new AbortController();
+    const life = AbortSignal.any([session.signal, signal]);
+    const done = Promise.withResolvers();
+    const { bridge } = view;
+    const limit = Math.floor(
+      Math.min(provider.maxSeconds * 32000, provider.maxAudioBytes - 44) / 1024,
+    );
+    if (!Number.isSafeInteger(limit) || limit < 24)
+      throw Error("实时语音时限过短，请检查转写服务。");
+    let stream,
+      timer,
+      turn,
+      active = false,
+      frames = [],
+      echo = "",
+      speaking = false,
+      tailUntil = 0;
+    let briefings = 0,
+      nextBriefing = 0,
+      changedAt = 0,
+      lastSeq = 0;
+    let processing = Promise.resolve(),
+      queued = 0,
+      settled = false,
+      accumulated = "";
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (error) done.reject(error);
+      else done.resolve();
+      session.abort();
+    };
+    const stop = () => finish(signal.reason);
+    function interrupt() {
+      if (turn) {
+        turn.controller.abort();
+        turn.reader.stop();
+      }
+    }
+    function verify() {
+      life.throwIfAborted();
+      check();
+    }
+    async function answer(text) {
+      verify();
+      if (bridge.exhausted()) return finish();
+      const controller = new AbortController();
+      const local = AbortSignal.any([life, controller.signal]);
+      const reader = createReader({
+        signal: local,
+        speak: (message, stop) => readReply(message, stop, globalThis, 45),
+        onSpeaking: (on) => {
+          speaking = on;
+          if (!on) {
+            tailUntil = now() + 320;
+            lastSpeech = reader.spoken();
+          }
+        },
+        onError: finish,
+      });
+      const current = (turn = { controller, reader });
+      try {
+        const result = await bridge.ask(text, local, reader.push);
+        local.throwIfAborted();
+        reply(result);
+        await reader.finish();
+      } catch (e) {
+        if (
+          !life.aborted &&
+          !(controller.signal.aborted && e.name === "AbortError")
+        )
+          throw e;
+      } finally {
+        reader.stop();
+        if (turn === current) turn = null;
+        if (bridge.exhausted()) finish();
+      }
+    }
+    function serial(work) {
+      processing = processing
+        .then(async () => {
+          if (!life.aborted) await work();
+        })
+        .catch(finish);
+    }
+    function segment(packets, spoken) {
+      if (++queued > 3)
+        return finish(Error("转写速度跟不上讲话，已停止收音，请稍后重试。"));
+      serial(async () => {
+        try {
+          verify();
+          const mono = new Float32Array(packets.length * 512);
+          for (let i = 0; i < packets.length; i++) {
+            const samples = new DataView(
+              packets[i].buffer,
+              packets[i].byteOffset,
+              1024,
+            );
+            for (let j = 0; j < 512; j++)
+              mono[512 * i + j] = samples.getInt16(2 * j, true) / 32768;
+          }
+          const clip = encodePcm(mono);
+          const text = (await bridge.transcribe(clip, provider, life)).trim();
+          verify();
+          if (stopPhrase(text)) return finish();
+          if (spoken && possibleEcho(spoken, text))
+            throw Error("检测到可能的回声，已停止。请戴耳机后重试。");
+          if (!text) throw Error("没有听清，请再试一次。");
+          accumulated += text;
+          if (accumulated.length > 2000) throw Error("语音过长，请分段提问。");
+          if (active || queued > 1) return;
+          const question = accumulated;
+          accumulated = "";
+          await answer(question);
+        } finally {
+          queued--;
+        }
+      });
+    }
+    function onAudio(frame) {
+      if (life.aborted) return false;
+      try {
+        verify();
+        const playing = speaking || now() < tailUntil;
+        const edge = media.detect(frame, playing);
+        frames.push(frame);
+        if (!active && frames.length > 10) frames.shift();
+        if (edge === 1) {
+          active = true;
+          echo = playing ? turn?.reader.spoken() || lastSpeech : "";
+          interrupt();
+        }
+        if (active && frames.length > limit)
+          return finish(Error("这段语音太长，请缩短后再试。"));
+        if (edge === 2) {
+          active = false;
+          nextBriefing = now() + 8000;
+          const packets = frames.slice(0, -8);
+          frames = [];
+          segment(packets, echo);
+          echo = "";
+        }
+      } catch (error) {
+        finish(error);
+      }
+    }
+    let lastSpeech = "";
+    function tick() {
+      if (life.aborted) return;
+      try {
+        verify();
+        const time = now(),
+          seq = view.latest();
+        if (seq !== lastSeq) {
+          lastSeq = seq;
+          changedAt = time;
+        }
+        if (
+          turn ||
+          active ||
+          queued ||
+          briefings >= 3 ||
+          time < nextBriefing ||
+          !view.changed() ||
+          view.remaining() <= 2
+        )
+          return;
+        // Wait for a quiet frame when possible, without starving continuously
+        // moving windows. User speech takes precedence even during generation.
+        if (time - changedAt < 550 && time < nextBriefing + 1500) return;
+        briefings++;
+        nextBriefing = time + 8000;
+        serial(async () => {
+          if (!active && !queued)
+            await answer(
+              briefings === 1
+                ? "用一句话描述当前窗口最重要的内容，直接给出重点。"
+                : "只用一句话说明最近的关键变化，必要时标出位置。",
+            );
+        });
+      } catch (error) {
+        finish(error);
+      }
+    }
+    try {
+      await indicator("realtime");
+      verify();
+      signal.addEventListener("abort", stop, { once: true });
+      // Attach an error consumer before initializing the capture device.
+      done.promise.catch(() => {});
+      stream = await openStreamAudio({
+        signal: life,
+        onAudio,
+        onError: finish,
+      });
+      if (!settled) {
+        nextBriefing = now() + 1600;
+        timer = setInterval(tick, 200);
+      }
+      return await done.promise;
+    } finally {
+      clearInterval(timer);
+      signal.removeEventListener("abort", stop);
+      interrupt();
+      session.abort();
+      stream?.close();
+      frames = [];
+    }
+  };
+}
+module.exports = { askRealtime, createRealtime };
+
+return module.exports;
+})();
+const { createMedia } = (() => {
+const module = {exports:{}};
+// A new Wasm instance for each share. This runs entirely inside the DSH
+// renderer. It cannot open devices, send frames or call out to the host.
+async function createMedia(encoded) {
+  let media;
+  try {
+    const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    media = instance.exports;
+    if (
+      !media.memory ||
+      !media.detect ||
+      !media.motion ||
+      !media.audio_ptr ||
+      !media.rgba_ptr
+    )
+      throw Error();
+  } catch {
+    throw Error("无法加载本地音视频模块，请检查插件安装和桌面版本。");
+  }
+  const pcm = new Uint8Array(media.memory.buffer, media.audio_ptr(), 1024);
+  const pixels = new Uint8Array(
+    media.memory.buffer,
+    media.rgba_ptr(),
+    1280 * 1280 * 4,
+  );
+  let closed = false;
+  return {
+    detect(frame, playing) {
+      if (closed || !(frame instanceof Uint8Array) || frame.byteLength !== 1024)
+        throw Error("收音片段不完整。");
+      pcm.set(frame);
+      return media.detect(playing ? 1 : 0);
+    },
+    motion(w, h, rgba) {
+      if (
+        closed ||
+        !Number.isInteger(w) ||
+        !Number.isInteger(h) ||
+        w < 1 ||
+        h < 1 ||
+        w > 1280 ||
+        h > 1280 ||
+        rgba.length !== 4 * w * h
+      )
+        throw Error("窗口图像无效。");
+      pixels.set(rgba);
+      return media.motion(w, h);
+    },
+    close() {
+      closed = true;
+      pcm.fill(0);
+      pixels.fill(0);
+      media = null;
+    },
+  };
+}
+module.exports = { createMedia };
+
+return module.exports;
+})();
+const wasm = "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";
+const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase,possibleEcho,readReply});
 const { makePlugin } = (() => {
 const module = {exports:{}};
 // No chat controller or chat state. One renderer supplies the microphone,
@@ -1336,6 +2096,9 @@ function makePlugin(
     openView,
     observe,
     installPreferences,
+    createMedia,
+    realtime,
+    askRealtime,
   },
   css,
   preferencesCSS,
@@ -1361,7 +2124,10 @@ function makePlugin(
         if (event.action === "open") void ready(event);
         return;
       }
-      if (["mic", "live", "share", "chat"].includes(event.action) && !current)
+      if (
+        ["mic", "live", "share", "chat", "realtime"].includes(event.action) &&
+        !current
+      )
         void run(event);
     });
     function same(a, b) {
@@ -1410,9 +2176,12 @@ function makePlugin(
       const ctl = (current = new AbortController()),
         signal = ctl.signal;
       const prefs = preferences.getSnapshot();
-      const visual = event.action === "share" || event.action === "chat",
+      const continuous = event.action === "realtime";
+      const visual =
+          continuous || event.action === "share" || event.action === "chat",
         audio = event.action !== "share";
       let view,
+        media,
         expiry,
         draft = "",
         last = "",
@@ -1439,17 +2208,19 @@ function makePlugin(
           prefs.readOut &&
           event.action !== "mic";
         const state =
-          visual && phase !== "choosing"
-            ? duplex
-              ? "sharingDuplex"
-              : phase === "listening"
-                ? "seeing"
-                : "sharing"
-            : duplex
-              ? "duplex"
-              : phase === "readback"
-                ? "speaking"
-                : phase;
+          phase === "realtime"
+            ? "realtime"
+            : visual && phase !== "choosing"
+              ? duplex
+                ? "sharingDuplex"
+                : phase === "listening"
+                  ? "seeing"
+                  : "sharing"
+              : duplex
+                ? "duplex"
+                : phase === "readback"
+                  ? "speaking"
+                  : phase;
         await wake.post("status", event, { state, signal });
         check();
       };
@@ -1458,8 +2229,15 @@ function makePlugin(
       }
       const bridge = {
         ...speech,
-        async ask(text, cancel, extra) {
+        async ask(text, cancel, extra, onDelta) {
           check();
+          if (continuous)
+            return askRealtime(
+              (method, opts) => wake.post(method, event, opts),
+              { text, ...extra },
+              cancel,
+              onDelta,
+            );
           const result = await wake.post("ask", event, {
             data: { text, ...extra },
             signal: cancel,
@@ -1478,9 +2256,16 @@ function makePlugin(
           throw Error("转写设置已改变，请重新打开浮窗。");
         }
         check();
+        if (continuous) {
+          if (provider.cloud && provider.id !== "deepseek-asr")
+            throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
+          media = await createMedia();
+          check();
+        }
         if (visual) {
           view = await openView({
             job: event.job,
+            media,
             signal,
             bridge,
             indicator,
@@ -1500,7 +2285,12 @@ function makePlugin(
           reply,
           speak: prefs.readOut ? readReply : null,
         };
-        if (event.action === "mic") {
+        if (continuous) {
+          if (!same(provider, await speech.voice(signal)))
+            throw Error("转写设置已改变，请重新确认。");
+          check();
+          await realtime({ ...options, view, media, provider });
+        } else if (event.action === "mic") {
           await indicator("listening");
           const clip = await capture(signal, provider.maxSeconds);
           await indicator("transcribing");
@@ -1547,6 +2337,7 @@ function makePlugin(
         if (audio && !prefs.background)
           globalThis.removeEventListener("blur", blur);
         view?.close();
+        media?.close();
         ctl.abort();
         if (current === ctl) current = null;
         if (!closed) {
@@ -1618,6 +2409,6 @@ module.exports = { makePlugin };
 
 return module.exports;
 })();
-return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, observe, installPreferences}, ".osky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.osky-wake:hover,\n.osky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.osky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".osky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.osky-preferences,\n.osky-preferences * {\n  box-sizing: border-box;\n}\n.osky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.osky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.osky-pref-links,\n.osky-preferences h3,\n.osky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.osky-pref-links,\n.osky-preferences h3 {\n  flex-wrap: wrap;\n}\n.osky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.osky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.osky-pref-links span[data-cloud=\"true\"],\n.osky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.osky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.osky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.osky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.osky-preferences p {\n  margin: 8px 0 0;\n}\n.osky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.osky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.osky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.osky-pref-row + .osky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.osky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.osky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.osky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.osky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.osky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.osky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.osky-pref-row:has(input:disabled),\n.osky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.osky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.osky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .osky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .osky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .osky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .osky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .osky-pref-row input {\n    appearance: auto;\n  }\n  .osky-pref-row input::after {\n    display: none;\n  }\n}\n");
+return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, observe, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime}, ".osky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.osky-wake:hover,\n.osky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.osky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".osky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.osky-preferences,\n.osky-preferences * {\n  box-sizing: border-box;\n}\n.osky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.osky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.osky-pref-links,\n.osky-preferences h3,\n.osky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.osky-pref-links,\n.osky-preferences h3 {\n  flex-wrap: wrap;\n}\n.osky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.osky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.osky-pref-links span[data-cloud=\"true\"],\n.osky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.osky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.osky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.osky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.osky-preferences p {\n  margin: 8px 0 0;\n}\n.osky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.osky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.osky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.osky-pref-row + .osky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.osky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.osky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.osky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.osky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.osky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.osky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.osky-pref-row:has(input:disabled),\n.osky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.osky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.osky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .osky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .osky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .osky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .osky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .osky-pref-row input {\n    appearance: auto;\n  }\n  .osky-pref-row input::after {\n    display: none;\n  }\n}\n");
 }
 });

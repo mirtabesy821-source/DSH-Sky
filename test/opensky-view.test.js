@@ -16,6 +16,7 @@ function fixture(accept = true) {
     frames = 0;
   const target = { hwnd: 34n, pid: 1234, app: "Demo.exe" };
   const events = [];
+  const dialogs = [];
   const viewer = createViewer(
     {
       select() {
@@ -43,12 +44,16 @@ function fixture(accept = true) {
       clear: () => events.push("clear"),
       dispose: () => events.push("off"),
     },
-    () => accept,
+    (window, model, mode) => {
+      dialogs.push({ window, model, mode });
+      return typeof accept === "function" ? accept() : accept;
+    },
     { click: (_, target) => events.push({ clicked: target }) },
   );
   return {
     viewer,
     events,
+    dialogs,
     change: () => {
       value = 255 - value;
     },
@@ -120,12 +125,12 @@ test("memory holds a bounded window and sends oldest/middle/newest with actual t
   assert.throws(() => cache.take());
 });
 
-function host(allow = true, switchDuringCapture = false) {
+function host(allow = true, switchDuringCapture = false, options = {}) {
   const f = fixture(allow),
     worker = new EventEmitter(),
     token = randomUUID();
   const id = randomUUID();
-  let model = { provider: "p", model: "m", vision: true };
+  let model = { provider: options.provider ?? "p", model: "m", vision: true };
   let rejected = false;
   worker.postMessage = (message) => {
     if (message.type === "dispose") {
@@ -147,6 +152,11 @@ function host(allow = true, switchDuringCapture = false) {
       if (rejected) throw Error("拒绝访问");
     },
     () => model,
+    options.describe &&
+      ((key) => {
+        assert.equal(key, id);
+        return options.describe();
+      }),
   );
   const call = (
     action,
@@ -194,6 +204,97 @@ function host(allow = true, switchDuringCapture = false) {
     },
   };
 }
+test("realtime requires DeepSeek and a known transcription route before any capture dialog", async (t) => {
+  for (const [provider, voice] of [
+    ["p", "local"],
+    ["deepseek-official", "off"],
+    ["deepseek-account", "other"],
+    ["deepseek-account", undefined],
+  ]) {
+    const f = host(true, false, {
+      provider,
+      describe: () => ({ realtime: true, voice }),
+    });
+    t.after(() => f.service.dispose());
+    f.service.status("choosing");
+    const response = await f.call("start", {
+      "x-opensky-realtime": "0",
+      "x-opensky-voice": "local",
+    });
+    assert.equal(response.status, 415);
+    assert.deepEqual(f.dialogs, []);
+    assert.equal(f.frames(), 0);
+  }
+});
+
+test("only the host identifies realtime mode and the voice named in the native prompt", async (t) => {
+  for (const [provider, voice] of [
+    ["deepseek-account", "local"],
+    ["deepseek-official", "cloud"],
+  ]) {
+    const mode = { realtime: true, voice };
+    const f = host(true, false, { provider, describe: () => mode });
+    t.after(() => f.service.dispose());
+    f.service.status("choosing");
+    assert.equal(
+      (
+        await f.call("start", {
+          "x-opensky-realtime": "0",
+          "x-opensky-voice": "off",
+        })
+      ).status,
+      200,
+    );
+    assert.equal(f.dialogs[0].model, provider + " / m");
+    assert.deepEqual(f.dialogs[0].mode, mode);
+    assert.equal(f.frames(), 0);
+    f.service.status("realtime");
+    assert.equal((await f.call("frame")).status, 200);
+    mode.voice = voice === "cloud" ? "local" : "cloud";
+    assert.equal((await f.call("frame")).status, 412);
+    assert.equal(f.frames(), 1);
+    assert.ok(f.events.includes("closed"));
+  }
+});
+
+test("a changed realtime route while confirming closes the source before it returns a single frame", async (t) => {
+  const mode = { realtime: true, voice: "local" };
+  const f = host(
+    () => {
+      mode.voice = "cloud";
+      return true;
+    },
+    false,
+    { provider: "deepseek-official", describe: () => mode },
+  );
+  t.after(() => f.service.dispose());
+  f.service.status("choosing");
+  assert.equal((await f.call("start")).status, 412);
+  assert.equal(f.dialogs[0].mode.voice, "local");
+  assert.equal(f.frames(), 0);
+  assert.ok(f.events.includes("closed"));
+});
+
+test("request headers cannot turn an ordinary share into a realtime session", async (t) => {
+  const f = host(true, false, {
+    describe: () => ({ realtime: false, voice: "off" }),
+  });
+  t.after(() => f.service.dispose());
+  f.service.status("choosing");
+  assert.equal(
+    (
+      await f.call("start", {
+        "x-opensky-realtime": "1",
+        "x-opensky-voice": "cloud",
+      })
+    ).status,
+    200,
+  );
+  assert.deepEqual(f.dialogs[0].mode, { realtime: false, voice: "off" });
+  f.service.status("sharing");
+  assert.equal((await f.call("frame")).status, 200);
+});
+
 test("owner, confirmed status, capability, token, model pin and hotkey stop all gate capture", async (t) => {
   const f = host();
   t.after(() => f.service.dispose());
@@ -217,6 +318,29 @@ test("owner, confirmed status, capability, token, model pin and hotkey stop all 
   assert.equal(f.frames(), 1);
   assert.equal(f.events.at(-1), "closed");
 });
+test("realtime marks can explain a target but never ask for or dispatch a click", async (t) => {
+  const f = host(true, false, {
+    provider: "deepseek-account",
+    describe: () => ({ realtime: true, voice: "local" }),
+  });
+  t.after(() => f.service.dispose());
+  f.service.status("choosing");
+  assert.equal((await f.call("start")).status, 200);
+  f.service.status("realtime");
+  assert.equal((await f.call("frame")).status, 200);
+  const view = f.service.context(f.token, f.id);
+  view.remember(1, "示例\n[[box:110,125,80,40]]");
+  assert.equal((await f.call("mark", { "x-opensky-seq": "1" })).status, 200);
+  assert.deepEqual(f.events.at(-1), { marks: [mark], ms: 3800 });
+  const reply = await view.click(
+    -1,
+    () => assert.fail("Unexpected click prompt"),
+    new AbortController().signal,
+  );
+  assert.match(reply, /只读/);
+  assert.ok(!f.events.some((e) => e.clicked));
+});
+
 test("a model switch during capture releases the source and withholds the image", async (t) => {
   const f = host(true, true);
   t.after(() => f.service.dispose());

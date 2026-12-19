@@ -4,7 +4,15 @@
 
 [安装和使用](plugins/opensky/README.md) · [架构与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
 
-Opensky 0.4.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
+Opensky 0.5.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
+
+## 一边看窗口，一边说话
+
+选择支持图片的 DeepSeek 默认模型，启用 Harness「语音输入」，在 **设置 → Opensky** 中允许「跨应用继续听」。按 **Ctrl + Alt + J → 实时音视频**，4 秒内切到目标窗口。请先核对 Windows 提示里的应用、模型和转写方式，再确认开启。
+
+试着问「现在应该点哪里？请框出来」。听到第一句话后，可以直接插话「先解释第二个选项」。即使模型还在生成，收音也会继续。按同一快捷键或点顶部状态条立即停止。
+
+这个模式只解说和标注。它在本机连续收音和取样，用现有转写服务处理语音片段，向 DeepSeek 提交问题和关键帧。模型答复按句使用本机中文语音朗读。无需额外账号或安装 Rust。每次最多 2 分钟、8 轮，自动解说占用其中最多 3 轮。云端转写与模型调用可能计费，图片可能留在本机附件缓存。
 
 ## 第一次使用
 

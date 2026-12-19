@@ -340,26 +340,49 @@ export function createCapture(anchor, win = bind(anchor)) {
 }
 
 // An ownerless dialog cannot leave another process disabled if the worker exits.
-export function confirmShare(anchor, target, modelLabel, win) {
+export function confirmShare(
+  anchor,
+  target,
+  modelLabel,
+  win,
+  { realtime = false, voice } = {},
+) {
   if (!readable(modelLabel, 120) || !readable(target?.title, 240)) return false;
+  if (realtime && !["cloud", "local"].includes(voice)) return false;
   try {
     win ??= bind(anchor);
     return physical(win, () => {
       const chosen = foreground(win, target);
+      const title = realtime
+        ? "Opensky · 确认实时音视频"
+        : "Opensky · 确认共享窗口";
+      const terms = realtime
+        ? [
+            "持续采集此窗口并开启麦克风，最长 2 分钟，最多 8 轮。",
+            voice === "cloud"
+              ? "录音将分段发送给 DeepSeek 进行云端转写。"
+              : "录音分段在本地转写，音频留在本机。",
+            "窗口关键帧和转写文字将发给上方的 DeepSeek 默认模型，用于自动解说画面变化和回答问题。可能计费，Harness 可能缓存图片附件。",
+            "本机自动朗读回复，朗读时可以插话。此模式只读，仅解说和标注，不会执行电脑操作。",
+          ]
+        : [
+            "接下来 2 分钟内仅采集此窗口。图片仅交给上方的默认模型分析，可能计费。不会发到聊天中，Harness 可能缓存图片附件。",
+            "共享不会自动操作窗口。点击标注位置需要你逐次确认。请仅共享可信内容。",
+          ];
       const message = [
-        "是否共享以下窗口？",
+        realtime ? "允许共享以下窗口并使用麦克风吗？" : "是否共享以下窗口？",
         "窗口：" + chosen.title,
         "应用：" + chosen.app,
         "模型：" + modelLabel,
         "",
-        "接下来 2 分钟内仅采集此窗口。图片仅交给上方的默认模型分析，可能计费。不会发到聊天中，Harness 可能缓存图片附件。",
-        "共享不会自动操作窗口。点击标注位置需要你逐次确认。请仅共享可信内容。",
+        ...terms,
         "",
-        "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享。",
+        realtime
+          ? "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享和收音。"
+          : "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享。",
       ].join("\n");
       const flags = 0x40000 | 0x10000 | 0x100 | 0x30 | 1;
-      if (win.MessageBoxW(null, message, "Opensky · 确认共享窗口", flags) !== 1)
-        return false;
+      if (win.MessageBoxW(null, message, title, flags) !== 1) return false;
       // Let Windows restore focus. Never pull it away from another open app.
       const wait = new Int32Array(new SharedArrayBuffer(4));
       for (let i = 0; i < 10; i++) {

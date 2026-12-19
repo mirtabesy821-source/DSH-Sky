@@ -12,6 +12,7 @@ const labels = {
   choosing: ["请切到目标窗口", "Switch to window"],
   sharing: ["窗口共享中", "Sharing"],
   seeing: ["共享中 · 正在听", "Sharing + Mic"],
+  realtime: ["窗口共享 · 正在听", "Sharing window + Mic"],
   duplex: ["边听边读", "Listening + TTS"],
   sharingDuplex: ["共享 · 边听边读", "Share + Mic + TTS"],
   listening: ["正在听", "Listening"],
@@ -176,7 +177,9 @@ function pill(win, value, label, zh, scale) {
   );
   const pixels = new Uint32Array(width * height);
   const peaks = [6, 14, 20, 12, 6];
-  const accent = ["sharing", "seeing", "sharingDuplex"].includes(value)
+  const accent = ["sharing", "seeing", "sharingDuplex", "realtime"].includes(
+    value,
+  )
     ? 0xffc881
     : 0x66d7ff;
   const radius = height / 2;

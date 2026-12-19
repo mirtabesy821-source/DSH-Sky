@@ -325,6 +325,63 @@ test("sharing requires an explicit OK, a named model, no owner and a matching ta
   assert.equal(w.copies.length, 0);
 });
 
+test("realtime consent describes the exact voice destination and read-only limits before capture", () => {
+  for (const voice of ["local", "cloud"]) {
+    const { win, w, capture } = desktop();
+    const target = capture.select();
+    const ask = () =>
+      confirmShare(null, target, "deepseek-account / Flash", win, {
+        realtime: true,
+        voice,
+      });
+    assert.equal(ask(), true);
+    const { body, title, flags } = w.answers[0];
+    assert.match(title, /实时音视频/);
+    for (const detail of [
+      /示例文档/,
+      /deepseek-account \/ Flash/,
+      /持续采集/,
+      /麦克风/,
+      /分段/,
+      /自动解说/,
+      /回答问题/,
+      /本机.*朗读/,
+      /插话/,
+      /计费/,
+      /缓存/,
+      /2 分钟/,
+      /8 轮/,
+      /只读/,
+      /Ctrl \+ Alt \+ J/,
+    ])
+      assert.match(body, detail);
+    if (voice === "local") {
+      assert.match(body, /本地转写/);
+      assert.doesNotMatch(body, /云端转写/);
+    } else {
+      assert.match(body, /录音.*DeepSeek.*云端转写/);
+      assert.doesNotMatch(body, /本地转写/);
+    }
+    assert.ok(flags & 0x100);
+    w.answer = 2;
+    assert.equal(ask(), false);
+    assert.equal(w.copies.length, 0);
+  }
+});
+test("realtime consent refuses missing or unsupported recognizers without an ambiguous dialog", () => {
+  const { win, w, capture } = desktop();
+  const target = capture.select();
+  for (const voice of ["off", undefined, "other"])
+    assert.equal(
+      confirmShare(null, target, "DeepSeek Flash", win, {
+        realtime: true,
+        voice,
+      }),
+      false,
+    );
+  assert.deepEqual(w.answers, []);
+});
+
 test("consent only restores focus to the chosen app on an active, unlocked desktop", () => {
   for (const locked of [false, true]) {
     const { win, w, capture } = desktop();

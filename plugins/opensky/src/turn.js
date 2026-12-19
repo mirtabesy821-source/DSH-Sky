@@ -1,9 +1,9 @@
 const stopped = () => new DOMException("已停止等待或朗读。", "AbortError");
 // SpeechSynthesis controls a shared queue. Never interrupt existing playback
 // or use the device's default voice when a local Chinese voice is unavailable.
-function readReply(text, signal, browser = globalThis) {
+function readReply(text, signal, browser = globalThis, pause = 350) {
   return new Promise((resolve, reject) => {
-    const missing = "未找到本机中文语音，请安装中文语音包或关闭朗读。";
+    const missing = "未找到本机中文语音，请安装系统中文语音包或改用窗口解说。";
     const failure = "本机朗读失败，请检查系统语音设置。";
     let synth, Utterance;
     let utterance;
@@ -57,7 +57,7 @@ function readReply(text, signal, browser = globalThis) {
         utterance.onend = () => {
           speaking = false;
           clearTimeout(timer);
-          timer = setTimeout(() => finish(), 350);
+          timer = setTimeout(() => finish(), pause);
         };
         timer = setTimeout(
           () => finish(Error("本机朗读超时，请检查语音设置。"), true),

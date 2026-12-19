@@ -262,6 +262,44 @@ test("voice stays disabled until a recognizer is known; only explicit clicks can
   assert.deepEqual(actions.pop(), { type: "action", action: "chat", id });
 });
 
+test("the compact realtime entry stays visible at high DPI but needs voice and an empty draft", () => {
+  for (const [dpi, voice] of [
+    [96, "local"],
+    [144, "cloud"],
+    [192, "local"],
+  ]) {
+    const h = harness({ GetDpiForWindow: () => dpi });
+    h.update("open", { voice: "off" });
+    const [card, edit] = h.windows.values();
+    assert.equal(card.height, Math.round((146 * dpi) / 96));
+    const entry = h.drawn.find((x) => x.label === "实时音视频");
+    assert.ok(entry);
+    const [x, y, r, b] = entry.rect;
+    assert.ok(x >= 0 && r < card.width && y >= 0 && b < card.height);
+    const start = () => h.click((x + r) >> 1, (y + b) >> 1);
+    start();
+    assert.deepEqual(h.actions, []);
+    h.update("ready", { voice });
+    edit.text = "待编辑草稿";
+    start();
+    assert.equal(edit.text, "待编辑草稿");
+    assert.ok(h.labels.some((label) => label.includes("清空")));
+    assert.deepEqual(h.actions, []);
+    h.drawn.length = 0;
+    h.update("reply", { text: "回复".repeat(2000) });
+    assert.ok(h.drawn.some((item) => item.label === "下一页"));
+    assert.ok(h.drawn.some((item) => item.label === "实时音视频"));
+    edit.text = "";
+    start();
+    assert.deepEqual(h.actions, [{ type: "action", action: "realtime", id }]);
+    assert.equal(h.windows.size, 0);
+    h.update("close");
+    h.update("reply", { text: "过期答复" });
+    assert.equal(h.windows.size, 0);
+    h.panel.dispose();
+  }
+});
+
 test("Escape and close clear input, ignore stale replies, and dismiss the palette without action", () => {
   for (const way of ["escape", "close", "host"]) {
     const { update, message, actions, windows, click } = harness();
