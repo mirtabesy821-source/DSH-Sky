@@ -1,0 +1,175 @@
+.dsh-sky-preferences {
+  --pref-ink: var(--dsw-alias-label-primary, #202839);
+  --pref-muted: var(--dsw-alias-label-secondary, #566279);
+  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);
+  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);
+  --pref-accent: #315ddd;
+  --pref-warning: #9c5208;
+  container-type: inline-size;
+  color: var(--pref-ink);
+  width: 100%;
+  min-width: 0;
+  padding: 8px 0;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.dsh-sky-preferences,
+.dsh-sky-preferences * {
+  box-sizing: border-box;
+}
+.dsh-sky-preferences :is(h2, h3, strong) {
+  margin: 0;
+  font-weight: 550;
+  color: var(--pref-ink);
+}
+.dsh-sky-preferences h2 {
+  font-size: 18px;
+  line-height: 28px;
+}
+.dsh-sky-pref-links,
+.dsh-sky-preferences h3,
+.dsh-sky-pref-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dsh-sky-pref-links,
+.dsh-sky-preferences h3 {
+  flex-wrap: wrap;
+}
+.dsh-sky-pref-links span {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--pref-muted);
+}
+.dsh-sky-pref-links span[data-cloud="false"] {
+  color: var(--pref-accent);
+}
+.dsh-sky-pref-links span[data-cloud="true"],
+.dsh-sky-preferences p[role="alert"] {
+  color: var(--pref-warning);
+}
+.dsh-sky-pref-links button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid var(--pref-line);
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: var(--pref-ink);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+}
+.dsh-sky-pref-links button:hover {
+  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));
+}
+.dsh-sky-preferences :is(p, small, h3 span) {
+  color: var(--pref-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+.dsh-sky-preferences p {
+  margin: 8px 0 0;
+}
+.dsh-sky-preferences section {
+  margin: 18px 0 0;
+  padding: 12px 16px 0;
+  border: 1px solid var(--pref-line);
+  border-radius: var(--dsw-radius-xl, 14px);
+  background: var(--pref-fill);
+}
+.dsh-sky-preferences h3 {
+  justify-content: space-between;
+  font-size: 14px;
+  line-height: 22px;
+}
+.dsh-sky-pref-row {
+  justify-content: space-between;
+  padding: 12px 0;
+  gap: 20px;
+  cursor: pointer;
+}
+.dsh-sky-pref-row + .dsh-sky-pref-row {
+  border-top: 1px solid var(--pref-line);
+}
+.dsh-sky-pref-row strong {
+  font-size: 14px;
+  font-weight: 450;
+}
+.dsh-sky-pref-row small {
+  display: block;
+  margin-top: 3px;
+}
+.dsh-sky-pref-row input {
+  appearance: none;
+  cursor: pointer;
+  margin: 0;
+  width: 34px;
+  height: 20px;
+  padding: 3px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: none;
+  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);
+}
+.dsh-sky-pref-row input::after {
+  content: "";
+  display: block;
+  background: white;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px #0002;
+}
+.dsh-sky-pref-row input:checked {
+  background: var(--pref-accent);
+}
+.dsh-sky-pref-row input:checked::after {
+  transform: translateX(14px);
+}
+.dsh-sky-pref-row:has(input:disabled),
+.dsh-sky-pref-row input:disabled {
+  cursor: not-allowed;
+}
+.dsh-sky-pref-row input:disabled {
+  opacity: 0.45;
+}
+.dsh-sky-preferences :is(input, button):focus-visible {
+  outline: 2px solid var(--pref-accent);
+  outline-offset: 3px;
+}
+@container (width < 390px) {
+  .dsh-sky-pref-links span {
+    width: calc(100% - 102px);
+  }
+  .dsh-sky-preferences section {
+    padding: 10px 12px 0;
+  }
+  .dsh-sky-pref-row {
+    gap: 12px;
+  }
+}
+@media (prefers-color-scheme: dark) {
+  .dsh-sky-preferences {
+    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);
+    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);
+    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);
+    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);
+    --pref-accent: #779bff;
+    --pref-warning: #f9bb71;
+  }
+}
+@media (forced-colors: active) {
+  .dsh-sky-pref-row input {
+    appearance: auto;
+  }
+  .dsh-sky-pref-row input::after {
+    display: none;
+  }
+}

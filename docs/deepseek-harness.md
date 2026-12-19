@@ -1,11 +1,11 @@
-# 在 Windows 上使用 DeepSeek Harness
+# DSH-Sky 的独立客户端连接器（Windows）
 
 这个开发版基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2)，适配 Windows x64 的 DeepSeek Harness 桌面版 `0.3.0-rc.4`。它复用 Opensky 的悬浮条、快捷指令和本地 Whisper 转写，使用 Harness 账号和 DeepSeek Flash。每次任务开启独立会话，暂不支持持续看屏、跨任务记忆或逐步确认 Harness 的操作。
 
 ## 使用已准备好的本机版本
 
 1. 打开 DeepSeek Harness 桌面版并登录。无需在 Opensky 中填写 DeepSeek API 密钥。账号额度和计费由 Harness 决定。
-2. 使用项目文件夹外的本机启动脚本 `start-dsh.cmd`。它指定了这台电脑的安装位置，再调用项目内的启动脚本。开发版使用独立的 `%LOCALAPPDATA%\Opensky-DSH` 配置。
+2. 使用项目文件夹外的本机启动脚本 `start-dsh.cmd`。它指定了这台电脑的安装位置，再调用项目内的启动脚本。新安装默认使用 `%LOCALAPPDATA%\DSH-Sky`，已有安装沿用原配置目录。
 3. 首次引导选择「稍后决定」，完成或跳过练习。打开悬浮条设置，依次选择「你的 AI」→「切换」→「DeepSeek Harness」。切换会检查安装版本和 SDK 能否启动，登录状态在第一次提交任务时才会检查。
 4. 先试一句「只回答你好，不操作任何应用」。核对弹窗里的任务，再点「允许」。要测试窗口操作，可以新建一个空白记事本，输入「在空白记事本里写下今天的计划，不保存」。仅在授权窗口显示预期应用时允许。按 Esc 可停止。
 5. 语音模式请先选择中文并允许麦克风。打开麦克风说出任务即可。像「向下滚动」这样的内置指令仍由 Opensky 在本地执行。
@@ -41,7 +41,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot extract Whisper' }
 默认查找 Program Files 和当前用户本地 Programs 下的 DeepSeek Harness。自定义安装时将变量指向可信的桌面程序。请按实际位置修改示例路径。
 
 ```powershell
-$env:OPENSKY_DSH_EXE = 'D:\DeepSeek Harness\DeepSeek Harness.exe'
+$env:DSH_SKY_EXE = 'D:\DeepSeek Harness\DeepSeek Harness.exe'
 .\start-dsh.cmd
 ```
 

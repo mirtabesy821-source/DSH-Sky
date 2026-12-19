@@ -16,6 +16,7 @@ test("task review names the recipient, scope and stop key in both languages", as
       return { response: box.defaultId };
     }, translator(chinese));
     assert.equal(await ask(task), false);
+    assert.equal(options.title, "DSH-Sky");
     assert.equal(options.defaultId, options.cancelId);
     assert.equal(
       options.buttons[options.defaultId],

@@ -1,0 +1,409 @@
+import { createRequire } from "node:module";
+import path from "node:path";
+
+// No plugin-local native module resolution or DLLs from the working directory.
+export function windowsLibraries(anchor) {
+  const modules = path.join(
+    path.dirname(process.execPath),
+    "resources/app.asar/dsh/node_modules",
+  );
+  const host = path.join(modules, "@deepseek-ai/dsh-desktop-host/lib/index.js");
+  if (
+    process.platform !== "win32" ||
+    process.arch !== "x64" ||
+    !process.versions.electron ||
+    typeof anchor !== "string" ||
+    path.relative(host, anchor) !== ""
+  )
+    throw Error("Expected the Windows Harness desktop host.");
+  const koffi = createRequire(host)(path.join(modules, "koffi"));
+  const getDirectory = koffi
+    .load("kernel32.dll")
+    .func("uint32_t __stdcall GetSystemDirectoryW(_Out_ void *, uint32_t)");
+  const buffer = Buffer.alloc(520);
+  const count = getDirectory(buffer, buffer.length / 2);
+  if (!count || count * 2 >= buffer.length)
+    throw Error("Windows system directory unavailable.");
+  return { koffi, systemDirectory: buffer.toString("utf16le", 0, 2 * count) };
+}
+
+function bind(anchor) {
+  const { koffi, systemDirectory } = windowsLibraries(anchor);
+  const win = {};
+  function library(name, declarations) {
+    const lib = koffi.load(path.join(systemDirectory, name + ".dll"));
+    for (const declaration of declarations) {
+      const [, symbol] = /__stdcall (\w+)\(/.exec(declaration);
+      win[symbol] = lib.func(declaration);
+    }
+  }
+  library("user32", [
+    "intptr_t __stdcall SetThreadDpiAwarenessContext(intptr_t)",
+    "uintptr_t __stdcall GetForegroundWindow()",
+    "int __stdcall SetForegroundWindow(uintptr_t)",
+    "uintptr_t __stdcall GetDesktopWindow()",
+    "uintptr_t __stdcall GetShellWindow()",
+    "uintptr_t __stdcall GetAncestor(uintptr_t, uint32_t)",
+    "int __stdcall IsWindowVisible(uintptr_t)",
+    "int __stdcall IsIconic(uintptr_t)",
+    "uint32_t __stdcall GetWindowThreadProcessId(uintptr_t, _Out_ uint32_t *)",
+    "int __stdcall GetWindowDisplayAffinity(uintptr_t, _Out_ uint32_t *)",
+    "int __stdcall GetWindowRect(uintptr_t, _Out_ void *)",
+    "int __stdcall GetWindowTextW(uintptr_t, _Out_ void *, int)",
+    "int __stdcall GetClassNameW(uintptr_t, _Out_ void *, int)",
+    "uint32_t __stdcall GetDpiForWindow(uintptr_t)",
+    "int __stdcall PrintWindow(uintptr_t, uintptr_t, uint32_t)",
+    "int __stdcall MessageBoxW(void *, str16, str16, uint32_t)",
+    "uintptr_t __stdcall GetThreadDesktop(uint32_t)",
+    "int __stdcall GetUserObjectInformationW(uintptr_t, int, _Out_ void *, uint32_t, _Out_ uint32_t *)",
+  ]);
+  library("kernel32", [
+    "uint32_t __stdcall GetCurrentThreadId()",
+    "uintptr_t __stdcall OpenProcess(uint32_t, int, uint32_t)",
+    "int __stdcall CloseHandle(uintptr_t)",
+    "int __stdcall QueryFullProcessImageNameW(uintptr_t, uint32_t, _Out_ void *, _Inout_ uint32_t *)",
+    "int __stdcall GetProcessTimes(uintptr_t, _Out_ void *, _Out_ void *, _Out_ void *, _Out_ void *)",
+  ]);
+  library("dwmapi", [
+    "int32_t __stdcall DwmGetWindowAttribute(uintptr_t, uint32_t, _Out_ uint32_t *, uint32_t)",
+  ]);
+  library("gdi32", [
+    "uintptr_t __stdcall CreateCompatibleDC(uintptr_t)",
+    "uintptr_t __stdcall CreateBitmap(int, int, uint32_t, uint32_t, const void *)",
+    "uintptr_t __stdcall SelectObject(uintptr_t, uintptr_t)",
+    "int __stdcall GetDIBits(uintptr_t, uintptr_t, uint32_t, uint32_t, _Out_ void *, _Inout_ void *, uint32_t)",
+    "int __stdcall DeleteDC(uintptr_t)",
+    "int __stdcall DeleteObject(uintptr_t)",
+  ]);
+  library("wtsapi32", [
+    "int __stdcall WTSQuerySessionInformationW(uintptr_t, uint32_t, int, _Out_ void **, _Out_ uint32_t *)",
+    "void __stdcall WTSFreeMemory(void *)",
+  ]);
+  win.inputActive = () => {
+    // UOI_IO checks this thread's own desktop, including a secure desktop switch.
+    const desk = win.GetThreadDesktop(win.GetCurrentThreadId());
+    const active = Buffer.alloc(4);
+    if (
+      !desk ||
+      !win.GetUserObjectInformationW(desk, 6, active, 4, [0]) ||
+      !active.readUInt32LE()
+    )
+      return false;
+    const info = [null],
+      size = [0];
+    if (
+      !win.WTSQuerySessionInformationW(0, 0xffffffff, 25, info, size) ||
+      !info[0]
+    )
+      return false;
+    try {
+      // Win64 WTSINFOEXW: Level, 4 bytes padding, then SessionId, State, Flags.
+      const field = (offset) => koffi.decode(info[0], offset, "uint32_t");
+      return (
+        size[0] >= 20 && field(0) === 1 && field(12) === 0 && field(16) === 1
+      );
+    } finally {
+      win.WTSFreeMemory(info[0]);
+    }
+  };
+  return win;
+}
+
+const changed = "目标窗口发生变化，请重新选择。";
+const unavailable = "请切换到一个可共享的普通应用窗口后重试。";
+const failed = "无法获取此窗口的画面，请换一个窗口。";
+const locked = "桌面已锁定或不可用，请解锁后重试。";
+const blockedClass =
+  /^(?:Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd|#3276[89]|#32770|Credential Dialog Xaml Host|Windows\.UI\.Core\.CoreWindow|MultitaskingViewFrame|TaskSwitcherWnd|NativeHWNDHost)$/i;
+const blockedApp =
+  /^(?:DeepSeek Harness|LockApp|LogonUI|Winlogon|Consent|CredentialUIBroker|CredentialUIHost|SecurityHealthHost|SecHealthUI|SystemSettings|ShellExperienceHost|StartMenuExperienceHost|SearchHost|Taskmgr|TextInputHost|UserOOBEBroker)\.exe$/i;
+
+function readable(text, limit) {
+  return (
+    typeof text === "string" &&
+    text.trim() &&
+    text.length <= limit &&
+    text.isWellFormed() &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
+  );
+}
+function physical(win, operation) {
+  const previous = win.SetThreadDpiAwarenessContext(-4);
+  if (!previous) throw Error(unavailable);
+  try {
+    return operation();
+  } finally {
+    if (!win.SetThreadDpiAwarenessContext(previous)) throw Error(unavailable);
+  }
+}
+
+function processInfo(win, pid) {
+  const handle = win.OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+  if (!handle) throw Error(unavailable);
+  try {
+    const created = Buffer.alloc(8);
+    const image = Buffer.alloc(2048);
+    const size = [image.length / 2];
+    if (
+      !win.GetProcessTimes(
+        handle,
+        created,
+        Buffer.alloc(8),
+        Buffer.alloc(8),
+        Buffer.alloc(8),
+      ) ||
+      !win.QueryFullProcessImageNameW(handle, 0, image, size)
+    )
+      throw Error(unavailable);
+    const app = path.win32.basename(image.toString("utf16le", 0, size[0] * 2));
+    if (!readable(app, 128) || blockedApp.test(app)) throw Error(unavailable);
+    return { app, started: created.readBigUInt64LE() };
+  } finally {
+    if (!win.CloseHandle(handle)) throw Error(unavailable);
+  }
+}
+
+function foreground(win, expected) {
+  if (!win.inputActive()) throw Error(locked);
+  const hwnd = BigInt(win.GetForegroundWindow());
+  if (expected && hwnd !== expected.hwnd) throw Error(changed);
+  if (
+    !hwnd ||
+    hwnd === BigInt(win.GetDesktopWindow()) ||
+    hwnd === BigInt(win.GetShellWindow()) ||
+    BigInt(win.GetAncestor(hwnd, 2)) !== hwnd ||
+    !win.IsWindowVisible(hwnd) ||
+    win.IsIconic(hwnd)
+  )
+    throw Error(unavailable);
+  const affinity = [-1],
+    cloaked = [-1],
+    owner = [0];
+  const tid = win.GetWindowThreadProcessId(hwnd, owner);
+  const pid = owner[0];
+  if (
+    !tid ||
+    !pid ||
+    pid === process.pid ||
+    !win.GetWindowDisplayAffinity(hwnd, affinity) ||
+    affinity[0] !== 0 ||
+    win.DwmGetWindowAttribute(hwnd, 14, cloaked, 4) !== 0 ||
+    cloaked[0] !== 0
+  )
+    throw Error(unavailable);
+  const { app, started } = processInfo(win, pid);
+  const buf = Buffer.alloc(520);
+  const klass = buf.toString(
+    "utf16le",
+    0,
+    2 * win.GetClassNameW(hwnd, buf, 260),
+  );
+  if (!klass || blockedClass.test(klass)) throw Error(unavailable);
+  const title = buf.toString(
+    "utf16le",
+    0,
+    2 * win.GetWindowTextW(hwnd, buf, 260),
+  );
+  if (!readable(title, 240)) throw Error("窗口标题无法完整显示，请更换窗口。");
+  const rect = Buffer.alloc(16);
+  const dpi = win.GetDpiForWindow(hwnd);
+  if (!dpi || !win.GetWindowRect(hwnd, rect)) throw Error(unavailable);
+  const x = rect.readInt32LE(),
+    y = rect.readInt32LE(4);
+  const width = rect.readInt32LE(8) - x,
+    height = rect.readInt32LE(12) - y;
+  if (
+    width < 1 ||
+    height < 1 ||
+    width > 8192 ||
+    height > 8192 ||
+    width * height > 16777216
+  )
+    throw Error("窗口尺寸不支持，请调整后重试。");
+  const target = {
+    hwnd,
+    pid,
+    tid,
+    app,
+    started,
+    klass,
+    title,
+    dpi,
+    x,
+    y,
+    width,
+    height,
+  };
+  if (
+    BigInt(win.GetForegroundWindow()) !== hwnd ||
+    (expected && !matches(target, expected))
+  )
+    throw Error(changed);
+  return target;
+}
+const matches = (selected, target) =>
+  Object.keys(selected).every((key) => selected[key] === target?.[key]);
+
+function render(win, target, pixels) {
+  const { hwnd, width, height } = target;
+  // A new memory DC and a zero-filled device bitmap. No screen DC or blit.
+  const dc = win.CreateCompatibleDC(0);
+  if (!dc) throw Error(failed);
+  let bitmap;
+  try {
+    bitmap = win.CreateBitmap(width, height, 1, 32, pixels);
+    if (!bitmap) throw Error(failed);
+    const previous = win.SelectObject(dc, bitmap);
+    if (!previous) throw Error(failed);
+    foreground(win, target);
+    if (!win.PrintWindow(hwnd, dc, 2)) throw Error(failed); // PW_RENDERFULLCONTENT
+    if (!win.SelectObject(dc, previous)) throw Error(failed);
+    // GetDIBits requires a deselected bitmap. Negative height requests top-down BGRA.
+    const info = Buffer.alloc(44);
+    info.writeUInt32LE(40);
+    info.writeInt32LE(width, 4);
+    info.writeInt32LE(-height, 8);
+    info.writeUInt16LE(1, 12);
+    info.writeUInt16LE(32, 14);
+    if (win.GetDIBits(dc, bitmap, 0, height, pixels, info, 0) !== height)
+      throw Error(failed);
+  } finally {
+    // Delete the DC first, including when the old bitmap could not be restored.
+    try {
+      if (!win.DeleteDC(dc)) throw Error(failed);
+    } finally {
+      if (bitmap && !win.DeleteObject(bitmap)) throw Error(failed);
+    }
+  }
+}
+
+function scale(src, target) {
+  const ratio = Math.min(1, 1280 / Math.max(target.width, target.height));
+  const width = Math.max(1, Math.round(target.width * ratio));
+  const height = Math.max(1, Math.round(target.height * ratio));
+  const rgba = new Uint8Array(width * height * 4);
+  let hasDetail = false;
+  for (let y = 0; y < height; y++) {
+    const row = Math.floor(((y + 0.5) * target.height) / height) * target.width;
+    for (let x = 0; x < width; x++) {
+      const i = 4 * (row + Math.floor(((x + 0.5) * target.width) / width));
+      const j = 4 * (y * width + x);
+      rgba[j] = src[i + 2];
+      rgba[j + 1] = src[i + 1];
+      rgba[j + 2] = src[i];
+      rgba[j + 3] = 255;
+      if (!hasDetail)
+        hasDetail =
+          Math.max(
+            Math.abs(rgba[j] - rgba[0]),
+            Math.abs(rgba[j + 1] - rgba[1]),
+            Math.abs(rgba[j + 2] - rgba[2]),
+          ) >= 6;
+    }
+  }
+  if (!hasDetail) throw Error("窗口返回空白画面，请换一个窗口。");
+  return { width, height, rgba };
+}
+
+export function createCapture(anchor, win = bind(anchor)) {
+  let selected,
+    disposed = false;
+  return {
+    select() {
+      if (disposed) throw Error(changed);
+      selected = undefined;
+      selected = Object.freeze(physical(win, () => foreground(win)));
+      return selected;
+    },
+    frame(target) {
+      if (!selected || !matches(selected, target)) throw Error(changed);
+      const pixels = Buffer.alloc(selected.width * selected.height * 4);
+      try {
+        return physical(win, () => {
+          render(win, selected, pixels);
+          const frame = scale(pixels, selected);
+          foreground(win, selected);
+          return frame;
+        });
+      } catch (error) {
+        selected = undefined;
+        throw error;
+      } finally {
+        pixels.fill(0);
+      }
+    },
+    dispose() {
+      selected = undefined;
+      disposed = true;
+    },
+  };
+}
+
+// An ownerless dialog cannot leave another process disabled if the worker exits.
+export function confirmShare(
+  anchor,
+  target,
+  modelLabel,
+  win,
+  { realtime = false, voice } = {},
+) {
+  if (!readable(modelLabel, 120) || !readable(target?.title, 240)) return false;
+  if (realtime && !["cloud", "local"].includes(voice)) return false;
+  try {
+    win ??= bind(anchor);
+    return physical(win, () => {
+      const chosen = foreground(win, target);
+      const title = realtime
+        ? "DSH-Sky · 确认实时音视频"
+        : "DSH-Sky · 确认共享窗口";
+      const terms = realtime
+        ? [
+            "持续采集此窗口并开启麦克风，最长 2 分钟，最多 8 轮。",
+            voice === "cloud"
+              ? "录音将分段发送给 DeepSeek 进行云端转写。"
+              : "录音分段在本地转写，音频留在本机。",
+            "仅在收到语音转写后，才将窗口关键帧和转写文字发给上方的 DeepSeek 默认模型回答问题。可能计费，Harness 可能缓存图片附件。",
+            "本机朗读回复时可以插话。此模式只读，仅回答和标注，不会执行电脑操作。",
+          ]
+        : [
+            "接下来 2 分钟内仅采集此窗口。仅在收到语音转写后，才将图片交给上方的默认模型分析，可能计费。不会发到聊天中，Harness 可能缓存图片附件。",
+            "共享不会自动操作窗口。点击标注位置需要你逐次确认。请仅共享可信内容。",
+          ];
+      const message = [
+        realtime ? "允许共享以下窗口并使用麦克风吗？" : "是否共享以下窗口？",
+        "窗口：" + chosen.title,
+        "应用：" + chosen.app,
+        "模型：" + modelLabel,
+        "",
+        ...terms,
+        "",
+        realtime
+          ? "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享和收音。"
+          : "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享。",
+      ].join("\n");
+      const flags = 0x40000 | 0x10000 | 0x100 | 0x30 | 1;
+      if (win.MessageBoxW(null, message, title, flags) !== 1) return false;
+      // Let Windows restore focus. Never pull it away from another open app.
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      for (let i = 0; i < 10; i++) {
+        const active = BigInt(win.GetForegroundWindow());
+        if (active === chosen.hwnd) break;
+        if (!active) {
+          const owner = [0];
+          if (
+            !win.inputActive() ||
+            win.GetWindowThreadProcessId(chosen.hwnd, owner) !== chosen.tid ||
+            owner[0] !== chosen.pid
+          )
+            return false;
+          win.SetForegroundWindow(chosen.hwnd);
+        }
+        Atomics.wait(wait, 0, 0, 30);
+      }
+      foreground(win, chosen);
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,22 @@
+.dsh-sky-wake {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: none;
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.dsh-sky-wake:hover,
+.dsh-sky-wake:focus-visible {
+  color: var(--dsr-color-primary, #3d64ed);
+  background: rgba(67, 105, 235, 0.09);
+}
+.dsh-sky-wake span {
+  font-size: 12px;
+  max-width: 16em;
+  white-space: normal;
+  text-align: left;
+}

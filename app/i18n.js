@@ -444,12 +444,12 @@ const korean = {
   "Local actions only": "로컬 작업에만 적용",
   "Could not check the DeepSeek Harness installation.":
     "DeepSeek Harness 설치 상태를 확인할 수 없습니다.",
-  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
-    "OPENSKY_DSH_EXE에 DeepSeek Harness.exe의 전체 경로를 지정하세요.",
+  "Set DSH_SKY_EXE to the full path of DeepSeek Harness.exe.":
+    "DSH_SKY_EXE에 DeepSeek Harness.exe의 전체 경로를 지정하세요.",
   "This connection requires DeepSeek Harness for Windows.":
     "이 연결에는 Windows용 DeepSeek Harness가 필요합니다.",
-  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
-    "DeepSeek Harness를 설치하거나 OPENSKY_DSH_EXE 설정을 확인하세요.",
+  "Install DeepSeek Harness or check DSH_SKY_EXE.":
+    "DeepSeek Harness를 설치하거나 DSH_SKY_EXE 설정을 확인하세요.",
   "Open DeepSeek Harness and sign in, then try again.":
     "DeepSeek Harness를 열고 로그인한 뒤 다시 시도하세요.",
   "DeepSeek Harness could not start. Check the desktop version and sign-in.":
@@ -483,10 +483,10 @@ const korean = {
     "이 버전의 DeepSeek Harness는 지원되지 않습니다. 0.3.0-rc.4 버전을 사용하세요.",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper가 이 PC에서 음성을 텍스트로 변환합니다. Harness는 입력한 텍스트와 허용한 앱의 화면을 DeepSeek에 보내고 이 PC에서 작업을 수행합니다.",
-  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
-    "Harness는 앱 접근 권한을 별도로 요청합니다. Opensky의 승인 설정은 로컬 작업에만 적용됩니다.",
-  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
-    "Harness는 요청과 허용한 앱의 화면을 DeepSeek에 전송합니다. Opensky에서 API 키를 입력할 필요가 없습니다.",
+  "Harness asks for app access separately. Local approval settings only apply to local actions.":
+    "Harness는 앱 접근 권한을 별도로 요청합니다. 로컬 승인 설정은 로컬 작업에만 적용됩니다.",
+  "Harness sends your request and views of apps you authorize to DeepSeek. DSH-Sky needs no separate API key.":
+    "Harness는 요청과 허용한 앱의 화면을 DeepSeek에 전송합니다. DSH-Sky에는 별도의 API 키가 필요하지 않습니다.",
   "Private and free. One 1.9 GB download.":
     "비공개이며 무료입니다. 1.9GB를 한 번 다운로드합니다.",
   "API key": "API 키",
@@ -1223,12 +1223,12 @@ const simplifiedChinese = {
   "Local actions only": "仅适用于本地操作",
   "Could not check the DeepSeek Harness installation.":
     "无法检查 DeepSeek Harness 的安装状态。",
-  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
-    "将 OPENSKY_DSH_EXE 设为 DeepSeek Harness.exe 的完整路径。",
+  "Set DSH_SKY_EXE to the full path of DeepSeek Harness.exe.":
+    "将 DSH_SKY_EXE 设为 DeepSeek Harness.exe 的完整路径。",
   "This connection requires DeepSeek Harness for Windows.":
     "此连接需要 Windows 版 DeepSeek Harness。",
-  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
-    "请安装 DeepSeek Harness 或检查 OPENSKY_DSH_EXE 的设置。",
+  "Install DeepSeek Harness or check DSH_SKY_EXE.":
+    "请安装 DeepSeek Harness 或检查 DSH_SKY_EXE 的设置。",
   "Open DeepSeek Harness and sign in, then try again.":
     "请打开 DeepSeek Harness，登录后重试。",
   "DeepSeek Harness could not start. Check the desktop version and sign-in.":
@@ -1260,10 +1260,10 @@ const simplifiedChinese = {
     "不支持当前版本的 DeepSeek Harness。请使用 0.3.0-rc.4 版。",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper 在本机将语音转为文字。Harness 会将输入或转写的文字和已授权应用的画面发给 DeepSeek，并在本机执行操作。",
-  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
-    "Harness 会单独请求应用授权。Opensky 的确认设置仅适用于本地操作。",
-  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
-    "Harness 会将请求和已授权应用的画面发给 DeepSeek。无需在 Opensky 输入 API 密钥。",
+  "Harness asks for app access separately. Local approval settings only apply to local actions.":
+    "Harness 会单独请求应用授权。本地确认设置仅适用于本地操作。",
+  "Harness sends your request and views of apps you authorize to DeepSeek. DSH-Sky needs no separate API key.":
+    "Harness 会将请求和已授权应用的画面发给 DeepSeek。DSH-Sky 无需额外的 API 密钥。",
   "Private and free. One 1.9 GB download.": "私密且免费。只需下载一次 1.9 GB。",
   "API key": "API 密钥",
   "OpenAI, Google, OpenRouter, Vercel and more":
@@ -2047,12 +2047,12 @@ const traditionalChinese = {
   "Local actions only": "僅適用於本機操作",
   "Could not check the DeepSeek Harness installation.":
     "無法檢查 DeepSeek Harness 的安裝狀態。",
-  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
-    "將 OPENSKY_DSH_EXE 設為 DeepSeek Harness.exe 的完整路徑。",
+  "Set DSH_SKY_EXE to the full path of DeepSeek Harness.exe.":
+    "將 DSH_SKY_EXE 設為 DeepSeek Harness.exe 的完整路徑。",
   "This connection requires DeepSeek Harness for Windows.":
     "此連線需要 Windows 版 DeepSeek Harness。",
-  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
-    "請安裝 DeepSeek Harness 或檢查 OPENSKY_DSH_EXE 的設定。",
+  "Install DeepSeek Harness or check DSH_SKY_EXE.":
+    "請安裝 DeepSeek Harness 或檢查 DSH_SKY_EXE 的設定。",
   "Open DeepSeek Harness and sign in, then try again.":
     "請開啟 DeepSeek Harness，登入後重試。",
   "DeepSeek Harness could not start. Check the desktop version and sign-in.":
@@ -2084,10 +2084,10 @@ const traditionalChinese = {
     "不支援目前版本的 DeepSeek Harness。請使用 0.3.0-rc.4 版。",
   "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
     "Whisper 在本機將語音轉為文字。Harness 會將輸入或轉錄的文字和已授權應用程式的畫面傳給 DeepSeek，並在本機執行操作。",
-  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
-    "Harness 會另行請求應用程式授權。Opensky 的確認設定僅適用於本機操作。",
-  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
-    "Harness 會將請求和已授權應用程式的畫面傳給 DeepSeek。無需在 Opensky 輸入 API 金鑰。",
+  "Harness asks for app access separately. Local approval settings only apply to local actions.":
+    "Harness 會另行請求應用程式授權。本機確認設定僅適用於本機操作。",
+  "Harness sends your request and views of apps you authorize to DeepSeek. DSH-Sky needs no separate API key.":
+    "Harness 會將請求和已授權應用程式的畫面傳給 DeepSeek。DSH-Sky 無需額外的 API 金鑰。",
   "Private and free. One 1.9 GB download.": "私密且免費。只需下載一次 1.9 GB。",
   "API key": "API 金鑰",
   "OpenAI, Google, OpenRouter, Vercel and more":

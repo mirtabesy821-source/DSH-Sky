@@ -17,7 +17,7 @@ const installed = (dir) => {
 test("a custom desktop location supplies fixed arguments without a shell", () => {
   const result = resolveHarness({
     platform: "win32",
-    env: { OPENSKY_DSH_EXE: desktop },
+    env: { DSH_SKY_EXE: desktop },
     exists: installed(root),
   });
   assert.equal(result.command, desktop);
@@ -27,6 +27,18 @@ test("a custom desktop location supplies fixed arguments without a shell", () =>
       "\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
   ]);
   assert.equal(result.env.ELECTRON_RUN_AS_NODE, "1");
+});
+
+test("upgrading the connector keeps old paths and prefers an explicit DSH-Sky path", () => {
+  for (const env of [
+    { OPENSKY_DSH_EXE: desktop },
+    { DSH_SKY_EXE: desktop, OPENSKY_DSH_EXE: "invalid" },
+  ]) {
+    assert.equal(
+      resolveHarness({ platform: "win32", env, exists: installed(root) }).command,
+      desktop,
+    );
+  }
 });
 
 test("an invalid explicit path never selects another installation", () => {
@@ -44,10 +56,10 @@ test("an invalid explicit path never selects another installation", () => {
       () =>
         resolveHarness({
           platform: "win32",
-          env: { OPENSKY_DSH_EXE: value },
+          env: { DSH_SKY_EXE: value },
           exists: () => true,
         }),
-      /OPENSKY_DSH_EXE/,
+      /DSH_SKY_EXE/,
     );
   }
 });
@@ -58,7 +70,7 @@ test("an incomplete desktop installation fails without exposing its path", () =>
       () =>
         resolveHarness({
           platform: "win32",
-          env: { OPENSKY_DSH_EXE: desktop },
+          env: { DSH_SKY_EXE: desktop },
           exists: (file) => !file.endsWith(part),
         }),
       (e) => /DeepSeek Harness/.test(e.message) && !e.message.includes(root),
@@ -83,7 +95,7 @@ test("finds desktop installs on Windows without consulting PATH or npm", () => {
   assert.throws(
     () =>
       resolveHarness({ platform: "win32", env, exists: installed(env.Path) }),
-    /OPENSKY_DSH_EXE/,
+    /DSH_SKY_EXE/,
   );
 });
 
@@ -113,7 +125,7 @@ test("only the desktop runtime's own settings reach the child", () => {
   };
   const env = Object.freeze({
     ...keep,
-    OPENSKY_DSH_EXE: desktop,
+    DSH_SKY_EXE: desktop,
     OPENSKY_CUSTOM_BASE_URL: "https://private.example",
     OPENAI_API_KEY: "synthetic",
     DEEPSEEK_API_KEY: "synthetic",
@@ -144,7 +156,7 @@ test("another platform cannot start the Windows desktop runtime", () => {
     () =>
       resolveHarness({
         platform: "linux",
-        env: { OPENSKY_DSH_EXE: desktop },
+        env: { DSH_SKY_EXE: desktop },
         exists: installed(root),
       }),
     /Windows/,

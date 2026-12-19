@@ -1,0 +1,52 @@
+{
+  "name": "dsh-plugin-dsh-sky",
+  "version": "0.6.0",
+  "private": true,
+  "description": "DSH-Sky · 后台语音助手，支持全局浮窗、窗口问答、实时音视频、插话打断与逐次确认的本机操作，不写入聊天。",
+  "license": "MIT",
+  "icon": "./icon.svg",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "locale/en.json",
+    "locale/zh.json",
+    "wake.mjs",
+    "native.mjs",
+    "capture.mjs",
+    "overlay.mjs",
+    "vision.mjs",
+    "view-worker.mjs",
+    "client.js",
+    "icon.svg",
+    "cordis.patch.yml",
+    "palette.mjs",
+    "actions.mjs",
+    "inference.mjs",
+    "engine.mjs",
+    "pointer.mjs",
+    "src/view.js",
+    "media.rs",
+    "media.wasm"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

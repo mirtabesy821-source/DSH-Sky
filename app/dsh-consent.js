@@ -46,7 +46,7 @@ function createConsent(showMessageBox, tr = (s) => s) {
       const shown = showMessageBox({
         signal: dialog.signal,
         type: "warning",
-        title: "Opensky",
+        title: "DSH-Sky",
         buttons: [tr("Cancel"), tr("Allow")],
         defaultId: 0,
         cancelId: 0,

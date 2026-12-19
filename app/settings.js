@@ -143,7 +143,7 @@ const connect = (connection, model) =>
 
 const harnessApprovals = () =>
   tr(
-    "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.",
+    "Harness asks for app access separately. Local approval settings only apply to local actions.",
   );
 
 // Identify the destination even when a model or permission changes the rows.
@@ -347,7 +347,7 @@ const pages = {
         opens(
           serviceName("dsh"),
           tr(
-            "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.",
+            "Harness sends your request and views of apps you authorize to DeepSeek. DSH-Sky needs no separate API key.",
           ),
           quietly(async ({ currentTarget: button }) => {
             button.disabled = true;

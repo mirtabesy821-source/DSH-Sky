@@ -1,35 +1,35 @@
-# Opensky for DeepSeek Harness
+# DSH-Sky
 
 **按 Ctrl + Alt + J 在桌面顶部打开独立浮窗。** 无需新建聊天、选中会话或切换到 Harness 主窗口。再次按下快捷键即可停止并清除浮窗上下文。默认不开麦。
 
-[安装和使用](plugins/opensky/README.md) · [架构与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
+[安装和使用](plugins/dsh-sky/README.md) · [架构与验证](docs/dsh-sky-plugin.md) · [权限与隐私](SECURITY.md#dsh-sky-native-plugin) · [MIT](LICENSE)
 
-Opensky 0.5.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
+DSH-Sky 0.6.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
 
 ## 一边看窗口，一边说话
 
-选择支持图片的 DeepSeek 默认模型，启用 Harness「语音输入」，在 **设置 → Opensky** 中允许「跨应用继续听」。按 **Ctrl + Alt + J → 实时音视频**，4 秒内切到目标窗口。请先核对 Windows 提示里的应用、模型和转写方式，再确认开启。
+选择支持图片的 DeepSeek 默认模型，启用 Harness「语音输入」，在 **设置 → DSH-Sky** 中允许「跨应用继续听」。按 **Ctrl + Alt + J → 实时音视频**，4 秒内切到目标窗口。请先核对 Windows 提示里的应用、模型和转写方式，再确认开启。
 
 试着问「现在应该点哪里？请框出来」。听到第一句话后，可以直接插话「先解释第二个选项」。即使模型还在生成，收音也会继续。按同一快捷键或点顶部状态条立即停止。
 
-这个模式只解说和标注。它在本机连续收音和取样，用现有转写服务处理语音片段，向 DeepSeek 提交问题和关键帧。模型答复按句使用本机中文语音朗读。无需额外账号或安装 Rust。每次最多 2 分钟、8 轮，自动解说占用其中最多 3 轮。云端转写与模型调用可能计费，图片可能留在本机附件缓存。
+实时音视频模式只回答和标注。窗口变化在本机处理，只有收到语音转写后才向 DeepSeek 提交问题和关键帧。模型答复按句使用本机中文语音朗读。无需额外账号或安装 Rust。每次最多 2 分钟、8 轮。云端转写与模型调用可能计费，图片可能留在本机附件缓存。
 
 ## 第一次使用
 
-1. 在 Windows x64 版 DeepSeek Harness 安装 [plugins/opensky](plugins/opensky) 目录。保持桌面版运行。可在 **设置 → Opensky** 管理语音和标注。
+1. 在 Windows x64 版 DeepSeek Harness 安装 [plugins/dsh-sky](plugins/dsh-sky) 目录。保持桌面版运行。可在 **设置 → DSH-Sky** 管理语音和标注。
 2. 按 **Ctrl + Alt + J**，点输入框，输入「打开微信」并按回车。只有在浮窗中点「仅允许这一次」才会尝试启动。点「取消」即可无副作用地试用确认流程。常用应用的启动指令在本机匹配，无需调用问答模型。
 3. 也可以直接提问。后台使用 Harness 的默认模型，回答只显示在浮窗里。插件不会读取聊天记录、创建会话、发送聊天消息或打断正在运行的聊天任务。
 4. 要使用语音，请先启用 Harness 的「语音输入」。核对浮窗标明的转写方式，再选「语音输入」或「连续对话」。朗读支持用说话打断。云端转写会上传录音，模型和语音服务可能计费。
 
 ## 共享一个窗口
 
-选择「窗口解说」或「边看边聊」，4 秒内切到目标窗口，核对应用、标题和模型后确认。每次最多 2 分钟、8 轮。模型每轮接收最多 3 张关键帧。图片可能留在 Harness 的附件缓存。请勿共享敏感信息。
+选择「边看边聊」，4 秒内切到目标窗口，核对应用、标题和模型后确认。每次最多 2 分钟、8 轮。模型每轮接收最多 3 张关键帧。图片可能留在 Harness 的附件缓存。请勿共享敏感信息。
 
 在「边看边聊」中可以先问「搜索按钮在哪里？请框出来」，再说「点击标注」。只有单独确认且画面未变时才会投递一次单击。请核对实际结果。插件不会按模型的回答自动执行动作。
 
 ## 参与开发
 
-用 Node.js 24 运行 `node scripts/test-opensky.js`，无需安装独立桌面版的依赖。用 PowerShell 运行 `./scripts/package-opensky.ps1`，在 `dist/` 得到插件压缩包和 SHA-256 校验文件。仓库当前供私有验证，尚未公开发布。
+用 Node.js 24 运行 `node scripts/test-dsh-sky.js`，无需安装独立桌面版的依赖。用 PowerShell 运行 `./scripts/package-dsh-sky.ps1`，在 `dist/` 得到插件压缩包和 SHA-256 校验文件。仓库当前供私有验证，尚未公开发布。
 
 此分支保留了基于 [Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2) 的[独立客户端](docs/deepseek-harness.md)。下方折叠内容和下载链接属于上游独立版，不含本插件。
 

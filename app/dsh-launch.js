@@ -48,14 +48,14 @@ function installedFile(file) {
 }
 
 function locations(env) {
-  const file = env.OPENSKY_DSH_EXE;
+  const file = env.DSH_SKY_EXE ?? env.OPENSKY_DSH_EXE;
   if (file !== undefined) {
     if (
       !localPath(file) ||
       path.basename(file).toLowerCase() !== exe.toLowerCase()
     )
       throw Error(
-        "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.",
+        "Set DSH_SKY_EXE to the full path of DeepSeek Harness.exe.",
       );
     return [path.normalize(file)];
   }
@@ -83,7 +83,7 @@ function resolveHarness({
     );
   });
   if (!command)
-    throw Error("Install DeepSeek Harness or check OPENSKY_DSH_EXE.");
+    throw Error("Install DeepSeek Harness or check DSH_SKY_EXE.");
   // Mirror the desktop dsh.cmd launcher without interpreting a shell script.
   const cli = path.join(
     path.dirname(command),

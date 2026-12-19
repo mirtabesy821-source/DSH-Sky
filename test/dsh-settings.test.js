@@ -113,7 +113,7 @@ test("only Windows offers Harness, and connects without prompting for a key", as
     );
     return { ...harness, configured: true };
   });
-  assert.match(button.detail, /No API key/);
+  assert.match(button.detail, /DSH-Sky needs no separate API key/);
   await button.click({ currentTarget: button });
   assert.equal(view.problem, undefined);
   assert.equal(view.rows[1].title, "DeepSeek Harness");

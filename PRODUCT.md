@@ -244,7 +244,7 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 **From before 0.9.** If someone connected Ollama, MonstarX Studio or MiniCPM Live in 0.8, it keeps working. New connections to Ollama and Studio go through **Connect your own server**. MiniCPM Live can’t be chosen any more.
 
-**Native plugin for Harness.** The [Windows plugin](plugins/opensky/README.md) runs as a desktop background service. Ctrl+Alt+J opens a native palette and stops any active palette operation. A toolbar shortcut opens the same surface.
+**DSH-Sky plugin for Harness.** The [Windows plugin](plugins/dsh-sky/README.md) runs as a desktop background service. Ctrl+Alt+J opens a native palette and stops any active palette operation. A toolbar shortcut opens the same surface.
 
 | Rule | What must stay true |
 | --- | --- |
@@ -253,9 +253,9 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 | **PLUGIN-3** | Require separate confirmation for a single foreground window. Stop after two minutes or eight visual requests. Warn about image caching. |
 | **PLUGIN-4** | Require an explicit user request, a fresh native confirmation and a permission check for each allowlisted launch or targeted click. Never turn generated text into an instruction. |
 | **PLUGIN-5** | Only four ordinary preferences persist. Reset automatic microphone activation and direct processing on recognizer change or reload. |
-| **PLUGIN-6** | Start realtime mode only from its own control and an explicit window and microphone confirmation. Preserve concurrent capture during local readback, allow speech to cancel the active generation, and keep this mode read-only. Count automatic descriptions and interrupted submissions toward the same eight-request limit. |
+| **PLUGIN-6** | Start realtime mode only from its own control and an explicit window and microphone confirmation. Preserve concurrent capture during local readback, allow speech to cancel the active generation, and keep this mode read-only. Only a transcribed utterance may trigger a visual request. A changing screen alone must never cause inference. Interrupted submissions count toward the eight-request limit. |
 
-**DeepSeek Harness on Windows (standalone application).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
+**DSH-Sky connector for the standalone application on Windows.** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. The connector checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required for this connection.
 
 | Rule | What must stay true |
 | --- | --- |
