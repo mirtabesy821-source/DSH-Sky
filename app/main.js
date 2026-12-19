@@ -5,6 +5,7 @@ const {
   ipcMain,
   screen,
   desktopCapturer,
+  dialog,
   session,
   systemPreferences,
   safeStorage,
@@ -45,6 +46,9 @@ const LocalVision = require("./local-vision");
 const MiniCPM = require("./minicpm");
 const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
 const { DeepSeek, deepseekModels } = require("./deepseek");
+const { Harness } = require("./dsh");
+const { resolveHarness } = require("./dsh-launch");
+const { createConsent } = require("./dsh-consent");
 const {
   ready,
   discover,
@@ -771,6 +775,7 @@ handle("connect", async (choice) => {
   };
   // Check the form first, so a key is only ever sent to its own service.
   const next = saveConfig(config, prefs, safeStorage, providerEnv);
+  if (connection === "dsh") resolveHarness();
   const secret = readKey(connection, next, safeStorage, providerEnv);
   if (slots[connection] && connection !== "custom" && (key || !same))
     await checkKey(connection, model, secret).catch((error) => {
@@ -788,7 +793,7 @@ handle("connect", async (choice) => {
   stop();
   refreshSettings();
   // “Never ask” was a choice for the AI they had. Say that it ended.
-  if (next.reviewMode !== before)
+  if (connection !== "dsh" && next.reviewMode !== before)
     end("notice", {
       title: tr("Opensky asks again"),
       text: tr(
@@ -1777,6 +1782,7 @@ function connect() {
     trustedrouter: TrustedRouter,
     vercel: Vercel,
     deepseek: DeepSeek,
+    dsh: Harness,
     custom: CustomGateway,
   }[mode];
   let settled;
@@ -1793,6 +1799,12 @@ function connect() {
     tr: trace,
     provider: mode,
     model: modelSettings(config, providerEnv)[mode],
+    ...(mode === "dsh"
+      ? {
+          directory: app.getPath("userData"),
+          confirm: harnessConsent(),
+        }
+      : {}),
     ...(mode === "custom" ? { baseUrl: config.customBaseUrl } : {}),
     ...(mode === "here" ? { server: () => onDevice.start() } : {}),
     speed: config.speed,
@@ -1868,6 +1880,21 @@ function connect() {
     },
     arm,
   }));
+}
+// Moving to an approval button is expected. Keep Esc active, and resume
+// takeover detection only when the user has granted access.
+function harnessConsent() {
+  const ask = createConsent(
+    (options) => dialog.showMessageBox(options),
+    locale.startsWith("zh") || config.language?.startsWith("zh"),
+  );
+  return async (request, signal) => {
+    disarm();
+    const allowed = await ask(request, signal);
+    if (signal.aborted || !allowed) return false;
+    arm();
+    return true;
+  };
 }
 ipcMain.handle("settings", settings);
 const links = {
@@ -2008,7 +2035,10 @@ async function startListening(requested, automatic) {
   ui("busy", false);
   presence?.setToolTip(listeningTip());
   watchEscape();
-  return { capture: !compositor, rate: client.rate || 24000 };
+  return {
+    capture: provider() !== "dsh" && !compositor,
+    rate: client.rate || 24000,
+  };
 }
 // Prepare the local CLI during typing. No microphone, frames or prompt are sent.
 ipcMain.on("warm", () => {

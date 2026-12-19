@@ -80,6 +80,7 @@ const defaults = {
   api: "gpt-realtime-2.1",
   vercel: "openai/gpt-6.1-terra",
   deepseek: "deepseek-flash",
+  dsh: "deepseek-flash",
   custom: "",
   openrouter: "openai/gpt-6.1-terra",
   trustedrouter: "anthropic/claude-haiku-5.5",
@@ -109,6 +110,7 @@ function modelSettings(config, env = process.env) {
     ollama: config.model || defaults.ollama,
     api: env.OPENSKY_MODEL || defaults.api,
     ...config.models,
+    dsh: defaults.dsh,
   };
 }
 // A custom key only applies to its configured root, including any tenant path.
@@ -157,7 +159,8 @@ function readKey(id, config, storage, env = process.env) {
 function validModel(id, model) {
   if (typeof model !== "string") return false;
   if (id === "studio") return studioId(model);
-  if (id === "minicpm" || id === "here") return model === defaults[id];
+  if (id === "minicpm" || id === "here" || id === "dsh")
+    return model === defaults[id];
   // A custom ID is sent as a JSON string. Gateways can use names like @org/model+vision.
   if (id === "custom")
     return !!model.trim() && /^[^\p{Cc}]{1,256}$/u.test(model);
@@ -186,7 +189,8 @@ function saveConfig(config, prefs, storage, env = process.env) {
     reviewMode: reviewModes.includes(prefs.reviewMode)
       ? prefs.reviewMode
       : reviewLevel(config),
-    shareControls: id !== "minicpm" && prefs.shareControls === true,
+    shareControls:
+      id !== "minicpm" && id !== "dsh" && prefs.shareControls === true,
     localVoice:
       id === "chatgpt" && typeof prefs.localVoice === "boolean"
         ? prefs.localVoice
@@ -207,6 +211,7 @@ function saveConfig(config, prefs, storage, env = process.env) {
   };
   if (connectionChanged && next.reviewMode === "never")
     next.reviewMode = "matters";
+  if (id === "dsh" && config.provider !== id) next.autoListen = false;
   if (id === "custom") {
     next.customBaseUrl = customRoot;
     if (config.customBaseUrl !== next.customBaseUrl) {

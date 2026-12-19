@@ -172,6 +172,7 @@ const serviceFor = (connection) =>
   services.find((s) => s.models.some((m) => m.connection === connection));
 const own = {
   chatgpt: "ChatGPT",
+  dsh: "DeepSeek Harness",
   custom: "Your server",
   ollama: "Ollama",
   studio: "MonstarX Studio",

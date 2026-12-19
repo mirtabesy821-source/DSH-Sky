@@ -121,6 +121,13 @@ class ChatCompletions {
         if (turn.signal.aborted) return;
         audio = null;
       }
+      // Harness owns capture and execution. Only the reviewed task crosses
+      // that boundary, after local speech, shortcuts and workflows.
+      if (this.delegate) {
+        const result = await this.delegate(text, turn.signal);
+        if (!turn.signal.aborted) this.done(result);
+        return;
+      }
       const dialogue =
         !audio && conversation(text, this.history, this.preferences);
       const messages = dialogue || [

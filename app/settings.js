@@ -99,6 +99,7 @@ function aiLine() {
 }
 function aiStatus() {
   const id = prefs.provider;
+  if (id === "dsh") return modelName(prefs.model);
   if (id === "chatgpt") return tr("Signed in");
   if (["here", "ollama", "studio", "minicpm"].includes(id))
     return tr("On {computer}", { computer: here() });
@@ -140,6 +141,11 @@ function hearing() {
 const connect = (connection, model) =>
   sky.invoke("connect", { connection, model }).then(applyPrefs);
 
+const harnessApprovals = () =>
+  tr(
+    "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.",
+  );
+
 // Identify the destination even when a model or permission changes the rows.
 const section = (name, title, detail, props) =>
   opens(title, detail, () => go(name), { ...props, "data-page": name });
@@ -162,7 +168,13 @@ const pages = {
               })
             : tr("Turned into text on {computer}", { computer: here() }),
       ),
-      section("ask", tr("Ask before"), tr(askNames[prefs.reviewMode])),
+      section(
+        "ask",
+        tr("Ask before"),
+        prefs.provider === "dsh"
+          ? tr("Local actions only")
+          : tr(askNames[prefs.reviewMode]),
+      ),
       section(
         "access",
         tr("Access"),
@@ -203,6 +215,22 @@ const pages = {
     ];
   },
   ai() {
+    const selected = section(
+      "switch",
+      tr(serviceName(prefs.provider)),
+      prefs.configured ? aiStatus() : tr("Not set up yet"),
+      { value: tr("Switch") },
+    );
+    if (prefs.provider === "dsh")
+      return [
+        selected,
+        tip(
+          tr(
+            "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.",
+          ),
+        ),
+        tip(harnessApprovals()),
+      ];
     const service = serviceFor(prefs.provider);
     const chat = prefs.provider === "chatgpt";
     const list = chat
@@ -221,12 +249,7 @@ const pages = {
     const live = isLive(prefs.provider);
     const name = tr(serviceName(prefs.provider));
     return [
-      section(
-        "switch",
-        name,
-        prefs.configured ? aiStatus() : tr("Not set up yet"),
-        { value: tr("Switch") },
-      ),
+      selected,
       list.length > 0 && h(".lab", null, tr("Model")),
       list.length > 0 &&
         choices(
@@ -318,6 +341,22 @@ const pages = {
     const setup = (step) => () => sky.invoke("openSetup", step).catch(fail);
     return [
       opens("ChatGPT", tr("Uses the plan you already have"), setup("chatgpt")),
+      prefs.platform === "win32" &&
+        opens(
+          serviceName("dsh"),
+          tr(
+            "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.",
+          ),
+          quietly(async ({ currentTarget: button }) => {
+            button.disabled = true;
+            try {
+              await connect("dsh", prefs.models.dsh);
+              if (page === "switch") go("ai");
+            } finally {
+              button.disabled = false;
+            }
+          }),
+        ),
       opens(
         tr("On {computer}", { computer: here() }),
         tr("Private and free. One 1.9 GB download."),
@@ -412,6 +451,7 @@ const pages = {
   ask() {
     const never = prefs.reviewMode === "never";
     return [
+      prefs.provider === "dsh" && tip(harnessApprovals()),
       choices(
         tr("Ask before"),
         [
@@ -515,6 +555,7 @@ const pages = {
       ),
       prefs.controlNames &&
         prefs.provider !== "minicpm" &&
+        prefs.provider !== "dsh" &&
         toggles(
           tr("Share button names"),
           tr("Helps your AI find things. Names can include private text."),

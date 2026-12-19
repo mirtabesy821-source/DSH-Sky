@@ -441,6 +441,32 @@ const korean = {
   "Nothing found. Only models that can see are listed.":
     "찾을 수 없습니다. 이미지를 볼 수 있는 모델만 표시됩니다.",
   "Uses the plan you already have": "이미 사용 중인 요금제를 사용합니다",
+  "Local actions only": "로컬 작업에만 적용",
+  "Could not check the DeepSeek Harness installation.":
+    "DeepSeek Harness 설치 상태를 확인할 수 없습니다.",
+  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
+    "OPENSKY_DSH_EXE에 DeepSeek Harness.exe의 전체 경로를 지정하세요.",
+  "This connection requires DeepSeek Harness for Windows.":
+    "이 연결에는 Windows용 DeepSeek Harness가 필요합니다.",
+  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
+    "DeepSeek Harness를 설치하거나 OPENSKY_DSH_EXE 설정을 확인하세요.",
+  "Open DeepSeek Harness and sign in, then try again.":
+    "DeepSeek Harness를 열고 로그인한 뒤 다시 시도하세요.",
+  "DeepSeek Harness could not start. Check the desktop version and sign-in.":
+    "DeepSeek Harness를 시작할 수 없습니다. 데스크톱 앱 버전과 로그인 상태를 확인하세요.",
+  "DeepSeek Harness stopped without completing the task. Check the app before trying again.":
+    "작업이 끝나기 전에 DeepSeek Harness가 중지되었습니다. 앱 상태를 확인한 뒤 다시 시도하세요.",
+  "DeepSeek Harness did not respond in time. Check the app before trying again.":
+    "DeepSeek Harness의 응답 시간이 초과되었습니다. 앱 상태를 확인한 뒤 다시 시도하세요.",
+  "DeepSeek Harness needs an update. The desktop protocol did not match.":
+    "데스크톱 앱의 통신 규격이 맞지 않습니다. DeepSeek Harness를 업데이트하세요.",
+  "Task cancelled.": "작업을 취소했습니다.",
+  "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
+    "Whisper가 이 PC에서 음성을 텍스트로 변환합니다. Harness는 입력한 텍스트와 허용한 앱의 화면을 DeepSeek에 보내고 이 PC에서 작업을 수행합니다.",
+  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
+    "Harness는 앱 접근 권한을 별도로 요청합니다. Opensky의 승인 설정은 로컬 작업에만 적용됩니다.",
+  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
+    "Harness는 요청과 허용한 앱의 화면을 DeepSeek에 전송합니다. Opensky에서 API 키를 입력할 필요가 없습니다.",
   "Private and free. One 1.9 GB download.":
     "비공개이며 무료입니다. 1.9GB를 한 번 다운로드합니다.",
   "API key": "API 키",
@@ -1174,6 +1200,32 @@ const simplifiedChinese = {
   "Nothing found. Only models that can see are listed.":
     "未找到。仅列出能看图的模型。",
   "Uses the plan you already have": "使用你已有的套餐",
+  "Local actions only": "仅适用于本地操作",
+  "Could not check the DeepSeek Harness installation.":
+    "无法检查 DeepSeek Harness 的安装状态。",
+  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
+    "将 OPENSKY_DSH_EXE 设为 DeepSeek Harness.exe 的完整路径。",
+  "This connection requires DeepSeek Harness for Windows.":
+    "此连接需要 Windows 版 DeepSeek Harness。",
+  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
+    "请安装 DeepSeek Harness 或检查 OPENSKY_DSH_EXE 的设置。",
+  "Open DeepSeek Harness and sign in, then try again.":
+    "请打开 DeepSeek Harness，登录后重试。",
+  "DeepSeek Harness could not start. Check the desktop version and sign-in.":
+    "无法启动 DeepSeek Harness。请检查桌面版的版本和登录状态。",
+  "DeepSeek Harness stopped without completing the task. Check the app before trying again.":
+    "DeepSeek Harness 已停止，任务尚未完成。请先检查应用中的操作结果再重试。",
+  "DeepSeek Harness did not respond in time. Check the app before trying again.":
+    "DeepSeek Harness 响应超时。请先检查应用中的操作结果再重试。",
+  "DeepSeek Harness needs an update. The desktop protocol did not match.":
+    "桌面版通信协议不兼容，请更新 DeepSeek Harness。",
+  "Task cancelled.": "任务已取消。",
+  "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
+    "Whisper 在本机将语音转为文字。Harness 会将输入或转写的文字和已授权应用的画面发给 DeepSeek，并在本机执行操作。",
+  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
+    "Harness 会单独请求应用授权。Opensky 的确认设置仅适用于本地操作。",
+  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
+    "Harness 会将请求和已授权应用的画面发给 DeepSeek。无需在 Opensky 输入 API 密钥。",
   "Private and free. One 1.9 GB download.": "私密且免费。只需下载一次 1.9 GB。",
   "API key": "API 密钥",
   "OpenAI, Google, OpenRouter, Vercel and more":
@@ -1954,6 +2006,32 @@ const traditionalChinese = {
   "Nothing found. Only models that can see are listed.":
     "找不到。僅列出能看圖的模型。",
   "Uses the plan you already have": "使用你現有的方案",
+  "Local actions only": "僅適用於本機操作",
+  "Could not check the DeepSeek Harness installation.":
+    "無法檢查 DeepSeek Harness 的安裝狀態。",
+  "Set OPENSKY_DSH_EXE to the full path of DeepSeek Harness.exe.":
+    "將 OPENSKY_DSH_EXE 設為 DeepSeek Harness.exe 的完整路徑。",
+  "This connection requires DeepSeek Harness for Windows.":
+    "此連線需要 Windows 版 DeepSeek Harness。",
+  "Install DeepSeek Harness or check OPENSKY_DSH_EXE.":
+    "請安裝 DeepSeek Harness 或檢查 OPENSKY_DSH_EXE 的設定。",
+  "Open DeepSeek Harness and sign in, then try again.":
+    "請開啟 DeepSeek Harness，登入後重試。",
+  "DeepSeek Harness could not start. Check the desktop version and sign-in.":
+    "無法啟動 DeepSeek Harness。請檢查桌面版的版本和登入狀態。",
+  "DeepSeek Harness stopped without completing the task. Check the app before trying again.":
+    "DeepSeek Harness 已停止，工作尚未完成。請先檢查應用程式中的操作結果再重試。",
+  "DeepSeek Harness did not respond in time. Check the app before trying again.":
+    "DeepSeek Harness 回應逾時。請先檢查應用程式中的操作結果再重試。",
+  "DeepSeek Harness needs an update. The desktop protocol did not match.":
+    "桌面版通訊協定不相容，請更新 DeepSeek Harness。",
+  "Task cancelled.": "工作已取消。",
+  "Whisper transcribes speech on this PC. Harness sends your text and authorized app views to DeepSeek and performs the task on your PC.":
+    "Whisper 在本機將語音轉為文字。Harness 會將輸入或轉錄的文字和已授權應用程式的畫面傳給 DeepSeek，並在本機執行操作。",
+  "Harness asks for app access separately. Opensky’s approval settings only apply to local actions.":
+    "Harness 會另行請求應用程式授權。Opensky 的確認設定僅適用於本機操作。",
+  "Harness sends your request and views of apps you authorize to DeepSeek. No API key needed in Opensky.":
+    "Harness 會將請求和已授權應用程式的畫面傳給 DeepSeek。無需在 Opensky 輸入 API 金鑰。",
   "Private and free. One 1.9 GB download.": "私密且免費。只需下載一次 1.9 GB。",
   "API key": "API 金鑰",
   "OpenAI, Google, OpenRouter, Vercel and more":
