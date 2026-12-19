@@ -84,21 +84,21 @@ const defaults = {
 };
 const provider = { id: "voice", cloud: true, language: "zh", maxSeconds: 30 };
 
-test("automatic sending and quick capture need a confirmed session, stay in memory and reset together", (t) => {
+test("automatic sending and quick capture need a confirmed runtime, stay in memory and reset together", (t) => {
   const f = setup(t);
   const store = f.load();
   assert.equal(f.input("direct").disabled, true);
   assert.equal(f.input("quick").disabled, true);
   f.toggle("direct", true);
   assert.deepEqual(store.getSnapshot(), defaults);
-  f.target = { sessionId: "one", provider };
+  f.target = { runtimeId: "one", provider };
   f.toggle("direct", true);
   f.toggle("quick", true);
   assert.deepEqual(store.getSnapshot(), {
     ...defaults,
     direct: true,
     directId: "one",
-    quick: { sessionId: "one", id: "voice", language: "zh", cloud: true },
+    quick: { runtimeId: "one", id: "voice", language: "zh", cloud: true },
   });
   assert.equal(f.saved.size, 0);
   assert.deepEqual(f.load().getSnapshot(), defaults);
@@ -138,17 +138,17 @@ test("the native settings section persists four independent flags and publishes 
   assert.equal(notifications, 4);
 });
 
-test("a stale session or changed transcription provider cannot inherit consent", (t) => {
+test("a stale runtime or changed transcription provider cannot inherit consent", (t) => {
   const f = setup(t);
   const store = f.load();
   for (const changed of [
     null,
-    { sessionId: "two", provider },
-    { sessionId: "one", provider: { ...provider, cloud: false } },
-    { sessionId: "one", provider: { ...provider, language: "en" } },
-    { sessionId: "one", provider: { ...provider, id: "another" } },
+    { runtimeId: "two", provider },
+    { runtimeId: "one", provider: { ...provider, cloud: false } },
+    { runtimeId: "one", provider: { ...provider, language: "en" } },
+    { runtimeId: "one", provider: { ...provider, id: "another" } },
   ]) {
-    f.target = { sessionId: "one", provider };
+    f.target = { runtimeId: "one", provider };
     f.toggle("quick", true);
     const direct = f.input("direct");
     f.target = changed;
@@ -185,7 +185,7 @@ test("an incomplete voice selection can never arm capture", (t) => {
     { language: undefined },
     { language: "" },
   ]) {
-    f.target = { sessionId: "one", provider: { ...provider, ...invalid } };
+    f.target = { runtimeId: "one", provider: { ...provider, ...invalid } };
     assert.equal(f.input("quick").disabled, true);
     f.toggle("quick", true);
     assert.equal(store.getSnapshot().quick, null);

@@ -352,7 +352,8 @@ export function confirmShare(anchor, target, modelLabel, win) {
         "应用：" + chosen.app,
         "模型：" + modelLabel,
         "",
-        "接下来 2 分钟内仅采集此窗口。图片将发送至 Harness 当前会话模型，并保存在会话中，可能计费。请仅共享可信内容。",
+        "接下来 2 分钟内仅采集此窗口。图片仅交给上方的默认模型分析，可能计费。不会发到聊天中，Harness 可能缓存图片附件。",
+        "共享不会自动操作窗口。点击标注位置需要你逐次确认。请仅共享可信内容。",
         "",
         "确认后请留在原窗口。按 Ctrl + Alt + J 停止共享。",
       ].join("\n");

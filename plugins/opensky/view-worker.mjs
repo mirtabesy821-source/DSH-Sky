@@ -39,20 +39,68 @@ export function difference(a, b, width, height) {
   return { changed: true, box: w * h < 300000 ? { x, y, w, h } : undefined };
 }
 
-export function createViewer(source, overlay, confirm) {
+const confirmationMs = 21000;
+function samePixels(frame, last) {
+  const { rgba, width, height } = frame;
+  return (
+    width === last.width &&
+    height === last.height &&
+    rgba instanceof Uint8Array &&
+    Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength).equals(last.rgba)
+  );
+}
+
+export function createViewer(source, overlay, confirm, pointer) {
   let target,
     last,
+    highlighted,
     motion,
     seq = 0,
     disposed = false;
   function dispose() {
     if (disposed) return;
     disposed = true;
-    last = target = undefined;
+    highlighted = last = target = undefined;
     try {
       overlay.dispose();
     } finally {
       source.dispose();
+    }
+  }
+  function click({ seq: requested, mark, cancel }) {
+    // A visual highlight can be consumed only once, including a failed or
+    // cancelled attempt. Ordinary narration and motion boxes never arm it.
+    const candidate = highlighted;
+    highlighted = undefined;
+    if (!candidate) throw Error("No active confirmation mark");
+    try {
+      if (
+        !(cancel instanceof SharedArrayBuffer) ||
+        cancel.byteLength !== 4 ||
+        requested !== seq ||
+        candidate.seq !== seq ||
+        !mark ||
+        Array.isArray(mark) ||
+        !["x", "y", "w", "h"].every((key) => mark[key] === candidate.mark[key])
+      )
+        throw Error("Invalid click request");
+      const flag = new Int32Array(cancel);
+      function validate() {
+        if (
+          !overlay.isVisible() ||
+          performance.now() >= candidate.expires ||
+          Atomics.load(flag, 0) !== 0
+        )
+          throw Error("Stale confirmation");
+      }
+      validate();
+      // Unlike narration, even a one-pixel change invalidates a click.
+      if (!samePixels(source.frame(target), last)) throw Error("Changed frame");
+      validate();
+      pointer.click(target, candidate.mark, validate);
+      return { type: "clicked" };
+    } finally {
+      overlay.clear();
     }
   }
   function handle(message) {
@@ -65,13 +113,37 @@ export function createViewer(source, overlay, confirm) {
       }
       target = chosen;
       motion = message.motion;
-      return { ok: true };
+      return { ok: true, app: chosen.app };
     }
     if (!target) throw Error("Window not selected");
+    if (message.type === "click") return click(message);
+    if (message.type === "unmark") {
+      highlighted = undefined;
+      overlay.clear();
+      return { ok: true };
+    }
     if (message.type === "mark") {
+      highlighted = undefined;
+      const armed = message.highlight === true;
+      if (
+        armed &&
+        (!last ||
+          message.seq !== seq ||
+          !Array.isArray(message.marks) ||
+          message.marks.length !== 1)
+      )
+        throw Error("Invalid confirmation mark");
       if (message.seq === seq && last && message.marks.length) {
-        if (!overlay.show(target, message.marks, 3800))
+        const ttl = armed ? confirmationMs : 3800;
+        const expires = performance.now() + ttl;
+        if (!overlay.show(target, message.marks, ttl))
           throw Error("Stale target");
+        if (armed)
+          highlighted = {
+            seq,
+            expires,
+            mark: Object.freeze({ ...message.marks[0] }),
+          };
       }
       return { ok: true };
     }
@@ -92,6 +164,10 @@ export function createViewer(source, overlay, confirm) {
     )
       throw Error("Invalid frame");
     const { changed, box } = difference(last?.rgba, rgba, width, height);
+    if (highlighted && !samePixels({ width, height, rgba }, last)) {
+      highlighted = undefined;
+      overlay.clear();
+    }
     if (changed) {
       last = { width, height, rgba };
       seq++;
@@ -116,10 +192,12 @@ async function start() {
   const anchor = workerData.viewAnchor;
   const { createCapture, confirmShare } = await import("./capture.mjs");
   const { createOverlay } = await import("./overlay.mjs");
+  const { createPointer } = await import("./pointer.mjs");
   const viewer = createViewer(
     createCapture(anchor),
     createOverlay(anchor),
     (target, label) => confirmShare(anchor, target, label),
+    createPointer(anchor),
   );
   function close() {
     viewer.dispose();

@@ -15,7 +15,7 @@ function valid(target, marks, ttl) {
     marks.length > 8 ||
     !Number.isInteger(ttl) ||
     ttl < 1 ||
-    ttl > 10000
+    (ttl > 10000 && !(ttl === 21000 && marks.length === 1))
   )
     return false;
   const { hwnd, pid, x, y, width, height } = target;
@@ -242,6 +242,7 @@ export function createOverlay(anchor, win = bindOverlay(anchor)) {
   return {
     show,
     clear,
+    isVisible: () => !!layer && !!win.IsWindowVisible(layer.hwnd),
     dispose() {
       disposed = true;
       clear();

@@ -2,10 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const { randomUUID } = require("node:crypto");
-const {
-  createVision,
-  resolveViewModel,
-} = require("../plugins/opensky/vision.mjs");
+const { createVision } = require("../plugins/opensky/vision.mjs");
 const { createViewer } = require("../plugins/opensky/view-worker.mjs");
 const {
   openView,
@@ -17,7 +14,7 @@ const {
 function fixture(accept = true) {
   let value = 0,
     frames = 0;
-  const target = { hwnd: 34n, pid: 1234 };
+  const target = { hwnd: 34n, pid: 1234, app: "Demo.exe" };
   const events = [];
   const viewer = createViewer(
     {
@@ -42,10 +39,12 @@ function fixture(accept = true) {
         events.push({ marks, ms });
         return true;
       },
+      isVisible: () => true,
       clear: () => events.push("clear"),
       dispose: () => events.push("off"),
     },
     () => accept,
+    { click: (_, target) => events.push({ clicked: target }) },
   );
   return {
     viewer,
@@ -125,14 +124,9 @@ function host(allow = true, switchDuringCapture = false) {
   const f = fixture(allow),
     worker = new EventEmitter(),
     token = randomUUID();
-  let model = { provider: "p", model: "m" };
-  const agent = { model: { current: () => model } };
-  const scope = {
-    get: (name) =>
-      name === "agents"
-        ? { get: (id) => (id === "s" ? agent : null) }
-        : { resolveModelInfo: () => ({ inputModalities: ["text", "image"] }) },
-  };
+  const id = randomUUID();
+  let model = { provider: "p", model: "m", vision: true };
+  let rejected = false;
   worker.postMessage = (message) => {
     if (message.type === "dispose") {
       f.viewer.dispose();
@@ -145,8 +139,14 @@ function host(allow = true, switchDuringCapture = false) {
     worker.emit("message", result);
   };
   const service = createVision(
-    (id) => resolveViewModel(scope, id),
+    () => model,
     () => worker,
+    (key) => key === id,
+    (app) => {
+      assert.equal(app, "Demo.exe");
+      if (rejected) throw Error("拒绝访问");
+    },
+    () => model,
   );
   const call = (
     action,
@@ -170,7 +170,7 @@ function host(allow = true, switchDuringCapture = false) {
             method: "POST",
             headers: {
               "x-opensky-token": token,
-              "x-opensky-session": "s",
+              "x-opensky-job": id,
               "x-opensky-action": action,
               ...headers,
             },
@@ -184,6 +184,11 @@ function host(allow = true, switchDuringCapture = false) {
     ...f,
     call,
     service,
+    id,
+    token,
+    block: () => {
+      rejected = true;
+    },
     changeModel: () => {
       model = { provider: "p", model: "other" };
     },
@@ -196,8 +201,8 @@ test("owner, confirmed status, capability, token, model pin and hotkey stop all 
   f.service.status("choosing");
   assert.equal((await f.call("start", {}, "visitor")).status, 403);
   assert.equal(
-    (await f.call("start", { "x-opensky-session": "wrong" })).status,
-    422,
+    (await f.call("start", { "x-opensky-job": randomUUID() })).status,
+    400,
   );
   assert.equal((await f.call("start")).status, 200);
   assert.equal((await f.call("frame")).status, 409);
@@ -238,7 +243,7 @@ test("renderer through owner route and worker: voice sends only on request, repl
   const browser = {
     location: { protocol: "dsh-app:", hostname: "app" },
     fetch: async (path, opts) => {
-      assert.equal(path, "/opensky/v3/view");
+      assert.equal(path, "/opensky/v4/view");
       return f.call(
         opts.headers["x-opensky-action"],
         opts.headers,
@@ -249,19 +254,16 @@ test("renderer through owner route and worker: voice sends only on request, repl
   };
   let late = false;
   const bridge = {
-    current() {},
-    async desktop() {},
-    async send(...args) {
-      prompts.push((await args[6]()).frames);
-      args[4]();
+    async ask(text, signal, { frames, seq, token }) {
+      prompts.push(frames);
+      const reply = "右上方\n[[box:110,125,80,40]]";
       if (late) f.change();
-      return {
-        done: Promise.resolve({ text: "右上方\n[[box:110,125,80,40]]" }),
-      };
+      f.service.context(token, f.id).remember(seq, reply);
+      return reply;
     },
   };
   const view = await openView({
-    sessionId: "s",
+    job: f.id,
     browser,
     bridge,
     check() {},
@@ -276,14 +278,13 @@ test("renderer through owner route and worker: voice sends only on request, repl
   t.after(() => view.close());
   assert.equal(prompts.length, 0);
   f.change();
-  const first = await view.bridge.send("哪里", "queue", control.signal);
-  assert.deepEqual(await first.done, { text: "右上方" });
+  const first = await view.bridge.ask("哪里", control.signal);
+  assert.equal(first, "右上方");
   assert.equal(prompts[0].length, 2);
   assert.deepEqual(f.events.at(-1).marks, [mark]);
   assert.equal(view.changed(), false);
   late = true;
-  const second = await view.bridge.send("然后呢", "queue", control.signal);
-  await second.done;
+  await view.bridge.ask("然后呢", control.signal);
   assert.equal(view.changed(), true);
   assert.equal(f.events.at(-1), "clear");
   f.service.status("idle");
@@ -299,17 +300,14 @@ test("narration serializes model calls, waits when static and enforces the eight
   const view = {
     changed: () => paused > 0,
     bridge: {
-      async send() {
+      async ask() {
         assert.equal(busy, false);
         busy = true;
         sent++;
-        return {
-          done: Promise.resolve({ text: "变化" }),
-          dispose() {
-            busy = false;
-            disposed++;
-          },
-        };
+        await Promise.resolve();
+        busy = false;
+        disposed++;
+        return "变化";
       },
     },
   };
@@ -327,4 +325,78 @@ test("narration serializes model calls, waits when static and enforces the eight
   assert.equal(paused, 1);
   assert.equal(sent, 8);
   assert.equal(disposed, 8);
+});
+async function offered(t) {
+  const f = host();
+  t.after(() => f.service.dispose());
+  f.service.status("choosing");
+  assert.equal((await f.call("start")).status, 200);
+  f.service.status("sharing");
+  assert.equal((await f.call("frame")).status, 200);
+  const context = f.service.context(f.token, f.id);
+  context.remember(1, "右上方\n[[box:110,125,80,40]]");
+  return { ...f, context, signal: new AbortController().signal };
+}
+test("a mark belongs to the model and window, only one approved click can use it", async (t) => {
+  const f = await offered(t);
+  assert.equal(
+    (
+      await f.call("mark", {
+        "x-opensky-mark": JSON.stringify({ seq: 1, marks: [mark] }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal((await f.call("click")).status, 400);
+  let seen = 0;
+  const approve = (msg) => {
+    assert.match(msg, /Demo.exe/);
+    seen++;
+    return true;
+  };
+  assert.match(await f.context.click(-1, approve, f.signal), /投递/);
+  assert.match(await f.context.click(-1, approve, f.signal), /请先/);
+  assert.equal(seen, 1);
+  assert.deepEqual(
+    f.events.filter((e) => e.clicked),
+    [{ clicked: mark }],
+  );
+});
+test("changed frames and changed permission during the approval block a click", async (t) => {
+  for (const change of ["pixels", "policy"]) {
+    const f = await offered(t);
+    await assert.rejects(
+      f.context.click(
+        -1,
+        async () => {
+          if (change === "pixels") {
+            f.change();
+            await f.call("frame");
+          } else f.block();
+          return true;
+        },
+        f.signal,
+      ),
+      /改变|拒绝/,
+    );
+    assert.ok(!f.events.some((e) => e.clicked));
+  }
+});
+test("rejection and stop never deliver input", async (t) => {
+  const f = await offered(t);
+  assert.match(await f.context.click(0, () => false, f.signal), /取消/);
+  assert.equal(f.events.at(-1), "clear");
+  f.context.remember(1, "[[box:110,125,80,40]]");
+  await assert.rejects(
+    f.context.click(
+      0,
+      () => {
+        f.service.status("idle");
+        return true;
+      },
+      f.signal,
+    ),
+    /改变/,
+  );
+  assert.ok(!f.events.some((e) => e.clicked));
 });

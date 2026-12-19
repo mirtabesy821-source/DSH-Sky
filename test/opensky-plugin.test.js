@@ -3,44 +3,16 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const root = path.resolve(__dirname, "../plugins/opensky");
-const { createBridge } = require("../plugins/opensky/src/session");
-const { watchTurn } = require("../plugins/opensky/src/turn");
+const { createSpeech } = require("../plugins/opensky/src/session");
+const { makePlugin } = require("../plugins/opensky/src/panel");
+const { converse } = require("../plugins/opensky/src/live");
 
-function harness() {
-  const state = {
-    sessionId: "primary",
-    openState: "open",
-    removed: false,
-    subagent: null,
-    running: false,
-    pendingSubmissions: [],
-    awaitingFirstTurn: false,
-  };
-  const main = {
-    retainedBy: { mainView: 1 },
-    projectionValues: { agentPreset: "standard" },
-  };
-  const received = [];
-  const inbox = { "next-turn": [], "next-step": [] };
-  const session = {
-    getSnapshot: () => state,
-    projections: {
-      faceOf: (name) => ({
-        getSnapshot: () =>
-          name === "inbox" ? inbox : main.projectionValues[name],
-      }),
-    },
-    async prompt(...args) {
-      received.push(args);
-      return { ok: true, value: { accepted: true } };
-    },
-    async cancel() {
-      received.push("cancel");
-      return { ok: true, value: { accepted: true } };
-    },
-  };
-  const binding = { session };
+const root = path.resolve(__dirname, "../plugins/opensky");
+const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
+const manifest = JSON.parse(read("package.json"));
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function fixture() {
   const catalog = {
     providers: [
       {
@@ -48,422 +20,407 @@ function harness() {
         location: "host-local",
         preparation: { phase: "ready" },
       },
+      {
+        id: "deepseek-asr",
+        location: "cloud",
+        preparation: { phase: "ready" },
+      },
     ],
     selection: { providerId: "sensevoice-local", language: "zh" },
     maxAudioBytes: 4194304,
     maxDurationSeconds: 120,
   };
-  const entries = [
-    {
-      moduleName: "@deepseek-ai/dsh-cua-windows",
-      enabled: true,
-      fiberPhase: "active",
+  const uploads = [];
+  const state = {
+    catalog,
+    uploads,
+    controller: new AbortController(),
+    service: {
+      catalog: async () => ({ ok: true, value: catalog }),
+      async transcribe(request, signal) {
+        uploads.push({ request, signal });
+        return { ok: true, value: { text: "  打开记事本  " } };
+      },
     },
-  ];
+  };
+  // No session, composer, remote controller, credentials or tools.
   const ctx = {
     get(name) {
-      return this.remote[name.split(".")[1]];
-    },
-    sessions: {
-      binding: (id) => (id === "primary" ? binding : undefined),
-      list: { getSnapshot: () => ({ byId: { primary: main } }) },
-      retainInfo: () => ({ getSnapshot: () => main }),
-    },
-    remote: {
-      pluginInventory: { list: async () => ({ ok: true, value: { entries } }) },
-      speech: {
-        catalog: async () => ({ ok: true, value: catalog }),
-        async transcribe(req) {
-          received.push(req);
-          return { ok: true, value: { text: "  打开记事本  " } };
-        },
-      },
+      assert.equal(name, "remote.speech");
+      return state.service;
     },
   };
-  const bridge = createBridge(ctx, "primary");
-  const signal = new AbortController().signal;
-  return {
-    state,
-    main,
-    received,
-    session,
-    inbox,
-    catalog,
-    entries,
+  return Object.assign(state, {
     ctx,
-    bridge,
-    signal,
-  };
-}
-
-test("Cordis exposes optional namespaces through ctx.get without a static injection", async () => {
-  const f = harness();
-  const speech = f.ctx.remote.speech;
-  f.ctx.get = (name) =>
-    name === "remote.speech"
-      ? speech
-      : { composed: async () => ({ ok: true, value: "standard" }) };
-  delete f.main.projectionValues.agentPreset;
-  for (const property of ["speech", "agentPresets"]) {
-    Object.defineProperty(f.ctx.remote, property, {
-      get() {
-        throw Error("cannot get property without inject");
-      },
-    });
-  }
-  const voice = await f.bridge.voice(f.signal);
-  assert.equal(
-    await f.bridge.transcribe("YQ==", voice, f.signal),
-    "打开记事本",
-  );
-  await f.bridge.desktop(f.signal);
-});
-
-test("native plugin submits text to this session without touching the composer or credentials", async () => {
-  const { bridge, received, signal } = harness();
-  await bridge.send("打开记事本", "queue", signal);
-  assert.equal(received.length, 1);
-  const [parts, mode, cancellation] = received[0];
-  assert.equal(mode, "queue");
-  assert.equal(cancellation, signal);
-  assert.match(received[0][3], /^opensky:[a-f0-9-]{36}$/);
-  assert.equal(parts.length, 1);
-  assert.equal(parts[0].type, "text");
-  assert.match(parts[0].text, /电脑操作/);
-  assert.match(parts[0].text, /打开记事本$/);
-});
-
-test("active turns accept explicit steering and stop, never a queued second instruction", async () => {
-  const { bridge, state, received, signal } = harness();
-  await assert.rejects(bridge.send("改成蓝色", "steer", signal));
-  state.running = true;
-  await assert.rejects(bridge.send("追加", "queue", signal));
-  await bridge.send("改成蓝色", "steer", signal);
-  assert.equal(received[0][1], "steer");
-  assert.match(received[0][3], /^opensky:[a-f0-9-]{36}$/);
-  await bridge.cancel();
-  assert.equal(received[1], "cancel");
-  state.running = false;
-  await assert.rejects(bridge.cancel());
-});
-
-function trackedHarness(t) {
-  const f = harness();
-  const observers = new Set();
-  const entries = [];
-  const binding = f.ctx.sessions.binding("primary");
-  binding.sessionId = "primary";
-  binding.eventSource = {
-    getSnapshot: () => ({ entries }),
-    subscribe(fn) {
-      observers.add(fn);
-      return () => observers.delete(fn);
-    },
-  };
-  f.session.subscribe = () => () => {};
-  const send = async (active, beforeSubmit) => {
-    const tracker = await f.bridge.send(
-      "打开记事本",
-      active ? "steer" : "queue",
-      f.signal,
-      watchTurn,
-      beforeSubmit,
-      active,
-    );
-    t.after(() => tracker.dispose());
-    return tracker;
-  };
-  function admit(turn) {
-    f.state.running = true;
-    entries.push(
-      { type: "event", event: { type: "turn/start", seq: 1, data: { turn } } },
-      {
-        type: "event",
-        event: {
-          type: "user/message",
-          seq: 2,
-          data: { source: { kind: "user", rpcId: f.received[0][3] } },
-        },
-      },
-    );
-    for (const fn of observers) fn();
-  }
-  return { ...f, send, admit };
-}
-
-test("live steering identifies the admitted turn, including turn zero, and retains stop ownership", async (t) => {
-  for (const turn of [0, 31]) {
-    const f = trackedHarness(t);
-    const initial = await f.send();
-    assert.equal(initial.turnNumber(), undefined);
-    f.admit(turn);
-    assert.equal(initial.turnNumber(), turn);
-    const next = await f.send(initial);
-    initial.dispose();
-    const id = f.received[1][3];
-    assert.match(id, new RegExp("^opensky:steer:" + turn + ":[a-f0-9-]{36}$"));
-    assert.equal(next.turnNumber(), turn);
-    f.inbox["next-step"].push({
-      id: "queued",
-      source: { kind: "user", rpcId: id },
-    });
-    f.session.updateQueue = async (...args) => {
-      f.received.push(args);
-      return { ok: true, value: { accepted: true } };
-    };
-    await next.stop();
-    assert.deepEqual(f.received.slice(2), [
-      ["queued", { kind: "remove" }],
-      "cancel",
-    ]);
-  }
-});
-
-test("automatic steering rejects an unknown or unsafe turn before submitting", async (t) => {
-  const f = trackedHarness(t);
-  f.state.running = true;
-  await assert.rejects(
-    f.bridge.send("改成蓝色", "steer", f.signal, watchTurn),
-    /未发送插话/,
-  );
-  for (const turn of [undefined, -1, 0.1, Number.MAX_SAFE_INTEGER + 1]) {
-    await assert.rejects(
-      f.send({ owns: () => true, turnNumber: () => turn }),
-      /未发送插话/,
-    );
-  }
-  assert.deepEqual(f.received, []);
-});
-
-test("late submission and cancellation are never redirected to a replacement session", async (t) => {
-  const f = trackedHarness(t);
-  const initial = await f.send();
-  f.admit(5);
-  await assert.rejects(
-    f.send(initial, () => {
-      f.main.retainedBy.mainView = 0;
-    }),
-    /会话已切换/,
-  );
-  await assert.rejects(initial.stop(), /核对/);
-  assert.equal(f.received.length, 1);
-});
-
-test("no prompt when computer use is off, chat-only, busy, hidden, cancelled or replaced", async () => {
-  for (const change of [
-    (f) => {
-      f.entries[0].enabled = false;
-    },
-    (f) => {
-      f.entries[0].fiberPhase = "failed";
-    },
-    (f) => {
-      f.main.projectionValues.agentPreset = "chat";
-    },
-    (f) => {
-      f.state.removed = true;
-    },
-    (f) => {
-      f.state.subagent = {};
-    },
-    (f) => {
-      f.inbox["next-turn"].push({});
-    },
-    (f) => {
-      f.state.pendingSubmissions.push({});
-    },
-    (f) => {
-      f.state.openState = "loading";
-    },
-    (f) => {
-      f.main.retainedBy.mainView = 0;
-    },
-    (f) => {
-      f.signal = AbortSignal.abort();
-    },
-    (f) => {
-      f.ctx.sessions.binding = () => ({ session: f.session });
-    },
-  ]) {
-    const f = harness();
-    change(f);
-    await assert.rejects(f.bridge.send("test", "queue", f.signal));
-    assert.equal(f.received.length, 0);
-  }
-});
-
-test("session change during inventory lookup prevents a late send", async () => {
-  const f = harness();
-  const send = f.bridge.send("test", "queue", f.signal);
-  f.main.retainedBy.mainView = 0;
-  await assert.rejects(send);
-  assert.deepEqual(f.received, []);
-});
-
-test("a failed host receipt is surfaced without retry", async () => {
-  const f = harness();
-  let attempts = 0;
-  f.session.prompt = async () => {
-    attempts++;
-    return { ok: false, error: { message: "secret diagnostic" } };
-  };
-  await assert.rejects(
-    f.bridge.send("read", "queue", f.signal),
-    (e) => !e.message.includes("secret"),
-  );
-  assert.equal(attempts, 1);
-});
-
-test("voice uses the chosen provider and yields an editable transcript without submitting it", async () => {
-  const f = harness();
-  const voice = await f.bridge.voice(f.signal);
-  assert.equal(voice.cloud, false);
-  assert.equal(
-    await f.bridge.transcribe("YQ==", voice, f.signal),
-    "打开记事本",
-  );
-  assert.deepEqual(f.received, [
-    { providerId: "sensevoice-local", audioBase64: "YQ==", language: "zh" },
-  ]);
-});
-
-test("a recognizer switch, missing service, oversized clip or stopped session cannot upload audio", async () => {
-  for (const change of [
-    (f) => {
-      f.catalog.selection.providerId = "deepseek-asr";
-    },
-    (f) => {
-      f.ctx.remote.speech = undefined;
-    },
-    (f) => {
-      f.catalog.maxAudioBytes = 1;
-    },
-    (f) => {
-      f.signal = AbortSignal.abort();
-    },
-    (f) => {
-      f.main.retainedBy.mainView = 0;
-    },
-  ]) {
-    const f = harness();
-    const voice = await f.bridge.voice(f.signal);
-    change(f);
-    await assert.rejects(f.bridge.transcribe("YWJj", voice, f.signal));
-    assert.equal(f.received.length, 0);
-  }
-});
-
-test("a visual turn submits chronological JPEGs in the session attachment format", async () => {
-  const f = harness();
-  f.main.projectionValues.imageLimits = {
-    mediaTypes: ["image/jpeg"],
-    maxImagesPerMessage: 3,
-    maxImageBytes: 8,
-    maxMessageImageBytes: 12,
-    maxImagePixels: 60,
-    maxImageDimension: 12,
-  };
-  const binding = f.ctx.sessions.binding("primary");
-  binding.eventSource = { subscribe() {}, getSnapshot() {} };
-  f.session.subscribe = () => {};
-  const frames = [100, 560, 970].map((at) => ({
-    at,
-    width: 8,
-    height: 6,
-    data: "YWJj",
-  }));
-  const ask = () =>
-    f.bridge.send(
-      "指出入口",
-      "queue",
-      f.signal,
-      () => ({}),
-      null,
-      null,
-      async () => ({
-        frames,
-      }),
-    );
-  await ask();
-  const [parts, mode, , id] = f.received[0];
-  assert.equal(mode, "queue");
-  assert.match(id, /^opensky:view:/);
-  assert.equal(parts.length, 7);
-  assert.match(parts[0].text, /只读/);
-  assert.match(parts[5].text, /970/);
-  assert.deepEqual(parts[6], {
-    type: "image",
-    mediaType: "image/jpeg",
-    data: "YWJj",
+    signal: state.controller.signal,
+    speech: createSpeech(ctx),
   });
-  f.main.projectionValues.imageLimits.maxMessageImageBytes = 8;
-  await assert.rejects(ask(), /附件/);
-  assert.equal(f.received.length, 1);
+}
+
+test("the installed host has no session dependency and stays inactive under Node", () => {
+  assert.ok(read(manifest.dsh.bundle.patch).includes(manifest.name));
+  for (const name of manifest.files)
+    assert.ok(fs.existsSync(path.join(root, name)), name);
+  assert.ok(
+    !manifest.dsh.client.inject.includes(
+      "@deepseek-ai/dsh-api-session-controller",
+    ),
+  );
+  const host = require(path.join(root, manifest.main));
+  assert.equal(typeof host.apply, "function");
+  host.apply(Object.freeze({}));
+  const chat =
+    /\b(?:sessions|sessionId|watchTurn|updateQueue)\b|\.prompt\s*\(|session\/(?:prompt|cancel)/;
+  assert.equal(read(manifest.exports["./client"]).match(chat)?.[0], undefined);
 });
 
-test("installable bundle registers a session toolbar control via the DSH loader", () => {
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(root, "package.json"), "utf8"),
-  );
-  const patch = fs.readFileSync(
-    path.join(root, manifest.dsh.bundle.patch),
-    "utf8",
-  );
-  assert.ok(patch.includes(manifest.name));
-  const client = fs.readFileSync(
-    path.join(root, manifest.exports["./client"]),
-    "utf8",
-  );
-  let definition, slot, command, dispose, section;
-  vm.runInNewContext(client, {
+async function loadClient(t) {
+  const f = fixture(),
+    posts = [],
+    slots = new Map(),
+    cleanup = [];
+  let entry, poll;
+  const respond = (value) => ({
+    ok: true,
+    json: async () => ({ state: "ready", ...value }),
+  });
+  const browser = {
+    AbortSignal,
     AbortController,
+    setTimeout,
+    clearTimeout,
+    location: { protocol: "dsh-app:", hostname: "app" },
+    localStorage: { getItem: () => null },
     window: {
       __ModuleLoader__: {
-        load: (module) => {
-          definition = module;
+        load(module) {
+          entry = module;
         },
       },
     },
-  });
-  assert.equal(definition.id, manifest.name);
-  const plugin = definition.factory((name) => {
-    assert.ok(["react", "react-dom"].includes(name));
-    return {};
-  });
-  plugin.apply({
-    effect(start) {
-      dispose = start();
-    },
-    shortcuts: {
-      register(entry) {
-        command = entry;
-        return () => {
-          command = null;
+    fetch: async (url, { method, headers, signal, credentials, body }) => {
+      assert.equal(url, "/opensky/v4/wake");
+      assert.equal(credentials, "same-origin");
+      if (method === "GET") {
+        const since = headers["x-opensky-since"];
+        if (!since) return respond({ cursor: "1", action: "none" });
+        const next = Promise.withResolvers();
+        poll = {
+          signal,
+          send: (data) =>
+            next.resolve(
+              respond({ cursor: String(Number(since) + 1), ...data }),
+            ),
         };
-      },
+        const cancel = () => next.reject(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          return await next.promise;
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+      }
+      assert.equal(method, "POST");
+      posts.push({ headers, body: body && JSON.parse(body) });
+      return respond({});
+    },
+  };
+  vm.runInNewContext(read(manifest.exports["./client"]), browser);
+  assert.equal(entry.id, manifest.name);
+  const plugin = entry.factory((name) => {
+    assert.equal(name, "react");
+    return {
+      useState: (value) => [value, () => {}],
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useSyncExternalStore: (_, read) => read(),
+    };
+  });
+  assert.deepEqual([...plugin.inject].sort(), ["remote", "slots"]);
+  plugin.apply({
+    ...f.ctx,
+    effect(start) {
+      cleanup.push(start());
     },
     slots: {
       inject: (name, fn) => fn(),
-      register: (meta, component) => {
-        if (meta.name === "conversation.input.right")
-          slot = { meta, component };
-        if (meta.name === "settings.section") section = meta;
+      register(meta, component) {
+        assert.equal(meta.id, "opensky");
+        assert.equal(typeof component, "function");
+        slots.set(meta.name, component);
       },
     },
   });
-  assert.equal(slot.meta.name, "conversation.input.right");
-  assert.equal(section.id, "opensky");
-  assert.equal(typeof slot.component, "function");
-  assert.ok(plugin.inject.includes("shortcuts"));
-  assert.equal(command.id, "opensky.toggle");
-  const binding = command.defaults["desktop:windows"];
-  assert.equal(binding.code, "KeyL");
-  assert.deepEqual([...binding.modifiers], ["primary", "shift"]);
-  // No open conversation means that the command has no target.
-  assert.equal(
-    command.resolve({ region: "editable", modal: null }).status,
-    "pass",
+  function dispose() {
+    while (cleanup.length) cleanup.pop()();
+  }
+  t.after(dispose);
+  await flush();
+  assert.ok(
+    poll,
+    "The desktop listener must start without rendering a conversation",
   );
-  dispose();
-  assert.equal(command, null);
+  return {
+    ...f,
+    posts,
+    slots,
+    dispose,
+    pending: () => poll.signal,
+    async event(action, id = "palette") {
+      const before = poll;
+      poll.send({ id, action });
+      await flush();
+      assert.notEqual(poll, before);
+    },
+    enable(value) {
+      f.service = value;
+    },
+  };
+}
+
+test("the desktop listener works without rendering the toolbar, even when voice is disabled", async (t) => {
+  const f = await loadClient(t);
+  assert.equal(f.posts.length, 0);
+  for (const [service, voice] of [
+    [undefined, "off"],
+    [f.service, "local"],
+    [f.service, "cloud"],
+  ]) {
+    f.enable(service);
+    if (voice === "cloud")
+      f.catalog.selection = { providerId: "deepseek-asr", language: "auto" };
+    await f.event("open");
+    const { headers, body } = f.posts.at(-1);
+    assert.equal(headers["x-opensky-method"], "ready");
+    assert.equal(headers["x-opensky-id"], "palette");
+    assert.equal(headers["x-opensky-voice"], voice);
+    assert.equal(headers["x-opensky-quick"], "0");
+    assert.equal(body, undefined);
+  }
+  assert.equal(f.posts.length, 3);
+  assert.deepEqual(f.uploads, []);
+  const signal = f.pending();
+  f.dispose();
+  assert.ok(signal.aborted);
+});
+
+test("quick capture survives reopening the palette but never crosses a change of recognizer", async (t) => {
+  const f = await loadClient(t);
+  function findQuick(node) {
+    if (node?.props?.name === "quick") return node.props;
+    for (const child of node?.children ?? []) {
+      const input = findQuick(child);
+      if (input) return input;
+    }
+  }
+  const toggle = () => findQuick(f.slots.get("settings.section")({}));
+  assert.equal(toggle().disabled, true);
+  await f.event("open");
+  assert.equal(toggle().disabled, false);
+  toggle().onChange({ target: { checked: true } });
+  await f.event("open", "again");
+  assert.equal(f.posts.at(-1).headers["x-opensky-quick"], "1");
+  f.catalog.selection.providerId = "deepseek-asr";
+  await f.event("open", "changed");
+  assert.equal(f.posts.at(-1).headers["x-opensky-voice"], "cloud");
+  assert.equal(f.posts.at(-1).headers["x-opensky-quick"], "0");
+  assert.equal(toggle().checked, false);
+  f.catalog.selection.providerId = "sensevoice-local";
+  await f.event("open", "restored");
+  assert.equal(f.posts.at(-1).headers["x-opensky-quick"], "0");
+  assert.deepEqual(f.uploads, []);
+});
+
+test("the toolbar button only asks the native palette to open", async (t) => {
+  const f = await loadClient(t);
+  assert.deepEqual([...f.slots.keys()].sort(), [
+    "conversation.input.right",
+    "settings.section",
+  ]);
+  const button = f.slots.get("conversation.input.right")();
+  assert.equal(button.type, "button");
+  button.props.onClick();
+  await flush();
+  assert.deepEqual(
+    f.posts.map((p) => [p.headers["x-opensky-method"], p.body]),
+    [["open", undefined]],
+  );
+  assert.deepEqual(f.uploads, []);
+});
+
+test("unloading the plugin cancels a late voice readiness update", async (t) => {
+  const f = await loadClient(t),
+    pending = Promise.withResolvers();
+  f.service.catalog = () => pending.promise;
+  await f.event("open");
+  f.dispose();
+  pending.resolve({ ok: true, value: f.catalog });
+  await flush();
+  assert.deepEqual(f.posts, []);
+});
+
+test("voice reads the optional Cordis namespace at use time and forwards only the chosen audio and language", async () => {
+  const f = fixture(),
+    service = f.service;
+  f.service = undefined;
+  await assert.rejects(f.speech.voice(f.signal), /语音输入/);
+  f.service = service;
+  for (const [providerId, language, cloud] of [
+    ["sensevoice-local", "zh", false],
+    ["deepseek-asr", "auto", true],
+  ]) {
+    f.catalog.selection = { providerId, language };
+    const selected = await f.speech.voice(f.signal);
+    assert.deepEqual(selected, {
+      id: providerId,
+      cloud,
+      language,
+      maxAudioBytes: 4194304,
+      maxSeconds: 30,
+    });
+    assert.equal(
+      await f.speech.transcribe("YQ==", selected, f.signal),
+      "打开记事本",
+    );
+    assert.deepEqual(f.uploads.at(-1), {
+      request: { providerId, language, audioBase64: "YQ==" },
+      signal: f.signal,
+    });
+  }
+  assert.equal(f.uploads.length, 2);
+});
+
+test("unavailable providers, changed routes and aborted captures cannot upload recordings", async () => {
+  for (const change of [
+    (f) => (f.service = undefined),
+    (f) => (f.catalog.selection.providerId = "unknown"),
+    (f) => (f.catalog.selection.providerId = "deepseek-asr"),
+    (f) => (f.catalog.selection.language = "en"),
+    (f) => (f.catalog.providers[0].location = "cloud"),
+    (f) => (f.catalog.providers[0].location = "unknown"),
+    (f) => (f.catalog.providers[0].preparation.phase = "failed"),
+    (f) => (f.catalog.maxDurationSeconds = 0),
+    (f) => (f.catalog.maxAudioBytes = 1),
+    (f) => f.controller.abort(),
+  ]) {
+    const f = fixture();
+    const selected = await f.speech.voice(f.signal);
+    change(f);
+    await assert.rejects(f.speech.transcribe("YWJj", selected, f.signal));
+    assert.deepEqual(f.uploads, []);
+  }
+});
+
+test("the current byte and duration limits apply even when base64 padding has the same length", async () => {
+  const f = fixture();
+  f.catalog.maxAudioBytes = 1;
+  f.catalog.maxDurationSeconds = 12;
+  const selected = await f.speech.voice(f.signal);
+  assert.equal(selected.maxSeconds, 12);
+  for (const clip of ["", "YWI=", "YWJj", "YWJjZA=="])
+    await assert.rejects(f.speech.transcribe(clip, selected, f.signal), /录音/);
+  assert.deepEqual(f.uploads, []);
+  await f.speech.transcribe("YQ==", selected, f.signal);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("an RPC failure, empty transcript or late result is never retried or exposed as text", async () => {
+  for (const failure of ["catalog", "transcribe", "blank", "abort"]) {
+    const f = fixture();
+    const chosen = await f.speech.voice(f.signal);
+    let count = 0;
+    const refusal = { ok: false, error: { message: "private diagnostic" } };
+    if (failure === "catalog") f.service.catalog = async () => refusal;
+    f.service.transcribe = async () => {
+      count++;
+      if (failure === "abort") f.controller.abort();
+      return failure === "transcribe"
+        ? refusal
+        : { ok: true, value: { text: failure === "blank" ? "  " : "late" } };
+    };
+    await assert.rejects(
+      f.speech.transcribe("YQ==", chosen, f.signal),
+      {
+        catalog: /语音设置/,
+        transcribe: /转写失败/,
+        blank: /听清/,
+        abort: { name: "AbortError" },
+      }[failure],
+    );
+    assert.equal(count, failure === "catalog" ? 0 : 1);
+  }
+});
+
+test("a synthetic mic recording defaults to a draft, and only explicit direct mode calls the independent assistant", async (t) => {
+  for (const mode of ["draft", "direct", "live"]) {
+    const f = fixture(),
+      posts = [],
+      captures = [];
+    let receive;
+    const plugin = makePlugin(
+      {},
+      {
+        createSpeech,
+        converse,
+        captureVoice: async (input) => {
+          captures.push(input);
+          return "YQ==";
+        },
+        installPreferences: () => ({
+          resetQuick() {},
+          getSnapshot: () => ({
+            background: true,
+            direct: mode === "direct",
+            directId: "palette",
+          }),
+        }),
+        connectWake: (fn) => {
+          receive = fn;
+          return {
+            dispose() {},
+            post: async (method, event, options) => {
+              posts.push({ method, data: options?.data });
+              return { answer: "收到" };
+            },
+          };
+        },
+      },
+    );
+    plugin.apply({
+      ...f.ctx,
+      effect: (fn) => t.after(fn()),
+      slots: { inject: () => {} },
+    });
+    receive({ action: "open", id: "palette" });
+    await flush();
+    if (mode === "live") {
+      const transcribe = f.service.transcribe;
+      f.service.transcribe = (...args) =>
+        f.uploads.length
+          ? Promise.resolve({ ok: true, value: { text: "结束对话" } })
+          : transcribe(...args);
+    }
+    receive({
+      action: mode === "live" ? "live" : "mic",
+      id: "palette",
+      job: "job",
+    });
+    await flush();
+    assert.equal(captures.length, mode === "live" ? 2 : 1);
+    for (const capture of captures) {
+      assert.ok(capture.signal instanceof AbortSignal);
+      assert.equal(capture.maxSeconds, 30);
+      assert.equal(capture.handsFree, true);
+    }
+    const draft = mode === "draft";
+    assert.deepEqual(
+      posts.filter((p) => p.method === "ask").map((p) => p.data),
+      draft ? [] : [{ text: "打开记事本" }],
+    );
+    assert.deepEqual(posts.at(-1), {
+      method: "finish",
+      data: draft
+        ? { kind: "draft", text: "打开记事本" }
+        : { kind: "reply", text: "收到" },
+    });
+  }
 });

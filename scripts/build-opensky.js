@@ -19,15 +19,15 @@ const output = [
   "id: " + JSON.stringify(name) + ",",
   "factory(require) {",
   '"use strict";',
-  "const { createBridge } = " + local("session") + ";",
+  "const { createSpeech } = " + local("session") + ";",
   "const { captureVoice } = " + local("recorder") + ";",
-  "const { watchTurn, readReply } = " + local("turn") + ";",
+  "const { readReply } = " + local("turn") + ";",
   "const { converse } = " + local("live") + ";",
   "const { connectWake } = " + local("wake") + ";",
   "const { openView, observe } = " + local("view") + ";",
   "const { installPreferences } = " + local("preferences") + ";",
   "const { makePlugin } = " + local("panel") + ";",
-  'return makePlugin(require("react"), require("react-dom"), createBridge, captureVoice, {watchTurn, readReply, converse, connectWake, openView, observe, installPreferences}, ' +
+  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, observe, installPreferences}, ' +
     JSON.stringify(read("src/panel.css")) +
     "," +
     JSON.stringify(read("src/preferences.css")) +

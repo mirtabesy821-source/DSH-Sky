@@ -11,7 +11,7 @@ function sameTarget(a, b) {
   return (
     !!a &&
     !!b &&
-    a.sessionId === b.sessionId &&
+    a.runtimeId === b.runtimeId &&
     a.id === b.id &&
     a.language === b.language &&
     a.cloud === b.cloud
@@ -41,8 +41,8 @@ function installPreferences(ctx, React, css, active) {
     const current = active?.();
     const provider = current?.provider;
     if (
-      typeof current?.sessionId !== "string" ||
-      !current.sessionId ||
+      typeof current?.runtimeId !== "string" ||
+      !current.runtimeId ||
       typeof provider?.id !== "string" ||
       !provider.id ||
       typeof provider.cloud !== "boolean" ||
@@ -51,7 +51,7 @@ function installPreferences(ctx, React, css, active) {
     )
       return null;
     const { id, cloud, language } = provider;
-    return Object.freeze({ sessionId: current.sessionId, id, cloud, language });
+    return Object.freeze({ runtimeId: current.runtimeId, id, cloud, language });
   }
   function publish(next) {
     state = Object.freeze(next);
@@ -134,13 +134,13 @@ function installPreferences(ctx, React, css, active) {
       const now = target();
       if (enabled && !sameTarget(shown, now)) {
         store.resetQuick();
-        return warn("对话或语音设置已改变，请重新打开 Opensky 后再启用。");
+        return warn("语音设置已改变，请重新打开 Opensky 后再启用。");
       }
       if (bound && !sameTarget(bound, now)) store.resetQuick();
       const next = { ...state };
       if (key === "direct") {
         next.direct = enabled;
-        if (enabled) next.directId = now.sessionId;
+        if (enabled) next.directId = now.runtimeId;
         else delete next.directId;
       } else next.quick = enabled ? now : null;
       bound = next.direct || next.quick ? now : null;
@@ -190,7 +190,7 @@ function installPreferences(ctx, React, css, active) {
         "p",
         null,
         shown?.cloud === false
-          ? "录音在本机转写，发送的文字交给当前会话模型。"
+          ? "录音在本机转写，问题交给 Harness 默认模型。"
           : "选择云端转写时，录音会上传到所选服务，可能产生费用。",
       ),
       notice && h("p", { role: "alert" }, notice),
@@ -210,32 +210,41 @@ function installPreferences(ctx, React, css, active) {
         row(
           "background",
           "跨应用继续听",
-          "全局快捷键可用时，切换到其他应用也能继续语音对话。",
+          "允许在 Harness 主窗口外收音。关闭后请先将主窗口切到前台。",
         ),
       ),
       h(
         "section",
         null,
-        h("h3", null, "仅当前对话", h("span", null, "切换对话后重置")),
+        h(
+          "h3",
+          null,
+          "仅本次运行",
+          h("span", null, "重启或切换转写服务后重置"),
+        ),
         !shown &&
-          h("p", null, "请先回到对话打开 Opensky，确认转写服务后再启用。"),
+          h(
+            "p",
+            null,
+            "请先按 Ctrl + Alt + J 打开浮窗，确认转写服务后再启用。",
+          ),
         row(
           "direct",
-          "说完即发送",
-          "单次录音且输入框为空时，转写完成后直接发送指令。",
+          "说完直接处理",
+          "单次录音且输入框为空时，转写完成后直接在后台处理。",
           !shown,
         ),
         row(
           "quick",
           "快捷键开启连续对话",
-          "按 Ctrl + Alt + J 直接开麦，逐句自动发送。再次按下即可结束。",
+          "按 Ctrl + Alt + J 直接开麦，逐句在后台处理。再次按下即可结束。",
           !shown,
         ),
       ),
       h(
         "section",
         null,
-        h("h3", null, "窗口共享", h("span", null, "只读 · 2 分钟内最多 8 轮")),
+        h("h3", null, "窗口共享", h("span", null, "2 分钟内最多 8 轮")),
         h(
           "p",
           null,
@@ -244,7 +253,7 @@ function installPreferences(ctx, React, css, active) {
         h(
           "p",
           null,
-          "「连续解说」会在画面变化时自动发送截图给模型。「边看边聊」只在你说话时发送。",
+          "「窗口解说」会在画面变化时自动发送截图给模型。「边看边聊」只在你说话时发送。",
         ),
         row(
           "motion",
@@ -255,7 +264,7 @@ function installPreferences(ctx, React, css, active) {
       h(
         "p",
         null,
-        "除当前对话的两项开关外，偏好保存在这台设备上，各会话共用。",
+        "普通问答在后台使用默认模型，不写入聊天。打开应用和单击标注都要逐次确认。关闭浮窗清除上下文，图片可能留在本机附件缓存。",
       ),
     );
   }

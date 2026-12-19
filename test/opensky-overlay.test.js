@@ -173,6 +173,22 @@ test("bounds, count and lifetime are checked before allocating a window", (t) =>
   assert.equal(state.pixels, undefined);
 });
 
+test("a single local confirmation highlight stays visible for 21 seconds at most", (t) => {
+  const { overlay, state } = setup(t);
+  assert.equal(overlay.show(target, marks, 21001), false);
+  assert.equal(overlay.show(target, [marks[0], marks[0]], 21000), false);
+  assert.equal(overlay.show(target, marks, 21000), true);
+  assert.ok(overlay.isVisible());
+  t.mock.timers.tick(20000);
+  assert.ok(overlay.isVisible());
+  state.visible = false;
+  assert.equal(overlay.isVisible(), false);
+  state.visible = true;
+  t.mock.timers.tick(1000);
+  assert.equal(overlay.isVisible(), false);
+  assert.equal(state.visible, false);
+});
+
 test("oversized bitmaps and minimized targets cannot be displayed", (t) => {
   const { overlay, state } = setup(t, { IsIconic: () => state.minimized });
   state.minimized = true;

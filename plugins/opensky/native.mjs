@@ -2,6 +2,7 @@ import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { windowsLibraries } from "./capture.mjs";
 import { bindOverlay, drawLayer } from "./overlay.mjs";
+import { createPalette, withCaption } from "./palette.mjs";
 
 const hotkey = 1;
 const noRepeatCtrlAlt = 0x4000 | 2 | 1;
@@ -42,6 +43,19 @@ export function bindWindows(anchor) {
       "int __stdcall SystemParametersInfoW(uint32_t, uint32_t, _Out_ void *, uint32_t)",
     ),
     SetWindowTextW: user.func("int __stdcall SetWindowTextW(uintptr_t, str16)"),
+    GetWindowTextW: user.func(
+      "int __stdcall GetWindowTextW(uintptr_t, _Out_ void *, int)",
+    ),
+    SendMessageW: user.func(
+      "intptr_t __stdcall SendMessageW(uintptr_t, uint32_t, uintptr_t, intptr_t)",
+    ),
+    TranslateMessage: user.func("int __stdcall TranslateMessage(const void *)"),
+    GetCurrentInputMessageSource: user.func(
+      "int __stdcall GetCurrentInputMessageSource(_Out_ void *)",
+    ),
+    SetCue: user.func(
+      "intptr_t __stdcall SendMessageW(uintptr_t, uint32_t, uintptr_t, str16)",
+    ),
     CreateFontW: gdi.func(
       "uintptr_t __stdcall CreateFontW(int,int,int,int,int,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,str16)",
     ),
@@ -208,7 +222,7 @@ function pill(win, value, label, zh, scale) {
   return { width, height, pixels };
 }
 
-function show(win, hwnd, value) {
+function show(win, hwnd, value, caption) {
   if (value === "idle") {
     win.ShowWindow(hwnd, 0);
     return !win.IsWindowVisible(hwnd);
@@ -223,7 +237,12 @@ function show(win, hwnd, value) {
   const scale = win.GetDpiForWindow(hwnd) / 96;
   if (scale < 0.75 || scale > 6) return false;
   const gap = Math.round(10 * scale);
-  const image = pill(win, value, label, zh, scale);
+  const image = withCaption(
+    win,
+    scale,
+    pill(win, value, label, zh, scale),
+    caption,
+  );
   const { width, height } = image;
   const x = Math.round((area.readInt32LE(0) + area.readInt32LE(8) - width) / 2);
   const y = area.readInt32LE(4) + gap;
@@ -241,7 +260,11 @@ function show(win, hwnd, value) {
 export function startNative(port, win) {
   const msg = Buffer.alloc(48);
   let hwnd, registered, monitoring, timer, previousDpi;
-  let active;
+  let active, caption, action;
+  // Delay dispatch until this batch has been checked for lock/stop events.
+  const palette = createPalette(win, (event) => {
+    action = event;
+  });
   let last;
 
   function dispose(reason) {
@@ -249,6 +272,10 @@ export function startNative(port, win) {
     port.off("message", receive);
     port.off("close", dispose);
     for (const release of [
+      () => {
+        palette.dispose();
+        return true;
+      },
       registered && (() => win.UnregisterHotKey(null, hotkey)),
       monitoring && (() => win.WTSUnRegisterSessionNotification(hwnd)),
       hwnd && (() => win.DestroyWindow(hwnd)),
@@ -266,9 +293,32 @@ export function startNative(port, win) {
 
   function receive(message) {
     if (message?.type === "dispose") return dispose();
-    if (message?.type !== "status") return;
     try {
-      if (!show(win, hwnd, message.value)) return dispose("unsupported");
+      if (message?.type === "palette") {
+        if (message.value !== "open" && !palette.matches(message.id)) return;
+        if (message.value === "caption") {
+          if (active && !palette.confirming()) {
+            caption = message.text;
+            if (!show(win, hwnd, active, caption))
+              return dispose("unsupported");
+          }
+          return;
+        }
+        if (message.value === "confirm") {
+          caption = undefined;
+          if (active && !show(win, hwnd, active)) return dispose("unsupported");
+        }
+        if (message.value === "close" || message.value === "open")
+          action = undefined;
+        palette.update(message);
+        return;
+      }
+      if (message?.type !== "status") return;
+      if (message.value !== "idle" && !palette.confirming()) palette.hide();
+      if (["idle", "working", "sending", "choosing"].includes(message.value))
+        caption = undefined;
+      if (!show(win, hwnd, message.value, caption))
+        return dispose("unsupported");
       active = message.value === "idle" ? undefined : message.value;
       port.postMessage({ type: "shown", value: message.value });
     } catch {
@@ -289,7 +339,7 @@ export function startNative(port, win) {
         const target = msg.readBigUInt64LE(0);
         const type = msg.readUInt32LE(8);
         const id = msg.readUInt32LE(16);
-        if (type === 0x12 || type === 0x10) return dispose("unsupported");
+        if (type === 0x12) return dispose("unsupported");
         if (type === 0x312) {
           if (
             target === 0n &&
@@ -298,6 +348,7 @@ export function startNative(port, win) {
           )
             wake = true;
         } else if (target === BigInt(hwnd)) {
+          if (type === 0x10) return dispose("unsupported");
           if (type === 0x2b1 && [2, 4, 6, 7].includes(id))
             suspend = true; // disconnect, logoff, lock
           else if (type === 0x218 && id === 4)
@@ -307,20 +358,27 @@ export function startNative(port, win) {
           else if (type === 0x02e0 || type === 0x7e || type === 0x1a)
             reposition = true; // DPI, display or work area
           else win.DispatchMessageW(msg);
-        }
+        } else if (!suspend && !wake) palette.message(msg);
       }
       if (suspend) {
         if (!show(win, hwnd, "idle")) return dispose("unsupported");
-        active = undefined;
+        active = caption = action = undefined;
+        palette.dispose();
         port.postMessage({ type: "suspend" });
         return;
       }
+      if (reposition) palette.reposition();
       if (
         active &&
-        (!win.IsWindowVisible(hwnd) || (reposition && !show(win, hwnd, active)))
+        (!win.IsWindowVisible(hwnd) ||
+          (reposition && !show(win, hwnd, active, caption)))
       )
         return dispose("unsupported");
-      if (wake) port.postMessage({ type: "wake" });
+      if (wake && !palette.dismiss()) action = { type: "wake" };
+      if (action) {
+        port.postMessage(action);
+        action = undefined;
+      }
     } catch {
       dispose("unsupported");
     }

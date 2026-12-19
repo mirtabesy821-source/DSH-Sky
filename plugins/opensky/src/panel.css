@@ -1,190 +1,22 @@
-.osky-trigger,
-.osky-card button {
+.osky-wake {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  font: inherit;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: inherit;
-  flex: none;
-  width: 31px;
-  height: 31px;
-  border-radius: 50%;
-  transition: background 0.14s;
-}
-.osky-trigger {
-  width: 28px;
-  height: 28px;
-  color: var(--dsw-alias-label-secondary, #64718a);
-}
-.osky-trigger[aria-expanded="true"],
-.osky-trigger:hover,
-.osky-card button:hover:not(:disabled),
-.osky-card .osky-enabled {
-  color: #5274ee;
-  background: #547bff1c;
-}
-.osky-card {
-  --surface: #fff;
-  --ink: var(--dsw-alias-label-primary, #18223b);
-  --dim: var(--dsw-alias-label-secondary, #5d6880);
-  --tone: #315bdc;
-  --edge: var(--dsw-alias-border-l1, #dae1ec);
-  color: var(--ink);
-  background: var(--surface);
-  position: fixed;
-  z-index: 100;
-  top: 52px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(472px, calc(100vw - 24px));
-  max-height: calc(100vh - 76px);
-  overflow: auto;
-  box-shadow:
-    0 6px 14px #1420430c,
-    0 16px 46px #14204320;
-  border: 1px solid var(--edge);
-  border-radius: 22px;
-  padding: 8px;
-  font:
-    13px/1.45 system-ui,
-    "Microsoft YaHei",
-    sans-serif;
-}
-.osky-card,
-.osky-card * {
-  box-sizing: border-box;
-}
-.osky-row,
-.osky-share,
-.osky-status {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-.osky-card .osky-logo {
-  color: var(--tone);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 31px;
-}
-.osky-card textarea {
-  background: none;
-  border: none;
-  outline: none;
-  padding: 5px 3px;
-  flex: 1;
-  min-width: 40px;
-  font: inherit;
-  font-size: 14px;
-  max-height: 80px;
-  color: inherit;
-  field-sizing: content;
-  resize: none;
-}
-.osky-card textarea::placeholder {
-  color: var(--dim);
-}
-.osky-card:focus-within {
-  border-color: color-mix(in srgb, var(--tone) 24%, var(--edge));
-}
-.osky-card button:disabled {
-  opacity: 0.36;
-  cursor: default;
-}
-.osky-card button:focus-visible {
-  outline: 2px solid var(--tone);
-  outline-offset: 1px;
-}
-.osky-card .osky-live,
-.osky-card .osky-send {
-  background: var(--tone);
-  color: var(--surface);
-}
-.osky-card .osky-close {
-  color: var(--dim);
-  width: 26px;
-}
-.osky-card .osky-stop {
-  color: #d54452;
-  background: #f15a6515;
-}
-.osky-card .osky-status,
-.osky-card .osky-share {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  color: var(--dim);
-  font-size: 11px;
-  margin: 4px 10px 1px;
-  column-gap: 8px;
-}
-.osky-card .osky-share {
-  justify-content: flex-start;
   gap: 6px;
-  margin-block: 7px;
+  padding: 6px;
+  border: none;
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
 }
-.osky-card .osky-share button {
-  width: auto;
-  height: 27px;
-  border-radius: 14px;
+.osky-wake:hover,
+.osky-wake:focus-visible {
+  color: var(--dsr-color-primary, #3d64ed);
+  background: rgba(67, 105, 235, 0.09);
+}
+.osky-wake span {
   font-size: 12px;
-  font-weight: 550;
-  padding: 0 12px;
-  color: var(--tone);
-  background: #557cff14;
-}
-.osky-share span {
-  margin-left: auto;
-}
-.osky-card .osky-message {
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.osky-card.osky-active {
-  width: fit-content;
-  max-width: min(380px, calc(100vw - 24px));
-}
-.osky-live-status {
-  flex: 1;
-  padding-inline: 4px 12px;
-  font-weight: 550;
-}
-.osky-card meter {
-  width: 52px;
-  height: 7px;
-  margin-right: 8px;
-}
-.osky-caption {
-  max-width: 310px;
-  margin: 0 10px 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12px;
-  color: var(--dim);
-}
-@media (prefers-color-scheme: dark) {
-  .osky-card {
-    --surface: #212630;
-    --tone: #abc1ff;
-    --ink: #f4f6fa;
-    --dim: #b4bcca;
-    --edge: #414c60;
-  }
-  .osky-card .osky-stop {
-    color: #ff979f;
-  }
-}
-@media (max-width: 380px) {
-  .osky-card button {
-    width: 28px;
-    height: 28px;
-  }
-  .osky-row {
-    gap: 1px;
-  }
+  max-width: 16em;
+  white-space: normal;
+  text-align: left;
 }

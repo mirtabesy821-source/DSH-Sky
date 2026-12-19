@@ -1,8 +1,8 @@
 {
   "name": "dsh-plugin-opensky",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Opensky · 在 DeepSeek Harness 内全局唤起，支持窗口连续解说、实时标注和可打断的双工语音。",
+  "description": "Opensky · 独立后台助手，全局浮窗、语音、窗口解说与逐次确认的本机操作，不写入聊天。",
   "license": "MIT",
   "icon": "./icon.svg",
   "main": "./index.mjs",
@@ -22,7 +22,13 @@
     "view-worker.mjs",
     "client.js",
     "icon.svg",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "palette.mjs",
+    "actions.mjs",
+    "inference.mjs",
+    "engine.mjs",
+    "pointer.mjs",
+    "src/view.js"
   ],
   "dsh": {
     "bundle": {
@@ -32,8 +38,6 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
-        "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager"

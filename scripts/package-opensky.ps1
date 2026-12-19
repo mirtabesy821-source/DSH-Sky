@@ -1,5 +1,5 @@
 # Build a portable plugin archive from a clean checkout with Node.js 24.
-# Run scripts/test-opensky.js separately to exercise the mocked session.
+# Run scripts/test-opensky.js separately to exercise the offline desktop controller.
 param(
   [ValidateNotNullOrEmpty()]
   [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist')
@@ -24,6 +24,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The generated client is out of date.' }
 # An explicit list keeps local configuration and untracked files out of releases.
 $files = @(
   'LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'icon.svg',
+  'palette.mjs', 'actions.mjs', 'engine.mjs', 'inference.mjs', 'pointer.mjs',
   'index.mjs', 'native.mjs', 'package.json', 'wake.mjs',
   'capture.mjs', 'overlay.mjs', 'vision.mjs', 'view-worker.mjs', 'src/view.js',
   'src/preferences.js', 'src/preferences.css',

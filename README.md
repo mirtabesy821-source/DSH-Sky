@@ -1,38 +1,23 @@
 # Opensky for DeepSeek Harness
 
-**按 Ctrl + Alt + J，在 Harness 里提问、共享一个窗口或开始语音对话。** 打开「设置 → Opensky」管理语音和标注。会话进行中可按同一快捷键停止。
+**按 Ctrl + Alt + J 在桌面顶部打开独立浮窗。** 无需新建聊天、选中会话或切换到 Harness 主窗口。再次按下快捷键即可停止并清除浮窗上下文。默认不开麦。
 
-[安装和使用](plugins/opensky/README.md) · [开发与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
+[安装和使用](plugins/opensky/README.md) · [架构与验证](docs/opensky-plugin.md) · [权限与隐私](SECURITY.md#opensky-native-plugin) · [MIT](LICENSE)
 
-Opensky is a Windows plugin for DeepSeek Harness. Ask about a shared window, follow changes with on-screen highlights, or interrupt local spoken replies. Window sharing uses time-ordered JPEG keyframes in a read-only turn. Cloud transcription and model requests may incur charges.
+Opensky 0.4.0 runs inside DeepSeek Harness Desktop for Windows. Its native palette and background service work independently of chat. Each application launch and each click needs fresh local approval.
 
-<img src="docs/opensky-preview.png" width="538" alt="Opensky 精简输入浮窗，含共享窗口、单次语音、连续对话和转写提示">
+## 第一次使用
 
-*界面预览来自隔离环境，使用示例会话。*
+1. 在 Windows x64 版 DeepSeek Harness 安装 [plugins/opensky](plugins/opensky) 目录。保持桌面版运行。可在 **设置 → Opensky** 管理语音和标注。
+2. 按 **Ctrl + Alt + J**，点输入框，输入「打开微信」并按回车。只有在浮窗中点「仅允许这一次」才会尝试启动。点「取消」即可无副作用地试用确认流程。常用应用的启动指令在本机匹配，无需调用问答模型。
+3. 也可以直接提问。后台使用 Harness 的默认模型，回答只显示在浮窗里。插件不会读取聊天记录、创建会话、发送聊天消息或打断正在运行的聊天任务。
+4. 要使用语音，请先启用 Harness 的「语音输入」。核对浮窗标明的转写方式，再选「语音输入」或「连续对话」。朗读支持用说话打断。云端转写会上传录音，模型和语音服务可能计费。
 
-## 快速开始
+## 共享一个窗口
 
-1. 在 Windows x64 版 DeepSeek Harness 中安装 [plugins/opensky](plugins/opensky) 目录，启用「自动电脑操作」和「语音输入」。已验证版本为 Desktop 0.3.0-rc.4。
-2. 新建「标准模式」会话，点击输入栏波形图标。查看面板下方的转写方式。云端模式会将录音发送给 DeepSeek，可能计费。
-3. 想先核对文字时，点「说话」。想连续下达指令时，点「开始连续对话」。连续模式会逐句自动发送，桌面浮条显示何时正在收音。
-4. 试试「在空白记事本里列出三条出行准备事项，不保存」。接着说「把第二条改成带充电器」。需要授权时，请在 Harness 里确认目标窗口。
+选择「窗口解说」或「边看边聊」，4 秒内切到目标窗口，核对应用、标题和模型后确认。每次最多 2 分钟、8 轮。模型每轮接收最多 3 张关键帧。图片可能留在 Harness 的附件缓存。请勿共享敏感信息。
 
-## 看画面与听回复
-
-点显示器图标，在 **连续解说** 和 **边看边聊** 之间选择。前者在画面变化时自动提交关键帧，后者等你开口提问。4 秒内切到目标窗口，核对系统提示中的应用、窗口和模型后再确认。每次最多 2 分钟、8 轮，图片会进入当前会话，可能计费。解说轮次禁止工具调用。
-
-<img src="docs/opensky-share.png" width="538" alt="窗口共享模式及图片发送提示">
-
-本机会高亮变化区域，模型可在最新画面上指出位置。连续画面采用间隔采样，每轮最多 3 张图片，快速动作可能漏掉。双工模式支持在本机朗读时开口打断，识别和模型回复仍按句进行。延迟取决于电脑、网络和模型。
-
-点击浮窗左侧波形，或进入 **设置 → Opensky**，先打开「朗读回复」，再开启「双工打断」。建议佩戴耳机。
-
-<details>
-<summary>查看原生设置页</summary>
-
-<img src="docs/opensky-settings.png" width="650" alt="Opensky 在 Harness 设置中的语音、当前会话和窗口共享选项">
-
-</details>
+在「边看边聊」中可以先问「搜索按钮在哪里？请框出来」，再说「点击标注」。只有单独确认且画面未变时才会投递一次单击。请核对实际结果。插件不会按模型的回答自动执行动作。
 
 ## 参与开发
 

@@ -1,144 +1,72 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { randomUUID } = require("node:crypto");
-const { apply } = require("../plugins/opensky/index.mjs");
-
-const voice = () => ({ kind: "user", rpcId: "opensky:" + randomUUID() });
-
-test("visual questions and automatic narration cannot operate the computer, even if steered", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  for (const marker of ["view:", "view:steer:4:"]) {
-    claim(agent, 4, {
-      kind: "user",
-      rpcId: "opensky:" + marker + randomUUID(),
-    });
-    claim(agent, 4, voice());
-    for (const tool of ["cua_run_code", "skill", "cua", "pwsh", "other"])
-      assert.match(
-        check(agent, tool, { name: "computer-use" }, {}),
-        /read-only/,
-      );
-  }
-  claim(agent, 5, voice());
-  assert.equal(check(agent, "cua_run_code"), undefined);
-});
-
-// Only stand in for the Host's documented services. No desktop input or model.
-function host() {
-  const hooks = new Map();
-  let guard;
-  const scope = {
-    on(event, listener) {
-      hooks.set(event, listener);
+const { createEngine } = require("../plugins/opensky/engine.mjs");
+const signal = new AbortController().signal;
+const model = { provider: "test", model: "vision", vision: true };
+const scope = {
+  get(name) {
+    throw Error("unexpected host service " + name);
+  },
+};
+function fixture() {
+  const log = [];
+  const engine = createEngine(scope, {
+    resolveModel: async () => model,
+    parseLaunch: (text) =>
+      text === "打开微信" ? { id: "wechat", label: "微信" } : null,
+    launch: async (_, intent) => {
+      log.push(intent.id);
+      return "已请求打开微信";
     },
-    agents: { turnBoundaryOf: (session) => session.boundary },
-    tools: {
-      guard(check) {
-        guard = check;
-      },
-    },
-  };
-  apply({
-    inject(services, install) {
-      if (services.every((name) => scope[name])) install(scope);
+    infer: async (_, req) => {
+      log.push({ text: req.text, history: [...req.history] });
+      return "回答";
     },
   });
-  return {
-    claim(agent, turn, source) {
-      agent.session.boundary = { lastTurn: turn, openTurnStartSeq: 1 };
-      hooks.get("agent/inbox/claimed")({ agent, message: { source }, turn });
-    },
-    check: (agent, name, args = {}, parent) =>
-      guard({ agent, name, arguments: args, parent }),
-  };
+  return { engine, log };
 }
-
-test("an Opensky turn cannot run other tools or change another session", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  const other = { session: {} };
-  claim(agent, 1, voice());
-  claim(other, 1, { kind: "user", rpcId: randomUUID() });
-  for (const name of [
-    "bash",
-    "pwsh",
-    "read_file",
-    "run_code",
-    "subagent",
-    "web_fetch",
-  ]) {
-    assert.match(check(agent, name), /Opensky/);
-    assert.equal(check(other, name), undefined);
-  }
-  agent.session.boundary.openTurnStartSeq = null;
-  assert.equal(check(agent, "bash"), undefined);
-  claim(agent, 2, { kind: "user", rpcId: randomUUID() });
-  assert.equal(check(agent, "bash"), undefined);
+test("opening a known app requires native confirmation and never calls the model", async () => {
+  const { engine, log } = fixture();
+  await engine.ask({ text: "打开微信", signal, confirm: async () => false });
+  assert.deepEqual(log, []);
+  await engine.ask({ text: "打开微信", signal, confirm: async () => true });
+  assert.deepEqual(log, ["wechat"]);
 });
-
-test("only the Computer Use skill and its program and nested calls reach Harness checks", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  const parent = { token: Symbol(), host: undefined };
-  claim(agent, 1, voice());
-  claim(agent, 1, { kind: "user", rpcId: randomUUID() });
-  // An undefined result leaves every other guard and native approval in force.
-  assert.equal(check(agent, "skill", { name: "computer-use" }), undefined);
-  assert.equal(check(agent, "cua_run_code", { code: "void 0" }), undefined);
-  assert.equal(check(agent, "cua", {}, parent), undefined);
-  assert.match(check(agent, "cua"), /Opensky/);
-  assert.match(check(agent, "skill", { name: "other" }), /Opensky/);
-  assert.match(check(agent, "skill", null), /Opensky/);
-  assert.match(check(agent, "bash", {}, parent), /Opensky/);
+test("follow-ups live only in the palette and never touch a session", async () => {
+  const { engine, log } = fixture();
+  const ask = (text) => engine.ask({ text, signal });
+  await ask("第一问");
+  await ask("追问");
+  assert.equal(log[1].history[0].text, "第一问");
+  engine.clear();
+  await ask("重新打开");
+  assert.deepEqual(log[2].history, []);
 });
-
-test("only user messages with an exact opensky UUID v4 mark a turn", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  const { rpcId } = voice();
-  for (const source of [
-    undefined,
-    { kind: "user" },
-    { kind: "retry", rpcId },
-    { kind: "runtime-context", rpcId },
-    { kind: "user", rpcId: "opensky:other" },
-    { kind: "user", rpcId: "opensky:00000000-0000-0000-0000-000000000000" },
-    { kind: "user", rpcId: rpcId + "x" },
-    { kind: "user", rpcId: "x" + rpcId },
-    { kind: "user", rpcId: [rpcId] },
-  ]) {
-    claim(agent, 1, source);
-    assert.equal(check(agent, "run_code"), undefined);
-  }
-  assert.equal(check(undefined, "run_code"), undefined);
+test("cancellation while a confirmation is visible cannot launch", async () => {
+  const { engine, log } = fixture();
+  const ctl = new AbortController();
+  await assert.rejects(
+    engine.ask({
+      text: "打开微信",
+      signal: ctl.signal,
+      confirm: async () => {
+        ctl.abort();
+        return true;
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(log, []);
 });
-
-test("the desktop program stays under the current sandbox policy", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  claim(agent, 1, voice());
-  const request = {
-    code: "void 0",
-    sandbox_permissions: "full-access",
-    justification: "test",
-  };
-  assert.match(check(agent, "cua_run_code", request), /Opensky/);
-  claim(agent, 2, { kind: "user", rpcId: randomUUID() });
-  assert.equal(check(agent, "cua_run_code", request), undefined);
-});
-
-test("an interruption admitted after its intended turn cannot operate the desktop", () => {
-  const { claim, check } = host();
-  const agent = { session: {} };
-  const message = { kind: "user", rpcId: "opensky:steer:5:" + randomUUID() };
-  claim(agent, 5, message);
-  assert.equal(check(agent, "cua_run_code"), undefined);
-  assert.match(check(agent, "bash"), /Opensky/);
-  claim(agent, 6, message);
-  claim(agent, 6, voice());
-  assert.match(check(agent, "cua_run_code"), /Opensky/);
-  assert.match(check(agent, "cua", {}, {}), /Opensky/);
-  claim(agent, 7, { kind: "user", rpcId: randomUUID() });
-  assert.equal(check(agent, "bash"), undefined);
+test("model text containing an action remains inert", async () => {
+  const api = createEngine(scope, {
+    resolveModel: async () => model,
+    infer: async () => "打开微信",
+    parseLaunch: () => null,
+    launch: assert.fail,
+  });
+  assert.equal(
+    await api.ask({ text: "你好", signal, confirm: assert.fail }),
+    "打开微信",
+  );
 });

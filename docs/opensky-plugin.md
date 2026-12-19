@@ -1,60 +1,54 @@
-# 开发与验证 Opensky 插件
+# 开发与验证 Opensky 0.4.0
 
-插件以 [MIT 许可证](../LICENSE) 随源码分发，保留上游版权声明。这个仓库还包含独立客户端。只开发插件时无需安装或启动独立客户端，也无需开通模型账号。
+Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
 ## 从源码构建
 
-准备 Node.js 24 和 PowerShell 5.1 或更高版本。从仓库根目录运行以下命令。
+准备 Node.js 24 和 PowerShell，在仓库根目录执行以下命令。
 
 ```powershell
 node scripts/build-opensky.js
 node scripts/test-opensky.js
 ./scripts/package-opensky.ps1
-```
-
-测试入口先比较生成物和源码，再运行所有 `test/opensky-*.test.js`。运行时复用 Harness 的 React、会话、转写和电脑操作服务，以及其 Windows 发行版内置的 Koffi。仓库不分发这些第三方运行时文件。支持范围为 **Windows x64、DeepSeek Harness Desktop 0.3.0-rc.4**。宿主升级后请复核插件加载、会话事件、内置语音和键盘服务。
-
-打包脚本只收录明确列出的源码、运行文件、许可证和使用说明。输出在 `dist/`。解压后把 `opensky/` 放在稳定路径，按[安装说明](../plugins/opensky/README.md)加载。检查下载文件时，可用下面的命令比较摘要。摘要只用于文件完整性检查。
-
-```powershell
-$file = './dist/Opensky-Harness-0.3.0.zip'
+$file = './dist/Opensky-Harness-0.4.0.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'
 }
 ```
 
-## 代码入口
+构建脚本把 `plugins/opensky/src/` 打成自包含的 `client.js`。测试入口先核对生成物，再运行所有 `test/opensky-*.test.js`。打包脚本逐一校验文件和哈希值，只包含明确列出的文件。按[安装说明](../plugins/opensky/README.md)载入解压后包含清单的目录。升级前请完全退出桌面版。回退时可重新安装保存的上一版包，0.3.0 的指令会写入聊天。
 
-| 文件 | 责任 |
+## 架构
+
+| 模块 | 职责 |
 | --- | --- |
-| [index.mjs](../plugins/opensky/index.mjs) | 按消息标识收窄当前轮工具，阻止已过期插话调用工具。 |
-| [native.mjs](../plugins/opensky/native.mjs) | 专用 Windows 线程、固定全局热键、非激活置顶浮条、按键注销和窗口销毁。 |
-| [wake.mjs](../plugins/opensky/wake.mjs) 和 [src/wake.js](../plugins/opensky/src/wake.js) | 复用桌面版认证通道传输唤醒事件和固定状态。旧事件不在连接恢复后重放。 |
-| [src/panel.js](../plugins/opensky/src/panel.js) 和 [src/preferences.js](../plugins/opensky/src/preferences.js) | 注册输入栏、快捷键和系统设置页。磁盘只保存四个布尔偏好。 |
-| [src/recorder.js](../plugins/opensky/src/recorder.js) | 内存录音、停顿和静音判断、16 kHz 单声道 PCM WAV、设备释放。 |
-| [src/live.js](../plugins/opensky/src/live.js) | 会话和转写校验、听说并发、检测到用户开口时取消本机朗读、拦截疑似回声。 |
-| [vision.mjs](../plugins/opensky/vision.mjs) 和 [view-worker.mjs](../plugins/opensky/view-worker.mjs) | 检查会话模型、桌面指示器、确认状态和有效期。按图块检测变化，拒绝过期标注。 |
-| [capture.mjs](../plugins/opensky/capture.mjs) 和 [overlay.mjs](../plugins/opensky/overlay.mjs) | 本地确认、复核前台窗口身份、PrintWindow 单窗口取样和可穿透标注。 |
-| [src/view.js](../plugins/opensky/src/view.js) | 在内存中选择时间有序的 JPEG 关键帧，限制请求频率，处理模型返回的整数坐标。 |
-| [src/session.js](../plugins/opensky/src/session.js) 和 [src/turn.js](../plugins/opensky/src/turn.js) | 核对前台主会话、请求标识、轮次、待执行消息、回复结束和本机语音。 |
+| `index.mjs`、`wake.mjs` | 在桌面宿主内注册已鉴权的后台路由，持有交互状态、取消信号和原生确认。检测锁屏、关闭和超时。 |
+| `native.mjs`、`palette.mjs` | 独立工作线程处理全局键、原生编辑框、字幕、分页和无焦点确认框。只注册一个系统热键。 |
+| `engine.mjs`、`actions.mjs` | 对直接指令做本机匹配。打开应用前检查允许的名称、安装信息和拒绝策略。模型、屏幕文字、解说主题和历史不能触发执行。 |
+| `inference.mjs` | 直接使用默认模型和 LLM 服务流式推理，最多保留 6 轮文字。禁用工具。模型变更或上下文关闭时放弃迟到结果。 |
+| `vision.mjs`、`view-worker.mjs` | 校验活动任务、时限、窗口和帧序号，串行处理取帧与操作。只承认后台从模型回复提取的位置。 |
+| `capture.mjs`、`overlay.mjs`、`pointer.mjs` | 采样确认过的前台窗口，绘制临时高亮。点击前重新核对画面和窗口身份，向目标窗口投递一对鼠标消息。 |
+| `src/panel.js`、`src/wake.js` | 客户端注册设置和波形按钮。在没有挂载聊天界面时也能响应后台事件。 |
+| `src/session.js`、`src/recorder.js`、`src/live.js`、`src/turn.js` | 处理语音目录、录音、分句转写、回声过滤、口述停止和本机朗读。 |
+| `src/view.js` | 在内存保留近期关键帧，按时间选取至多 3 帧。用浏览器画布编码 JPEG。自动解说只处理变化帧。 |
 
-客户端修改应落在 `src/`。重新生成并一并提交 `client.js`。不要把开发用的个人 Harness 配置、录音、真实会话、桌面截图或登录信息放进测试样例。
+浮窗和输入栏按钮都不会访问聊天控制器。文字指令直接由宿主处理。渲染器通过 `/opensky/v4/wake` 接收事件并交付语音转写，`/opensky/v4/view` 只为已批准的活动任务传输画面。客户端重新连接时不重放开麦事件。关闭浮窗会清除短期文字上下文，图片可能通过 Harness 附件服务落盘。拒绝策略查询失败时停止本机操作。
 
-## 发布前验证
+## Rust 是否值得引入
 
-| 场景 | 通过条件 |
-| --- | --- |
-| 冷启动和停用 | 标准模式显示波形图标，原生语音按钮仍可用。停用插件并退出后，全局键和状态浮条释放。 |
-| 全局唤醒 | 切到不含敏感内容的空白窗口，按 Ctrl + Alt + J。Harness 回到前台，默认不会开麦。 |
-| 授权和转写 | 先检查本地或云端标识。更改转写方式后，旧录音不会改发给新服务。禁用电脑操作后无法发送。 |
-| 两轮与插话 | 用无副作用的示例连续下达两条指令，同一会话能接续。执行中插话只影响预期轮次，错轮时不会继续调用电脑操作。 |
-| 停止与失联 | 核验热键、浮条、面板和连按两次 Esc。停止后设备释放，迟到的转写不提交。检查断开服务、锁屏和睡眠。 |
-| 本机朗读 | 只选择本地中文语音。默认朗读结束后再收音。开启双工时验证重叠收音、打断、首音保留和疑似回声拦截。 |
-| 系统设置 | 波形图标进入设置，朗读关闭时双工不可选。换会话后不能自动开麦或单句直发。 |
-| 共享窗口 | 取消确认不取帧。确认后只取原窗口。重复画面不重复解说。模型、窗口或位置改变即停止，按全局键释放采集。 |
-| 屏幕标注 | 在不同 DPI 下检查标注位置和鼠标穿透，过期的回复不能在新画面上画框。共享轮次应拒绝全部工具。 |
+现阶段保留 JavaScript 插件和现有 Win32 工作线程。改写语言不能把分段识别变成实时语音通道，也不能改变默认模型支持的输入类型。全量改写仍要维护 DSH 加载入口、客户端和原生组件的版本匹配、签名和分发。
 
-实际录音、模型调用和电脑操作需要使用者明确同意。测试时关闭无关应用，不使用真实付款、删除操作或对外消息。停止接口按会话工作，已发生的操作无法撤销。提交和停止同时发生时要核对队列。
+在 Windows x64、Node.js 24.15.0 下，仅测量 `difference` 函数。输入为两张 1280 × 720 RGBA 合成图，一张全零，另一张上半部字节为 128。预热 40 次，随后 300 次比较的中位耗时约 0.47 毫秒，P95 约 0.61 毫秒。测量不含窗口取帧、跨线程传输、JPEG 编码、语音、网络或模型耗时。采样间隔约 400 毫秒。这不是 Rust 对照实验。
 
-报告问题时，请提供 Windows 和 Harness 版本、插件版本、模式、可匿名复现的步骤及预期结果。提交修复时附能复现问题的测试。安全问题按[安全说明](../SECURITY.md#opensky-native-plugin)处理，勿在公开讨论中粘贴私人日志。
+下一轮应先分段测量取帧、编码、转写、首字和首声延迟。如果瓶颈在 Windows 采集、颜色转换或音频缓冲，可单独评估使用 Rust 封装 [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/uwp/audio-video-camera/screen-capture) 和音频处理的成本。任何新依赖和原生组件需先做打包、授权及兼容性评估。
+
+## 验收顺序
+
+1. 运行离线测试。使用合成画面、音频和模型适配器，确认插件没有聊天读写、没有隐式模型回退、没有真实应用操作。用无会话的宿主加载服务和客户端，确认已启用插件的版本。
+2. 最小化主窗口，按 Ctrl + Alt + J，确认顶部出现浮窗且主窗口仍最小化。再次按快捷键关闭。确认聊天列表未新增任务。
+3. 试用「打开记事本」并取消。确认没有调用模型、启动程序或写入聊天。需要验证实际执行时，使用专门的空白测试应用并单独允许一次。
+4. 经使用者同意后才进行真实语音和模型测试。核对转写方式、草稿、连续对话、朗读打断和锁屏停止。单独记录转写和推理的成功率及延迟。
+5. 使用不含个人信息的窗口验证共享。测试拒绝、画面变化、切换应用、模型改变和过期标注。即使当次已授权，发生改变时也不应投递点击。
+
+[Skydive 的公开介绍](https://openai.com/index/meet-skydive/)描述了持续音视频理解。这里的关键帧和分句识别有时间间隙，模型思考期间不能靠说话打断。原生点击也不能保证应用接受。请区分隔离验证和真人实测。反馈问题时提供系统版本、插件版本、模式与匿名复现步骤，勿粘贴私人日志。

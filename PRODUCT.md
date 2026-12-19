@@ -244,18 +244,15 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 **From before 0.9.** If someone connected Ollama, MonstarX Studio or MiniCPM Live in 0.8, it keeps working. New connections to Ollama and Studio go through **Connect your own server**. MiniCPM Live can’t be chosen any more.
 
-**Native plugin for Harness.** The [Opensky plugin](plugins/opensky/README.md) adds a control to the current Harness session. Use a Standard session to speak or type a desktop request, steer a running turn, or stop it. The native plugin uses the user's active model and the optional Harness recognizer. Its toolbar button leaves the native microphone intact. It does not start a second client.
+**Native plugin for Harness.** The [Windows plugin](plugins/opensky/README.md) runs as a desktop background service. Ctrl+Alt+J opens a native palette and stops any active palette operation. A toolbar shortcut opens the same surface.
 
 | Rule | What must stay true |
 | --- | --- |
-| **PLUGIN-1** | Show where audio goes before capture. Only a user action can start recording. Single-shot speech goes to a draft unless the user opts into immediate sending for that conversation. |
-| **PLUGIN-2** | Use the same retained main session after waits. Never send a recording to a different recognizer, replace the regular draft, retry an uncertain submission or silently queue a steering instruction. |
-| **PLUGIN-3** | The host may narrow tools for a marked turn. All existing permission checks still apply. Stop interrupts the running turn and does not undo inputs. |
-| **PLUGIN-4** | The Windows hotkey opens the panel by default. A user can arm voice start for the current mounted conversation and recognizer. Background listening requires a working global stop key and an acknowledged desktop indicator. |
-| **PLUGIN-5** | Continuous mode sends completed utterances in the same session and correlates replies by request ID. Duplex is opt-in, requires echo cancellation and interrupts local playback on sustained speech. Stop and suspend release the microphone. |
-| **PLUGIN-6** | Require local window and model confirmation before any capture. Limit sharing to one foreground window for at most two minutes and eight submissions. Stop on detected focus, identity, or geometry changes. Deny all tools on visual turns. |
-| **PLUGIN-7** | Show change highlights locally. Draw model boxes only for the current sampled image. Overlays accept no input and expire automatically. |
-| **PLUGIN-8** | Put preferences in the Harness settings page. Store only local playback, duplex, background and change highlighting preferences on disk. Keep direct-send and hotkey microphone activation bound to the mounted conversation and recognizer. |
+| **PLUGIN-1** | Keep model calls, local actions and cancellation independent of chat sessions. Use the configured Harness default model for questions and visual explanations. |
+| **PLUGIN-2** | Keep single-shot speech editable by default. Identify the recognizer before capture. Local readback can overlap the next recording with explicit duplex consent. |
+| **PLUGIN-3** | Require separate confirmation for a single foreground window. Stop after two minutes or eight visual requests. Warn about image caching. |
+| **PLUGIN-4** | Require an explicit user request, a fresh native confirmation and a permission check for each allowlisted launch or targeted click. Never turn generated text into an instruction. |
+| **PLUGIN-5** | Only four ordinary preferences persist. Reset automatic microphone activation and direct processing on recognizer change or reload. |
 
 **DeepSeek Harness on Windows (standalone application).** Choose **Settings → Your AI → Switch → DeepSeek Harness** after setup. Opensky checks the installed desktop version and completes an SDK handshake before saving the selection. Only a real request can tell whether the account is signed in. Each task starts a new DeepSeek Flash session. Sign in inside Harness. No API key is required in Opensky.
 

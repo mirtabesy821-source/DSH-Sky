@@ -1,80 +1,87 @@
-// The Desktop shell forwards this relative URL to its authenticated host.
-// No open port, localhost address, microphone data or user text is needed.
+// The authenticated DSH desktop proxy carries only Opensky events.
+// Never reconnect by replaying a capture request after losing the renderer.
 function connectWake(onAction, browser = globalThis) {
   const allowed =
     browser.location?.protocol === "dsh-app:" &&
     browser.location.hostname === "app";
-  const listeners = new Set();
   const life = new AbortController();
-  let state = allowed ? "starting" : "unsupported";
-  let cursor = "";
-  let retry;
-  function publish(next) {
-    if (state === next) return;
-    state = next;
-    for (const listener of listeners) listener();
-  }
-  async function request(method, headers, timeout) {
-    const signal = AbortSignal.any([life.signal, AbortSignal.timeout(timeout)]);
-    const r = await browser.fetch("/opensky/v2/wake", {
+  let state = allowed ? "starting" : "unsupported",
+    cursor = "",
+    retry;
+  async function request(method, headers, timeout, body, external) {
+    const signal = AbortSignal.any([
+      life.signal,
+      AbortSignal.timeout(timeout),
+      ...(external ? [external] : []),
+    ]);
+    const response = await browser.fetch("/opensky/v4/wake", {
       method,
       headers,
+      body,
       signal,
       cache: "no-store",
       redirect: "error",
       credentials: "same-origin",
     });
-    if (!r.ok) throw Error("无法连接全局快捷键服务。");
-    const data = await r.json();
+    const data = await response.json();
     signal.throwIfAborted();
-    if (
-      typeof data.cursor !== "string" ||
-      !data.cursor ||
-      !["starting", "ready", "conflict", "unsupported"].includes(data.state)
-    )
-      throw Error("全局快捷键服务响应无效。");
+    if (!response.ok)
+      throw Error(data.message || "后台操作已结束或无法连接，请重新打开浮窗。");
+    if (!["starting", "ready", "conflict", "unsupported"].includes(data.state))
+      throw Error("后台服务响应无效。");
     return data;
   }
   async function poll() {
     try {
       while (!life.signal.aborted) {
         const data = await request("GET", { "x-opensky-since": cursor }, 11000);
+        if (typeof data.cursor !== "string" || !data.cursor)
+          throw Error("后台事件无效。");
         const changed = cursor !== "" && cursor !== data.cursor;
         cursor = data.cursor;
-        publish(data.state);
-        if (changed && ["stop", "suspend", "wake"].includes(data.action))
-          onAction(data.action);
-        if (["conflict", "unsupported"].includes(state)) return;
+        state = data.state;
+        if (changed && data.action !== "none") onAction(data);
+        if (state === "conflict" || state === "unsupported") return;
       }
     } catch {
       if (life.signal.aborted) return;
       cursor = "";
-      publish("offline");
-      onAction("suspend");
-      retry = setTimeout(poll, 5000);
+      state = "offline";
+      onAction({ action: "suspend" });
+      retry = setTimeout(poll, 3500);
     }
   }
   if (allowed) void poll();
   return {
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
     getSnapshot: () => state,
-    async status(value) {
+    async post(method, event = {}, opts = {}) {
       if (state !== "ready")
-        throw Error("浮条不可用，请回到 Harness 使用单次语音。");
-      try {
-        const data = await request("POST", { "x-opensky-state": value }, 3500);
-        if (data.state !== "ready") throw Error("浮条未就绪。");
-      } catch {
-        throw Error("无法确认桌面浮条状态，已停止连续对话。");
+        throw Error(
+          state === "conflict"
+            ? "Ctrl + Alt + J 已被占用。"
+            : "后台服务未就绪，请在 Windows 桌面版检查插件。",
+        );
+      const headers = { "x-opensky-method": method };
+      for (const key of ["id", "job", "voice", "quick", "state"]) {
+        const value = (key === "id" || key === "job" ? event : opts)[key];
+        if (value !== undefined) headers["x-opensky-" + key] = value;
       }
+      let body;
+      if (opts.data) {
+        headers["content-type"] = "application/json";
+        body = JSON.stringify(opts.data);
+      }
+      return request(
+        "POST",
+        headers,
+        method === "ask" ? 155000 : 5000,
+        body,
+        opts.signal,
+      );
     },
     dispose() {
       life.abort();
       clearTimeout(retry);
-      listeners.clear();
     },
   };
 }

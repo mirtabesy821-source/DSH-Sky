@@ -1,11 +1,12 @@
 import { Worker } from "node:worker_threads";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
-import { createVision, resolveViewModel } from "./vision.mjs";
+import { createVision } from "./vision.mjs";
+import { parseLaunch, launch, checkTarget } from "./actions.mjs";
+import { createEngine } from "./engine.mjs";
+import { infer, resolveModel } from "./inference.mjs";
 
 const states = new Set([
-  "idle",
   "listening",
   "transcribing",
   "working",
@@ -17,7 +18,7 @@ const states = new Set([
   "duplex",
   "sharingDuplex",
 ]);
-
+const voices = new Set(["off", "local", "cloud"]);
 export function isDesktop(p) {
   return (
     p.platform === "win32" &&
@@ -29,67 +30,209 @@ export function isDesktop(p) {
       .endsWith("\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js")
   );
 }
-
-// Reuse the desktop application's single-instance activation. This is reached
-// only from a registered native key. No renderer-supplied arguments or shell.
-function focusDesktop() {
-  const env = {};
-  for (const key of [
-    "SystemRoot",
-    "WINDIR",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "TEMP",
-    "TMP",
-    "ProgramData",
-    "SystemDrive",
-    "HOMEDRIVE",
-    "HOMEPATH",
-  ]) {
-    if (process.env[key]) env[key] = process.env[key];
+async function readRequest(req, limit) {
+  const bytes = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > limit) throw Error("操作数据过长。");
+    bytes.push(chunk);
   }
-  const child = spawn(process.execPath, [], {
-    cwd: win32.dirname(process.execPath),
-    env,
-    stdio: "ignore",
-    windowsHide: true,
-    shell: false,
-  });
-  child.on("error", () =>
-    console.warn("Opensky: could not bring Harness to the front."),
-  );
-  child.unref();
+  const value = JSON.parse(Buffer.concat(bytes).toString("utf8"));
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error("操作数据无效。");
+  return value;
+}
+function diagnostic(error) {
+  return error?.name === "AbortError"
+    ? "操作已停止。"
+    : typeof error?.message === "string" &&
+        /^[\u3400-\u9fff]/u.test(error.message)
+      ? error.message.slice(0, 160)
+      : "未完成操作，请检查 Harness 服务和默认模型。";
 }
 
-export function createWake(worker, focus = focusDesktop, vision) {
-  let state = worker ? "starting" : "unsupported";
-  let event = { cursor: randomUUID(), action: "none" };
-  let disposed = false;
-  let live = false;
-  let pending = null;
-  let lease;
+export function createWake(worker, engine, vision) {
+  let state = worker ? "starting" : "unsupported",
+    closed = false,
+    desk,
+    job,
+    pending,
+    approval,
+    lease;
   const polls = new Set();
-  function notify(action) {
-    event = { cursor: randomUUID(), action };
-    for (const finish of [...polls]) finish();
+  let expiry;
+  function touch() {
+    clearTimeout(expiry);
+    expiry = setTimeout(() => close(), 600000);
+    expiry.unref();
   }
-  function hide() {
-    vision?.status("idle");
-    clearTimeout(lease);
-    live = false;
+  let event = { cursor: randomUUID(), action: "none" };
+  function notify(action, data = {}) {
+    event = { cursor: randomUUID(), action, ...data };
+    for (const end of [...polls]) end();
+  }
+  function palette(value, text = "") {
+    if (!desk) return;
+    worker.postMessage({
+      type: "palette",
+      id: desk.id,
+      value,
+      voice: desk.voice,
+      text,
+    });
+  }
+  function idle() {
     pending?.(false);
+    vision.status("idle");
     if (state === "ready")
       worker.postMessage({ type: "status", value: "idle" });
   }
-  function fail(reason = "unsupported") {
-    if (disposed || state === "conflict" || state === "unsupported") return;
-    hide();
+  function end() {
+    const old = job;
+    job = null;
+    old?.ctl.abort();
+    approval?.(false);
+    idle();
+    clearTimeout(lease);
+  }
+  function close(action = "stop") {
+    clearTimeout(expiry);
+    end();
+    palette("close");
+    desk = null;
+    engine.clear();
+    notify(action);
+  }
+  function fail(reason) {
+    if (closed) return;
+    close("suspend");
     state = reason === "conflict" ? "conflict" : "unsupported";
     notify("suspend");
   }
-  function onMessage(msg) {
-    if (disposed) return;
+  function open(quick) {
+    if (state !== "ready") return false;
+    if (desk) close();
+    touch();
+    desk = { id: randomUUID(), voice: "off" };
+    palette("open");
+    notify("open", { id: desk.id, quick });
+    return true;
+  }
+  function renew() {
+    clearTimeout(lease);
+    if (job?.mode !== "send" && job)
+      lease = setTimeout(() => close("suspend"), 18000);
+  }
+  function status(task, value) {
+    if (task !== job || !states.has(value) || pending)
+      return Promise.reject(Error("桌面状态已失效。"));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => fail(), 2500);
+      pending = (ok, label) => {
+        if (ok && value !== label) return;
+        clearTimeout(timer);
+        pending = null;
+        if (!ok || job !== task) return reject(Error("未能确认状态浮条。"));
+        vision.status(value);
+        resolve();
+      };
+      worker.postMessage({ type: "status", value });
+    });
+  }
+  function confirm(task, prompt) {
+    if (job !== task || approval || !prompt || prompt.length > 90)
+      return Promise.resolve(false);
+    return new Promise((resolve) => {
+      // Only a click in the worker can complete a confirmation. The web route
+      // never accepts an approval, a program path or a click coordinate.
+      const timer = setTimeout(() => {
+        if (task === job) close();
+      }, 20000);
+      approval = (ok) => {
+        clearTimeout(timer);
+        approval = null;
+        resolve(ok && job === task);
+      };
+      palette("confirm", prompt);
+    });
+  }
+  function done(task, kind, text) {
+    if (job !== task) return;
+    end();
+    if (!text) {
+      close();
+      return;
+    }
+    touch();
+    palette(kind, String(text).slice(0, 4000).toWellFormed());
+  }
+  async function ask(task, { text, frames, seq, token }) {
+    const screen = task.visual ? vision.context(token, task.id) : null;
+    if (task.visual && !screen) throw Error("本次窗口共享已经结束。");
+    if (task.busy || job !== task) throw Error("请等待当前操作完成。");
+    if (task.visual && ++task.count > 8) throw Error("本次共享已达 8 轮。");
+    task.busy = true;
+    let preview = "",
+      last = 0;
+    try {
+      const answer = await engine.ask({
+        text,
+        frames,
+        seq,
+        screen,
+        auto: task.mode === "share",
+        signal: task.ctl.signal,
+        confirm: (prompt) => confirm(task, prompt),
+        onText: (delta) => {
+          if (task !== job) return;
+          preview += delta;
+          if (Date.now() - last > 160) {
+            last = Date.now();
+            palette("caption", preview.split("[[")[0].slice(-120));
+          }
+        },
+      });
+      task.ctl.signal.throwIfAborted();
+      task.last = answer
+        .split("[[box:")[0]
+        .trim()
+        .slice(0, 4000)
+        .toWellFormed();
+      if (task.mode !== "send") palette("caption", task.last);
+      return answer;
+    } finally {
+      task.busy = false;
+    }
+  }
+  function begin(mode, text) {
+    if (job || !desk) return;
+    touch();
+    const task = (job = {
+      id: randomUUID(),
+      ctl: new AbortController(),
+      mode,
+      visual: mode === "share" || mode === "chat",
+      count: 0,
+    });
+    renew();
+    if (mode === "send") {
+      void status(task, "working")
+        .then(() => ask(task, { text }))
+        .then(
+          (answer) => done(task, "reply", answer),
+          (error) => done(task, "error", diagnostic(error)),
+        );
+    } else {
+      notify(mode, {
+        id: desk.id,
+        job: task.id,
+        topic: mode === "share" ? text : undefined,
+      });
+    }
+  }
+  function receive(msg) {
+    if (closed) return;
     if (msg.type === "unavailable") return fail(msg.reason);
     if (msg.type === "ready" && state === "starting") {
       state = "ready";
@@ -98,140 +241,180 @@ export function createWake(worker, focus = focusDesktop, vision) {
     }
     if (state !== "ready") return;
     if (msg.type === "shown") return pending?.(true, msg.value);
-    if (msg.type === "suspend") {
-      hide();
-      notify("suspend");
-    } else if (msg.type === "wake") {
-      if (live) {
-        hide();
-        notify("stop");
-      } else {
-        notify("wake");
-        focus();
-      }
-    }
+    if (msg.type === "suspend") return close("suspend");
+    if (msg.type === "wake") return desk ? close() : open(true);
+    if (msg.type !== "action" || !desk || msg.id !== desk.id) return;
+    const action = msg.action;
+    if (action === "close" || action === "stop") return close();
+    if (action === "approve" || action === "decline")
+      return approval?.(action === "approve");
+    if (job || !["send", "mic", "live", "share", "chat"].includes(action))
+      return;
+    if (["mic", "live", "chat"].includes(action) && desk.voice === "off")
+      return palette("error", "请检查系统设置中的语音输入。");
+    begin(action, msg.text);
   }
-  worker?.on("message", onMessage);
+  worker?.on("message", receive);
   worker?.once("error", () => fail());
   worker?.once("exit", () => fail());
-  function renew() {
-    clearTimeout(lease);
-    if (live)
-      lease = setTimeout(() => {
-        hide();
-        notify("suspend");
-      }, 18000);
-  }
-  // Only a fixed display state travels from the page to the worker. Wait for
-  // confirmation that the indicator is visible before starting a microphone.
-  function show(value) {
-    if (value === "idle") {
-      hide();
-      return true;
-    }
-    if (pending) return false;
-    live = true;
-    renew();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => fail(), 2400);
-      pending = (ok, shown) => {
-        if (ok && shown !== value) return;
-        clearTimeout(timer);
-        pending = null;
-        if (ok) vision?.status(value);
-        resolve(ok);
-      };
-      worker.postMessage({ type: "status", value });
-    });
-  }
+
   const route = {
     kind: "exact",
-    path: "/opensky/v2/wake",
+    path: "/opensky/v4/wake",
     auth: "required",
     async handler(req, res, peer) {
-      function reply(code) {
+      function reply(code, data = {}) {
         if (res.destroyed || res.writableEnded) return;
         res.writeHead(code, {
           "content-type": "application/json",
           "cache-control": "no-store",
         });
-        res.end(JSON.stringify({ ...event, state }));
+        res.end(JSON.stringify({ state, ...data }));
       }
       if (peer?.principal?.kind !== "owner" || peer.signal.aborted)
         return reply(403);
-      if (disposed) return reply(503);
-      if (req.method === "POST") {
-        const value = req.headers["x-opensky-state"];
-        if (!states.has(value)) return reply(400);
-        if (state !== "ready") return reply(503);
-        return reply((await show(value)) ? 200 : 503);
+      if (closed) return reply(503);
+      if (req.method === "GET") {
+        const since = req.headers["x-opensky-since"] ?? "";
+        if (typeof since !== "string" || since.length > 40) return reply(400);
+        // A freshly connected renderer can never replay a microphone start.
+        if (!since || since !== event.cursor)
+          return reply(
+            200,
+            since ? event : { cursor: event.cursor, action: "none" },
+          );
+        if (polls.size >= 3) return reply(429);
+        renew();
+        const finish = () => {
+          clearTimeout(timer);
+          polls.delete(finish);
+          res.off("close", finish);
+          peer.signal.removeEventListener("abort", finish);
+          reply(closed || peer.signal.aborted ? 503 : 200, event);
+        };
+        const timer = setTimeout(finish, 5000);
+        polls.add(finish);
+        res.once("close", finish);
+        peer.signal.addEventListener("abort", finish, { once: true });
+        return;
       }
-      if (req.method !== "GET") return reply(405);
-      const since = req.headers["x-opensky-since"];
-      if (typeof since !== "string" || since.length > 40) return reply(400);
-      if (since !== event.cursor) return reply(200);
-      if (polls.size >= 3) return reply(429);
-      renew();
-      const end = () => {
-        clearTimeout(timer);
-        polls.delete(end);
-        res.off("close", end);
-        peer.signal.removeEventListener("abort", end);
-        reply(disposed || peer.signal.aborted ? 503 : 200);
-      };
-      const timer = setTimeout(end, 6000);
-      polls.add(end);
-      res.once("close", end);
-      peer.signal.addEventListener("abort", end, { once: true });
+      if (req.method !== "POST") return reply(405);
+      if (state !== "ready") return reply(503);
+      const method = req.headers["x-opensky-method"];
+      if (method === "open") {
+        if (job) return reply(409);
+        open(false);
+        return reply(200);
+      }
+      if (!desk || req.headers["x-opensky-id"] !== desk.id) return reply(409);
+      if (method === "ready") {
+        const voice = req.headers["x-opensky-voice"];
+        if (!voices.has(voice)) return reply(400);
+        desk.voice = voice;
+        if (!job) palette("ready");
+        if (
+          !job &&
+          event.action === "open" &&
+          event.quick &&
+          voice !== "off" &&
+          req.headers["x-opensky-quick"] === "1"
+        )
+          begin("live");
+        return reply(200);
+      }
+      const task = job;
+      if (
+        !task ||
+        task.mode === "send" ||
+        req.headers["x-opensky-job"] !== task.id
+      )
+        return reply(409);
+      try {
+        if (method === "status") {
+          const value = req.headers["x-opensky-state"];
+          if (!states.has(value)) return reply(400);
+          await status(task, value);
+          return reply(200);
+        }
+        if (method === "stop") {
+          close();
+          return reply(200);
+        }
+        if (!["finish", "ask"].includes(method)) return reply(400);
+        const obj = await readRequest(
+          req,
+          task.visual && method === "ask" ? 13 * 1024 * 1024 : 24000,
+        );
+        if (task !== job || peer.signal.aborted) return reply(409);
+        if (method === "finish") {
+          if (
+            !["draft", "error", "reply"].includes(obj.kind) ||
+            (obj.text !== undefined &&
+              (typeof obj.text !== "string" ||
+                !obj.text.isWellFormed() ||
+                obj.text.includes("\0"))) ||
+            (obj.kind === "draft" &&
+              (!obj.text?.trim() || obj.text.length > 2000))
+          )
+            return reply(400);
+          done(task, obj.kind, obj.text || task.last);
+          return reply(200);
+        }
+        const answer = await ask(task, obj);
+        return reply(200, { answer });
+      } catch (error) {
+        return reply(422, { message: diagnostic(error) });
+      }
     },
   };
   return {
     route,
+    active: (id) => job?.id === id && job.visual,
     dispose() {
-      if (disposed) return;
-      disposed = true;
-      hide();
-      notify("suspend");
-      worker?.off("message", onMessage);
+      if (closed) return;
+      closed = true;
+      close("suspend");
+      worker?.off("message", receive);
       worker?.postMessage({ type: "dispose" });
     },
   };
 }
-
 export function installWake(ctx) {
   if (!isDesktop(process)) return;
   ctx.inject(["webServer"], (scope) => {
     scope.effect(() => {
-      let worker;
-      try {
-        worker = new Worker(new URL("./native.mjs", import.meta.url), {
-          workerData: { anchor: process.argv[1] },
-          env: {
-            SystemRoot: process.env.SystemRoot,
-            WINDIR: process.env.WINDIR,
-          },
-        });
-      } catch {
-        console.warn("Opensky: native keyboard worker unavailable.");
-      }
-      const vision = createVision((id) => resolveViewModel(scope, id));
-      const wake = createWake(worker, focusDesktop, vision);
-      let unregister, unregisterView;
-      try {
-        unregister = scope.webServer.register(wake.route);
-        unregisterView = scope.webServer.register(vision.route);
-      } catch (error) {
-        unregister?.();
-        vision.dispose();
+      const worker = new Worker(new URL("./native.mjs", import.meta.url), {
+        workerData: { anchor: process.argv[1] },
+        env: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
+      });
+      const engine = createEngine(scope, {
+        resolveModel,
+        parseLaunch,
+        launch,
+        infer,
+      });
+      const vision = createVision(
+        () => resolveModel(scope),
+        undefined,
+        (id) => wake.active(id),
+        (app) => checkTarget(scope, app),
+        () => scope.get("agentDefaultModel")?.currentSelection(),
+      );
+      const wake = createWake(worker, engine, vision);
+      const unregister = [];
+      function dispose() {
+        for (const fn of unregister) fn();
         wake.dispose();
+        vision.dispose();
+      }
+      try {
+        unregister.push(scope.webServer.register(wake.route));
+        unregister.push(scope.webServer.register(vision.route));
+      } catch (error) {
+        dispose();
         throw error;
       }
-      return () => {
-        unregister();
-        unregisterView();
-        vision.dispose();
-        wake.dispose();
-      };
-    }, "Opensky Windows shortcut and recording status");
+      return dispose;
+    }, "Opensky desktop background controller");
   });
 }

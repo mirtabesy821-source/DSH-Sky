@@ -11,7 +11,8 @@ function desktop(t, overrides = {}) {
   const events = [];
   const calls = [];
   const messages = [];
-  const bar = { visible: false, dpi: -2, drawn: [] };
+  const bar = { visible: false, dpi: -2, drawn: [], windows: new Map() };
+  let uid = 6;
   port.postMessage = (event) => events.push(event);
   port.close = () => calls.push("close");
   const windows = {
@@ -20,9 +21,11 @@ function desktop(t, overrides = {}) {
       return 1;
     },
     UnregisterHotKey: () => calls.push("unregister"),
-    CreateWindowExW(style) {
-      bar.style = style;
-      return 7;
+    CreateWindowExW(style, kind, text) {
+      const id = ++uid;
+      if (id === 7) bar.style = style;
+      else bar.windows.set(id, { kind, text, style });
+      return id;
     },
     GetDpiForWindow: () => 96,
     SetThreadDpiAwarenessContext(value) {
@@ -62,17 +65,31 @@ function desktop(t, overrides = {}) {
       return 1;
     },
     SetWindowTextW(hwnd, text) {
-      bar.text = text;
+      if (hwnd === 7) bar.text = text;
+      else bar.windows.get(hwnd).text = text;
       return 1;
     },
+    SendMessageW: () => 1,
+    SetCue: () => 1,
+    GetWindowTextW(hwnd, buffer) {
+      return buffer.write(bar.windows.get(hwnd).text, "utf16le") / 2;
+    },
     SetWindowPos(hwnd, after, x, y, width, height, flags) {
-      Object.assign(bar, { x, y, width, height, flags, visible: true });
+      Object.assign(hwnd === 7 ? bar : bar.windows.get(hwnd), {
+        x,
+        y,
+        width,
+        height,
+        flags,
+        visible: true,
+      });
       return 1;
     },
     ShowWindow() {
       bar.visible = false;
     },
-    IsWindowVisible: () => Number(bar.visible),
+    IsWindowVisible: (hwnd) =>
+      Number(hwnd === 7 ? bar.visible : bar.windows.get(hwnd)?.visible),
     WTSRegisterSessionNotification(hwnd, flags) {
       bar.monitoring = hwnd === 7 && flags === 0;
       return 1;
@@ -81,7 +98,8 @@ function desktop(t, overrides = {}) {
       bar.monitoring = false;
       return 1;
     },
-    DestroyWindow: () => calls.push("destroy"),
+    DestroyWindow: (hwnd) =>
+      hwnd === 7 ? calls.push("destroy") : bar.windows.delete(hwnd),
     PeekMessageW(msg) {
       if (!messages.length) return 0;
       const [type, id = 0, hwnd = 0, chord = 0x4a0003] = messages.shift();
@@ -305,4 +323,41 @@ test("a worker refuses an untrusted Host anchor before loading native code", asy
   const [code] = await once(worker, "exit");
   assert.equal(code, 0);
   assert.deepEqual(events, [{ type: "unavailable", reason: "unsupported" }]);
+});
+
+test("the hotkey toggles just the native palette, and captions share the single live status layer", (t) => {
+  const { events, bar, post, deliver } = desktop(t);
+  const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
+  const palette = (value, text) =>
+    post({ type: "palette", value, text, id, voice: "local" });
+  palette("open");
+  assert.equal(bar.windows.size, 2);
+  assert.equal(bar.visible, false);
+  deliver([0x312, 1]);
+  assert.deepEqual(events.at(-1), { type: "action", action: "close", id });
+  palette("open");
+  post({ type: "status", value: "listening" });
+  assert.equal(bar.windows.size, 0);
+  const short = bar.height;
+  palette("caption", "这是一个简短答复");
+  assert.ok(bar.height > short);
+  assert.ok(bar.drawn.includes("这是一个简短答复"));
+  assert.ok(!bar.text.includes("简短"));
+  assert.equal(bar.windows.size, 0);
+  palette("confirm", "仅打开测试应用？");
+  assert.equal(bar.height, short);
+  assert.equal(bar.windows.size, 1);
+  deliver([0x201, 0, 7]);
+  assert.deepEqual(events.at(-1), { type: "action", action: "close", id });
+  post({ type: "status", value: "idle" });
+  palette("reply", "已取消");
+  assert.equal(bar.windows.size, 0);
+  palette("open");
+  assert.equal(bar.windows.size, 2);
+  deliver([0x2b1, 7, 7]);
+  assert.equal(bar.windows.size, 0);
+  assert.deepEqual(events.at(-1), { type: "suspend" });
+  palette("reply", "已经过期");
+  assert.equal(bar.windows.size, 0);
+  post({ type: "dispose" });
 });
