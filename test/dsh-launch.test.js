@@ -35,7 +35,8 @@ test("upgrading the connector keeps old paths and prefers an explicit DSH-Sky pa
     { DSH_SKY_EXE: desktop, OPENSKY_DSH_EXE: "invalid" },
   ]) {
     assert.equal(
-      resolveHarness({ platform: "win32", env, exists: installed(root) }).command,
+      resolveHarness({ platform: "win32", env, exists: installed(root) })
+        .command,
       desktop,
     );
   }
