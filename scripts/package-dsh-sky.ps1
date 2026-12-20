@@ -31,7 +31,7 @@ $files = @(
   'THIRD-PARTY.txt', 'src/control-voice.js',
   'dialogue.mjs', 'src/unified.js', 'src/unified-audio.js',
   'palette.mjs', 'actions.mjs', 'engine.mjs', 'inference.mjs', 'pointer.mjs',
-  'index.mjs', 'native.mjs', 'status.mjs', 'package.json', 'wake.mjs', 'voice-consent.mjs', 'app-grants.mjs',
+  'index.mjs', 'native.mjs', 'directwrite.mjs', 'status.mjs', 'package.json', 'wake.mjs', 'voice-consent.mjs', 'app-grants.mjs',
   'capture.mjs', 'overlay.mjs', 'vision.mjs', 'view-worker.mjs', 'src/view.js',
   'media.rs', 'media.wasm', 'src/media.js', 'src/realtime.js',
   'src/stream-speech.js', 'src/stream-audio.js',

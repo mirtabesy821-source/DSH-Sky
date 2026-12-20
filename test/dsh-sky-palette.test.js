@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const {
   createPalette,
+  statusImage,
   withCaption,
 } = require("../plugins/dsh-sky/palette.mjs");
 
@@ -11,7 +12,7 @@ function harness(overrides = {}) {
   const actions = [];
   const labels = [];
   const drawn = [];
-  let em = 0;
+  const centers = new Map();
   let handle = 20;
   const win = {
     CreateWindowExW(style, kind, text, flags) {
@@ -57,31 +58,36 @@ function harness(overrides = {}) {
     },
     DispatchMessageW: () => 1,
     CreateCompatibleDC: () => 2,
-    CreateFontW(height) {
-      em = -height;
-      return 3;
-    },
-    GetTextExtentPoint32W(dc, text, count, size) {
-      size[0] = Math.round(
-        Array.from(text).reduce(
-          (n, c) => n + (c.codePointAt(0) < 128 ? 0.5 : 1) * em,
-          0,
-        ),
-      );
-      size[1] = em;
-      return 1;
+    CreateFontW: () => 3,
+    text: {
+      measure(text, size, bold, spacing, scale) {
+        let width = 0;
+        for (const c of text) {
+          if (/\p{Mark}/u.test(c)) continue;
+          const advance = /^\s$/.test(c)
+            ? 0.3
+            : /^[a-z0-9A-VX-Z]$/.test(c)
+              ? 0.55
+              : 1;
+          width += advance * size + spacing;
+        }
+        return width * scale;
+      },
+      draw({ width, pixels }, items, scale) {
+        for (const { text: label, rect, size, bold, spacing, color } of items) {
+          labels.push(label);
+          drawn.push({ label, rect: [...rect], size, bold, spacing, scale });
+          const [l, t, r, b] = rect;
+          // A single opaque glyph sample per label lets us check contrast
+          // against the real background without depending on Windows fonts.
+          const index = ((t + b) >> 1) * width + ((l + r) >> 1);
+          centers.set(label, index);
+          pixels[index] = 0xff000000 | color;
+        }
+      },
     },
     CreateBitmap: () => 4,
     SelectObject: () => 5,
-    SetBkMode: () => 1,
-    SetTextColor: () => 0,
-    DrawTextW(dc, label, count, rect, flags) {
-      labels.push(label);
-      drawn.push({ label, rect: [...rect] });
-      assert.ok(flags & 0x800);
-      return 1;
-    },
-    GetDIBits: (dc, bitmap, start, rows) => rows,
     DeleteDC: () => 1,
     DeleteObject: () => 1,
     UpdateLayeredWindow: () => 1,
@@ -110,6 +116,7 @@ function harness(overrides = {}) {
     actions,
     labels,
     drawn,
+    centers,
     win,
     windows,
     update,
@@ -117,6 +124,47 @@ function harness(overrides = {}) {
     click,
   };
 }
+
+test("the listening capsule and its hint use the same fractional scale for drawing and measurement", () => {
+  for (const scale of [1, 1.25, 1.5, 2]) {
+    const labels = [];
+    const measures = [];
+    const { win } = harness({
+      text: {
+        measure(text, size, bold, spacing, dpi) {
+          measures.push([text, size, bold, spacing, dpi]);
+          return text.length * (size + spacing) * dpi;
+        },
+        draw(image, items, dpi) {
+          assert.equal(dpi, scale);
+          labels.push(...items);
+        },
+      },
+    });
+    const pill = statusImage(win, scale, "正在听", true, false);
+    const image = withCaption(win, scale, pill, "没有听清 · 请再说一次");
+    assert.deepEqual(
+      labels.map((l) => l.text),
+      ["正在听", "没有听清 · 请再说一次"],
+    );
+    assert.equal(pill.width, Math.round(164 * scale));
+    assert.ok(image.width > pill.width);
+    for (const { text, rect, size, bold, spacing } of labels) {
+      assert.ok(size >= 15 && spacing >= 0.5);
+      assert.ok(
+        measures.some(
+          (m) =>
+            m[0] === text &&
+            m[1] === size &&
+            m[2] === bold &&
+            m[3] === spacing &&
+            m[4] === scale,
+        ),
+      );
+      assert.ok(rect[2] - rect[0] >= text.length * (size + spacing) * scale);
+    }
+  }
+});
 
 test("a compact one-line answer expands up to six rows and all 4000 characters can be read without executing input", () => {
   const h = harness();
@@ -403,6 +451,31 @@ const firstUse = {
   voice: "cloud",
   text: "开启连续收音？",
 };
+test("readable button and disclosure labels fit their physical rectangles on all palette surfaces", () => {
+  for (const dpi of [96, 120, 144, 192]) {
+    const h = harness({ GetDpiForWindow: () => dpi });
+    h.update("open", { mode: "standby" });
+    h.update("open", { mode: "loading" });
+    h.update("ready", { mode: "realtime", voice: "cloud" });
+    h.update("open", { mode: "control", voice: "cloud" });
+    h.update("error", { text: "上一步无法完成。".repeat(70) });
+    h.update("confirm", firstUse);
+    h.update("confirm", { ...firstUse, voice: "local" });
+    h.update("confirm", {
+      text: "授权「应用」？",
+      appGrant: true,
+      offerVisual: true,
+    });
+    for (const { label, rect, scale, size, bold, spacing } of h.drawn) {
+      if (["▶", "×"].includes(label)) continue;
+      assert.ok(size >= 14, label);
+      const measured = h.win.text.measure(label, size, bold, spacing, scale);
+      assert.ok(measured <= rect[2] - rect[0], label + " at " + dpi + " DPI");
+      assert.ok(size * scale <= rect[3] - rect[1]);
+    }
+    h.panel.dispose();
+  }
+});
 test("first use shows one fixed native disclosure and requires a distinct, matching click", () => {
   for (const dpi of [96, 120, 144, 192])
     for (const voice of ["local", "cloud"]) {
@@ -643,6 +716,43 @@ test("each new control confirmation fits a 90-character prompt and requires a fr
   assert.equal(h.actions.length, 3);
 });
 
+test("permission cards wrap by width, preserving graphemes, executable names and every character before approval", () => {
+  for (const dpi of [96, 120, 144, 192, 288]) {
+    const h = harness({ GetDpiForWindow: () => dpi });
+    h.update("open");
+    const text = (
+      "允".repeat(22) + "e\u0301 chrome.exe 在 GitHub 中搜索示例。"
+    ).padEnd(165, "询");
+    h.drawn.length = 0;
+    h.update("confirm", {
+      text,
+      appGrant: true,
+      rememberApp: true,
+      offerVisual: true,
+      approvalId: firstUse.approvalId,
+    });
+    const rows = h.drawn.slice(2, -3);
+    assert.equal(rows.map((item) => item.label).join(""), text);
+    for (const part of ["e\u0301", "chrome.exe", "GitHub"])
+      assert.ok(
+        rows.some((item) => item.label.includes(part)),
+        part,
+      );
+    for (const item of rows) {
+      const { label, rect, scale, size, bold, spacing } = item;
+      assert.ok(
+        h.win.text.measure(label, size, bold, spacing, scale) <=
+          rect[2] - rect[0],
+      );
+    }
+    const [l, t, r, b] = h.drawn.find(
+      (item) => item.label === "记住 · 仅控件",
+    ).rect;
+    assert.ok(t > rows.at(-1).rect[3]);
+    h.click((l + r) >> 1, (t + b) >> 1);
+    assert.equal(h.actions.at(-1).action, "approve");
+  }
+});
 test("a confirmation with clipped, multiline or directional text is refused before display", () => {
   for (const text of ["", "请确认".repeat(31), "应用\n确定", "app\u202e危险"]) {
     const { update, actions, windows } = harness();
@@ -754,21 +864,7 @@ test("white permission cards keep disclosure text and each decision legible", ()
     { text: "授权「示例」本次使用？", appGrant: true, offerVisual: true },
   ]) {
     let layer, stride;
-    const centers = new Map();
     const h = harness({
-      // One opaque glyph sample per label also catches white-on-white text.
-      GetDIBits(dc, bitmap, start, rows, mask, header) {
-        const width = header.readInt32LE(4);
-        for (const {
-          label,
-          rect: [l, t, r, b],
-        } of h.drawn) {
-          const index = ((t + b) >> 1) * width + ((l + r) >> 1);
-          centers.set(label, index);
-          mask[4 * index] = 255;
-        }
-        return rows;
-      },
       CreateBitmap(width, height, planes, depth, pixels) {
         if (pixels instanceof Uint32Array) {
           layer = pixels;
@@ -784,7 +880,7 @@ test("white permission cards keep disclosure text and each decision legible", ()
     assert.equal(layer[4 * stride + 90], white);
     assert.ok(layer.includes(0xff3063ee));
     function check(label, fg, bg) {
-      const index = centers.get(label);
+      const index = h.centers.get(label);
       assert.equal(layer[index], fg, label);
       assert.equal(layer[index + 3], bg, label);
     }

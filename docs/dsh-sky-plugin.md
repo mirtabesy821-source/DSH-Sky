@@ -1,4 +1,4 @@
-# 开发与验证 DSH-Sky 0.11.0-beta.1
+# 开发与验证 DSH-Sky 0.11.0-beta.2
 
 Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
@@ -11,7 +11,7 @@ Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保
 node scripts/build-dsh-sky.js
 node scripts/test-dsh-sky.js
 ./scripts/package-dsh-sky.ps1
-$file = './dist/DSH-Sky-Harness-0.11.0-beta.1.zip'
+$file = './dist/DSH-Sky-Harness-0.11.0-beta.2.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'
@@ -20,12 +20,32 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 
 原生后台输出到 `plugins/dsh-sky/dsh-sky.exe`。客户端脚本将 `src/` 和 `media.wasm` 打成自包含的 `client.js`。测试入口核对客户端，再运行 `test/dsh-sky-*.test.js`。按[安装说明](../plugins/dsh-sky/README.md)载入解压后包含清单和原生后台的目录。升级前完全退出桌面版并保留旧包，回退时卸载当前插件后重新安装旧包。
 
+### 浮窗文字检查
+
+在 Windows x64 上，用桌面版自带的 Node 运行时检查实际字形。下面的命令只绘制离屏位图，不注册快捷键、开麦或调用模型。请按实际安装位置修改路径。
+
+```powershell
+$harness = 'D:\DeepSeek Harness\DeepSeek Harness.exe'
+$old = $env:ELECTRON_RUN_AS_NODE
+try {
+  $env:ELECTRON_RUN_AS_NODE = '1'
+  $script = (Resolve-Path -LiteralPath './scripts/smoke-dsh-sky-text.mjs').Path
+  $run = Start-Process -FilePath $harness -ArgumentList ('"' + $script + '"') -Wait -PassThru -WindowStyle Hidden
+  if ($run.ExitCode -ne 0) { throw 'Offscreen rendering check failed' }
+} finally {
+  $env:ELECTRON_RUN_AS_NODE = $old
+}
+```
+
+检查覆盖 100%、125%、150%、200% 缩放下的中英文状态栏、字幕边缘、垂直居中与字距。编辑框保留 Windows 原生光标、选区和中文输入法，需在「文字问答」中另行核对。
+
 ## 架构
 
 | 模块 | 职责 |
 | --- | --- |
 | `index.mjs`、`wake.mjs` | 在桌面宿主内注册已鉴权的后台路由，持有交互状态、取消信号和原生确认。检测锁屏、关闭和超时。 |
 | `native.mjs`、`palette.mjs`、`status.mjs` | 独立工作线程处理全局热键、单行入口、语音状态栏、音量动画、白色待机栏、字幕、分页和白色授权与操作确认卡。 |
+| `directwrite.mjs` | 通过 Windows DirectWrite 统一测量与排版，使用 Direct2D 生成灰度字形，在透明浮窗中合成。只复用字体格式，不缓存文字内容。 |
 | `voice-consent.mjs` | 在当前桌面配置目录中校验、写入和撤销连续收音授权。 |
 | `app-grants.mjs` | 用规范路径和程序文件内容计算指纹，管理当前桌面配置中的普通应用授权。 |
 | `engine.mjs`、`actions.mjs` | 普通问答中匹配显式启动指令，核验安装信息和应用授权。启动和电脑操作均遵守 Harness 拒绝策略。 |

@@ -2,6 +2,7 @@ import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { labels, captureStates } from "./status.mjs";
 import { windowsLibraries } from "./capture.mjs";
+import { createTextRenderer } from "./directwrite.mjs";
 import { bindOverlay, drawLayer } from "./overlay.mjs";
 import {
   createPalette,
@@ -22,7 +23,7 @@ export function bindWindows(anchor) {
   const user = koffi.load(path.join(systemDirectory, "user32.dll"));
   const gdi = koffi.load(path.join(systemDirectory, "gdi32.dll"));
   const sessions = koffi.load(path.join(systemDirectory, "wtsapi32.dll"));
-  return {
+  const win = {
     ...bindOverlay(anchor),
     WTSRegisterSessionNotification: sessions.func(
       "int __stdcall WTSRegisterSessionNotification(uintptr_t, uint32_t)",
@@ -54,20 +55,9 @@ export function bindWindows(anchor) {
     CreateFontW: gdi.func(
       "uintptr_t __stdcall CreateFontW(int,int,int,int,int,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,str16)",
     ),
-    SetTextColor: gdi.func(
-      "uint32_t __stdcall SetTextColor(uintptr_t,uint32_t)",
-    ),
-    SetBkMode: gdi.func("int __stdcall SetBkMode(uintptr_t,int)"),
-    GetTextExtentPoint32W: gdi.func(
-      "int __stdcall GetTextExtentPoint32W(uintptr_t,str16,int,_Out_ void *)",
-    ),
-    DrawTextW: user.func(
-      "int __stdcall DrawTextW(uintptr_t,str16,int,const void *,uint32_t)",
-    ),
-    GetDIBits: gdi.func(
-      "int __stdcall GetDIBits(uintptr_t,uintptr_t,uint32_t,uint32_t,_Out_ void *,_Inout_ void *,uint32_t)",
-    ),
   };
+  win.text = createTextRenderer(koffi, systemDirectory, win);
+  return win;
 }
 
 // The center bar responds first. Neighbors follow the same measured signal
@@ -189,6 +179,10 @@ export function startNative(port, win) {
       registered && (() => win.UnregisterHotKey(null, hotkey)),
       monitoring && (() => win.WTSUnRegisterSessionNotification(hwnd)),
       hwnd && (() => win.DestroyWindow(hwnd)),
+      () => {
+        win.text.dispose();
+        return true;
+      },
       previousDpi && (() => win.SetThreadDpiAwarenessContext(previousDpi)),
     ]) {
       try {

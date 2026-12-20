@@ -244,7 +244,7 @@ Opensky doesn’t have an AI of its own. You choose one, and you can change it w
 
 **From before 0.9.** If someone connected Ollama, MonstarX Studio or MiniCPM Live in 0.8, it keeps working. New connections to Ollama and Studio go through **Connect your own server**. MiniCPM Live can’t be chosen any more.
 
-**DSH-Sky plugin for Harness (0.11.0-beta.1).** The [Windows plugin](plugins/dsh-sky/README.md) runs as a desktop background service. Ctrl+Alt+J and the waveform button open the mode selected in Settings → DSH-Sky. The default is 连续语音操控 (continuous voice control). Other modes open a single row and wait for the user to start. Use white cards for voice consent and action confirmations.
+**DSH-Sky plugin for Harness (0.11.0-beta.2).** The [Windows plugin](plugins/dsh-sky/README.md) runs as a desktop background service. Ctrl+Alt+J and the waveform button open the mode selected in Settings → DSH-Sky. The default is 连续语音操控 (continuous voice control). Other modes open a single row and wait for the user to start. Use white cards for voice consent and action confirmations. Use DirectWrite to measure and draw all custom text on floating panels. Keep the native Windows text editor for IME composition, selection and accessibility.
 
 | Rule | What must stay true |
 | --- | --- |

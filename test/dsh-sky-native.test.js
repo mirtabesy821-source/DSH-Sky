@@ -43,18 +43,26 @@ function desktop(t, overrides = {}) {
       return 14;
     },
     SelectObject: () => 15,
-    SetTextColor: () => 0,
-    SetBkMode: () => 1,
-    GetTextExtentPoint32W(dc, text, len, size) {
-      size[0] = Math.round(text.length * bar.font * 0.52);
-      size[1] = bar.font;
-      return 1;
+    text: {
+      measure(text, size, _bold, spacing, scale) {
+        return (
+          Array.from(text).reduce(
+            (sum, c) =>
+              sum + (c.charCodeAt(0) > 255 ? size : size * 0.52) + spacing,
+            0,
+          ) * scale
+        );
+      },
+      draw(_image, labels, scale) {
+        for (const { text, size } of labels) {
+          bar.font = size * scale;
+          bar.drawn.push(text);
+        }
+      },
+      dispose() {
+        bar.disposed = true;
+      },
     },
-    DrawTextW(dc, text) {
-      bar.drawn.push(text);
-      return 1;
-    },
-    GetDIBits: (dc, bitmap, start, rows) => rows,
     DeleteDC: () => 1,
     DeleteObject: () => 1,
     UpdateLayeredWindow: () => 1,
@@ -270,7 +278,15 @@ test("display changes recenter an active bar without waking or reopening an idle
 });
 
 test("failed glyph rendering never acknowledges an invisible microphone", (t) => {
-  const { events, post, bar } = desktop(t, { GetDIBits: () => 0 });
+  const { events, post, bar } = desktop(t, {
+    text: {
+      measure: () => 50,
+      draw() {
+        throw Error("failed to paint text");
+      },
+      dispose() {},
+    },
+  });
   post({ type: "status", value: "listening" });
   assert.equal(bar.visible, false);
   assert.deepEqual(events.at(-1), {
@@ -301,6 +317,7 @@ test("the indicator is destroyed even if unregistering the shortcut fails", (t) 
   post({ type: "dispose" });
   assert.equal(bar.monitoring, false);
   assert.deepEqual(calls.slice(1), ["destroy", "close"]);
+  assert.equal(bar.disposed, true);
   assert.deepEqual(events.at(-1), {
     type: "unavailable",
     reason: "unsupported",

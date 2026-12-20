@@ -14,20 +14,21 @@ const voiceLabels = {
   cloud: "云端转写 · 可能计费",
 };
 
-function font(win, size, weight = 400) {
+// The separate, opaque Win32 edit retains native caret, selection and IME.
+function inputFont(win, size) {
   const handle = win.CreateFontW(
     -size,
     0,
     0,
     0,
-    weight,
+    400,
     0,
     0,
     0,
     1,
     0,
     0,
-    4,
+    5, // CLEARTYPE_QUALITY
     0,
     "Microsoft YaHei UI",
   );
@@ -43,60 +44,18 @@ function mix(a, b, t) {
   return ch(16) | ch(8) | ch(0);
 }
 
-// Rasterize text on a private, empty bitmap. Only the glyph coverage is
-// composited, so none of the Windows default backgrounds leak into the layer.
-function glyphs(win, image, labels, px) {
-  const { width: w, height: h, pixels } = image;
-  const dc = win.CreateCompatibleDC(0);
-  if (!dc) throw Error("Could not create the palette surface.");
-  const mask = Buffer.alloc(w * h * 4);
-  const fonts = new Map();
-  let bitmap, previous;
-  try {
-    bitmap = win.CreateBitmap(w, h, 1, 32, mask);
-    if (
-      !bitmap ||
-      !(previous = win.SelectObject(dc, bitmap)) ||
-      !win.SetBkMode(dc, 1) ||
-      win.SetTextColor(dc, 0xffffff) === 0xffffffff
-    )
-      throw Error("Could not prepare the palette.");
-    for (const { text, rect, size, bold, center } of labels) {
-      const key = size * 2 + Number(bold);
-      if (!fonts.has(key))
-        fonts.set(key, font(win, px(size), bold ? 600 : 400));
-      if (
-        !win.SelectObject(dc, fonts.get(key)) ||
-        !win.DrawTextW(dc, text, text.length, rect, 0x8824 | Number(center))
-      )
-        throw Error("Could not draw the palette text.");
-    }
-    if (!win.SelectObject(dc, previous))
-      throw Error("Could not finish drawing the palette.");
-    const info = Buffer.alloc(40);
-    info.writeUInt32LE(40);
-    info.writeInt32LE(w, 4);
-    info.writeInt32LE(-h, 8);
-    info.writeUInt16LE(1, 12);
-    info.writeUInt16LE(32, 14);
-    if (win.GetDIBits(dc, bitmap, 0, h, mask, info, 0) !== h)
-      throw Error("Could not read the palette mask.");
-    for (const {
-      rect: [l, t, r, b],
-      color,
-    } of labels) {
-      for (let y = t; y < b; y++)
-        for (let x = l; x < r; x++) {
-          const i = y * w + x;
-          if (mask[i * 4])
-            pixels[i] = 0xff000000 | mix(pixels[i], color, mask[i * 4] / 255);
-        }
-    }
-  } finally {
-    win.DeleteDC(dc);
-    if (bitmap) win.DeleteObject(bitmap);
-    for (const handle of fonts.values()) win.DeleteObject(handle);
-  }
+// Type sizes and spacing are in logical pixels. The layout engine scales
+// fractional advances before we round the outer card and its hit targets.
+const bodySize = 15;
+const bodySpacing = 0.5;
+const lineHeight = 23;
+const statusSize = 15.5;
+const statusSpacing = 0.6;
+function measure(win, scale, text, size = bodySize, spacing = bodySpacing) {
+  const value = win.text.measure(text, size, false, spacing, scale);
+  if (!Number.isFinite(value) || value < 0)
+    throw Error("Could not measure palette text.");
+  return value;
 }
 
 const night = 0x151a26;
@@ -159,9 +118,10 @@ function card(win, scale, height, paint, size = width, corner = 18) {
     a,
     b,
     color = night,
-    size = 14,
+    size = bodySize,
     bold = false,
     center = false,
+    spacing = bodySpacing,
   ) {
     labels.push({
       text,
@@ -170,12 +130,13 @@ function card(win, scale, height, paint, size = width, corner = 18) {
       size,
       bold,
       center,
+      spacing,
     });
   }
   rounded(0, 0, size, height, corner, capsule.border);
   rounded(1, 1, size - 2, height - 2, corner - 1, capsule.background);
   paint(rounded, label);
-  glyphs(win, image, labels, px);
+  win.text.draw(image, labels, scale);
   return image;
 }
 
@@ -207,16 +168,26 @@ export function paintMeter(layer, scale, pillWidth, sharing) {
 // The entire non-activating pill is a stop target. Keep shortcuts in its
 // accessible title, and reserve the pixels for the live state and stop icon.
 export function statusImage(win, scale, label, zh, sharing) {
-  const w = zh
-    ? Math.max(164, 100 + label.length * 15)
-    : Math.max(180, 106 + label.length * 9);
+  const advance = measure(win, scale, label, statusSize, statusSpacing);
+  const w = Math.max(zh ? 164 : 180, 103 + Math.ceil(advance / scale));
   return card(
     win,
     scale,
     42,
     (rounded, draw) => {
       wave(rounded, 17, 21, sharing ? capsule.sharing : capsule.voice);
-      draw(label, 44, 0, w - 87, 42, night, 14, false, true);
+      draw(
+        label,
+        44,
+        0,
+        w - 87,
+        42,
+        night,
+        statusSize,
+        false,
+        true,
+        statusSpacing,
+      );
       rounded(w - 36, 6, 30, 30, 15, night);
       rounded(w - 26, 16, 10, 10, 2.5, capsule.background);
     },
@@ -227,17 +198,26 @@ export function statusImage(win, scale, label, zh, sharing) {
 const standbyZh = Intl.DateTimeFormat()
   .resolvedOptions()
   .locale.startsWith("zh");
-const standbyWidth = standbyZh ? 164 : 187;
 const startLabel = standbyZh ? "点击开始" : "Click to start";
-function standbyImage(win, scale) {
+function standbyImage(win, scale, standbyWidth) {
   return card(
     win,
     scale,
     42,
     (rounded, label) => {
       rounded(10, 7, 28, 28, 14, 0xeaf0ff);
-      label("▶", 11, 6, 28, 30, capsule.voice, 13, false, true);
-      label(startLabel, 41, 0, standbyWidth - 84, 42, night, 14, false, true);
+      label("▶", 11, 6, 28, 30, capsule.voice, 14, false, true);
+      label(
+        startLabel,
+        41,
+        0,
+        standbyWidth - 84,
+        42,
+        night,
+        bodySize,
+        false,
+        true,
+      );
       label("×", standbyWidth - 38, 4, 34, 34, capsule.muted, 21, false, true);
     },
     standbyWidth,
@@ -263,62 +243,52 @@ function plainText(text) {
     .replace(/(?!\n|\u200d)[\p{Cc}\p{Cf}]/gu, " ")
     .trim();
 }
-// Measure in the same GDI font, at the current physical DPI. Text remains
-// inert and neither a wide character nor an emoji cluster is split in two.
+// Measure with the same DirectWrite parameters as the final line. Keep
+// grapheme clusters together, including emoji and combining marks.
 const segments = new Intl.Segmenter("zh", { granularity: "grapheme" });
+const word = /^[a-z0-9_.-]$/i;
+const closing = /^[、，。？！；：」』”’）】]$/;
+const opening = /^[「『“‘（【]$/;
 function wrap(win, scale, text, available = 422) {
-  const dc = win.CreateCompatibleDC(0);
-  if (!dc) throw Error("Could not prepare text measurement.");
-  let face;
   const lines = [];
-  try {
-    face = font(win, Math.round(14 * scale));
-    if (!win.SelectObject(dc, face))
-      throw Error("Could not select the reply font.");
-    const size = new Int32Array(2);
-    const limit = Math.floor(available * scale);
-    for (const paragraph of text.split("\n")) {
-      if (!paragraph) {
-        lines.push("");
-        continue;
-      }
-      const chars = Array.from(segments.segment(paragraph), (s) => s.segment);
-      for (let i = 0; i < chars.length;) {
-        let end = i,
-          high = Math.min(i + 128, chars.length);
-        while (end < high) {
-          const middle = Math.ceil((end + high) / 2);
-          const sample = chars.slice(i, middle).join("");
-          if (!win.GetTextExtentPoint32W(dc, sample, sample.length, size))
-            throw Error("Could not measure the reply.");
-          if (size[0] <= limit) end = middle;
-          else high = middle - 1;
-        }
-        if (end === i) end++;
-        if (end < chars.length && /[a-z0-9]/i.test(chars[end])) {
-          for (let j = end - 1; j > i + (end - i) * 0.65; j--) {
-            if (chars[j] === " ") {
-              end = j + 1;
-              break;
-            }
-          }
-        }
-        lines.push(chars.slice(i, end).join(""));
-        i = end;
-      }
+  const limit = Math.floor(available * scale);
+  for (const paragraph of text.split("\n")) {
+    if (!paragraph) {
+      lines.push("");
+      continue;
     }
-    // Single-line replies can hug their contents without a second GDI surface.
-    let single = 0;
-    if (lines.length === 1 && lines[0]) {
-      if (!win.GetTextExtentPoint32W(dc, lines[0], lines[0].length, size))
-        throw Error("Could not measure the caption.");
-      single = Math.ceil(size[0] / scale);
+    const chars = Array.from(segments.segment(paragraph), (s) => s.segment);
+    for (let i = 0; i < chars.length;) {
+      let end = i,
+        high = Math.min(i + 128, chars.length);
+      while (end < high) {
+        const middle = Math.ceil((end + high) / 2);
+        const sample = chars.slice(i, middle).join("");
+        if (measure(win, scale, sample) <= limit) end = middle;
+        else high = middle - 1;
+      }
+      if (end === i) throw Error("A text cluster does not fit the palette.");
+      // Prefer a break before a short name such as GitHub or chrome.exe.
+      // A token wider than one row must still advance on each pass.
+      if (end < chars.length) {
+        if (
+          end > i + 1 &&
+          closing.test(chars[end]) &&
+          !closing.test(chars[end - 1])
+        )
+          end--;
+        if (word.test(chars[end])) {
+          let first = end;
+          while (first > i && word.test(chars[first - 1])) first--;
+          if (first > i) end = first;
+        }
+        if (end > i + 1 && opening.test(chars[end - 1])) end--;
+      }
+      lines.push(chars.slice(i, end).join(""));
+      i = end;
     }
-    return { lines, single };
-  } finally {
-    win.DeleteDC(dc);
-    if (face) win.DeleteObject(face);
   }
+  return lines;
 }
 // Keep the hotkey/stop hit target and the answer together on one bitmap.
 // Model output is inert plain text, never a window title or a new command.
@@ -326,20 +296,33 @@ export function withCaption(win, scale, pill, text) {
   const message = plainText(text);
   if (!message) return pill;
   const tail = message.slice(-240).toWellFormed().replace(/\s+/gu, " ");
-  const { lines: wrapped, single } = wrap(win, scale, tail, 408);
+  const wrapped = wrap(win, scale, tail, 408);
   const lines = wrapped.slice(-3);
   if (wrapped.length > 3 || message.length > 240) lines[0] = "…" + lines[0];
   const size =
-    single && message.length <= 240
-      ? Math.max(Math.ceil(pill.width / scale), single + 40)
+    wrapped.length === 1 && message.length <= 240
+      ? Math.max(
+          pill.width / scale,
+          Math.ceil(measure(win, scale, tail) / scale) + 40,
+        )
       : width;
   const below = card(
     win,
     scale,
-    18 + 22 * lines.length,
+    16 + lineHeight * lines.length,
     (_, label) => {
       lines.forEach((line, i) =>
-        label(line, 16, 9 + 22 * i, size - 32, 22, night, 14, false, true),
+        label(
+          line,
+          16,
+          8 + lineHeight * i,
+          size - 32,
+          lineHeight,
+          night,
+          bodySize,
+          false,
+          true,
+        ),
       );
     },
     size,
@@ -362,7 +345,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
     ? 52
     : reading.pages > 1
       ? reading.footer + 40
-      : 76 + 22 * reading.lines.length;
+      : 76 + lineHeight * reading.lines.length;
   return card(
     win,
     scale,
@@ -383,7 +366,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
           148,
           34,
           voice === "cloud" ? capsule.warning : capsule.muted,
-          13,
+          14,
         );
         rounded(201, 9, 99, 34, 17, voice === "off" ? capsule.fill : night);
         label(
@@ -393,7 +376,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
           99,
           34,
           voice === "off" ? capsule.muted : capsule.background,
-          14,
+          bodySize,
           true,
           true,
         );
@@ -409,7 +392,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
         67,
         34,
         capsule.background,
-        14,
+        bodySize,
         true,
         true,
       );
@@ -420,9 +403,9 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
           label(
             line,
             19,
-            60 + i * 22,
+            60 + i * lineHeight,
             426,
-            22,
+            lineHeight,
             isError ? capsule.warning : night,
           );
       });
@@ -446,7 +429,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
             88,
             28,
             enabled ? night : capsule.muted,
-            13,
+            14,
             false,
             true,
           );
@@ -458,7 +441,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
           240,
           28,
           capsule.muted,
-          13,
+          14,
           false,
           true,
         );
@@ -477,11 +460,11 @@ function onboardingImage(win, scale, cloud) {
     onboardingTop + 52,
     (rounded, label) => {
       wave(rounded, 21, 29);
-      label("允许 DSH-Sky 持续收音？", 55, 12, 308, 34, night, 17, true);
+      label("允许 DSH-Sky 持续收音？", 55, 12, 308, 34, night, 18, true);
       const rows = [
         cloud
           ? "录音上传至 DeepSeek，转写和模型可能计费。"
-          : "录音在本机转写，文字交给模型，模型可能计费。",
+          : "录音在本机转写，文字交给模型，可能计费。",
         "跨应用收音最多 10 分钟，点语音栏停止。",
         "共享窗口和操作应用需另行授权。",
         "以后主动唤起即开麦，可在设置中撤销。",
@@ -490,14 +473,24 @@ function onboardingImage(win, scale, cloud) {
         label(
           line,
           21,
-          48 + i * 23,
+          48 + i * lineHeight,
           340,
-          23,
+          lineHeight,
           i === 0 ? capsule.warning : night,
         ),
       );
       rounded(17, onboardingTop, 160, 36, 18, capsule.fill);
-      label("暂不开启", 17, onboardingTop, 160, 36, night, 14, false, true);
+      label(
+        "暂不开启",
+        17,
+        onboardingTop,
+        160,
+        36,
+        night,
+        bodySize,
+        false,
+        true,
+      );
       rounded(187, onboardingTop, 176, 36, 18, night);
       label(
         "允许并开始",
@@ -506,7 +499,7 @@ function onboardingImage(win, scale, cloud) {
         176,
         36,
         capsule.background,
-        14,
+        bodySize,
         true,
         true,
       );
@@ -516,7 +509,7 @@ function onboardingImage(win, scale, cloud) {
   );
 }
 
-const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
+const confirmationTop = (lines) => 69 + lineHeight * (lines.length - 1);
 function confirmationImage(
   win,
   scale,
@@ -535,14 +528,16 @@ function confirmationImage(
       247,
       27,
       night,
-      14,
+      16,
       true,
     );
-    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, capsule.muted, 13, false, true);
-    lines.forEach((line, i) => label(line, 19, 34 + i * 23, 426, 25));
+    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, capsule.muted, 14, false, true);
+    lines.forEach((line, i) =>
+      label(line, 19, 34 + i * lineHeight, 426, lineHeight),
+    );
     if (offerVisual) {
       rounded(14, y, 104, 35, 10, night);
-      label("取消", 14, y, 104, 35, capsule.background, 14, true, true);
+      label("取消", 14, y, 104, 35, capsule.background, bodySize, true, true);
       rounded(127, y, 148, 35, 10, capsule.fill);
       label(
         rememberApp ? "记住 · 仅控件" : "仅控件",
@@ -551,7 +546,7 @@ function confirmationImage(
         148,
         35,
         night,
-        14,
+        bodySize,
         true,
         true,
       );
@@ -563,14 +558,14 @@ function confirmationImage(
         166,
         35,
         capsule.warning,
-        14,
+        bodySize,
         true,
         true,
       );
       return;
     }
     rounded(14, y, 212, 35, 11, night);
-    label("取消", 14, y, 212, 35, capsule.background, 14, true, true);
+    label("取消", 14, y, 212, 35, capsule.background, bodySize, true, true);
     rounded(236, y, 214, 35, 11, capsule.fill);
     label(
       rememberApp
@@ -585,7 +580,7 @@ function confirmationImage(
       214,
       35,
       capsule.warning,
-      14,
+      bodySize,
       true,
       true,
     );
@@ -593,7 +588,7 @@ function confirmationImage(
 }
 
 export function createPalette(win, post) {
-  let id, surface, field, editFont, scale;
+  let id, surface, field, editFont, scale, standbyWidth;
   let mode = "text",
     onboarding = false;
   let confirm,
@@ -650,18 +645,27 @@ export function createPalette(win, post) {
     const h = area.readInt32LE(12) - area.readInt32LE(4);
     // Keep the stop indicator at its native size above any scaled prompt.
     const gap = confirm && !onboarding ? Math.round(58 * scale) : 0;
-    const required = onboarding
-      ? onboardingTop + 62
-      : confirm
-        ? confirmationTop(confirm) + 49
-        : 136;
-    scale = Math.min(scale, fitWidth(area), (h - gap - 2) / required);
+    scale = Math.min(scale, fitWidth(area));
+    if (confirm && !onboarding) {
+      // Reflow on DPI changes. If the work area forces a smaller card,
+      // measure again at that scale before drawing and arming the buttons.
+      while (scale >= 0.75) {
+        confirm.lines = wrap(win, scale, confirm.text);
+        const fit = (h - gap - 2) / (confirmationTop(confirm.lines) + 49);
+        if (scale <= fit) break;
+        scale = fit;
+      }
+    } else
+      scale = Math.min(
+        scale,
+        (h - 2) / (onboarding ? onboardingTop + 62 : 114 + lineHeight),
+      );
     if (scale < 0.75) throw Error("Insufficient room for the palette.");
     if (!confirm) {
       if (note) {
         const rows = Math.max(
           1,
-          Math.min(6, Math.floor(((h - 2) / scale - 114) / 22)),
+          Math.min(6, Math.floor(((h - 2) / scale - 114) / lineHeight)),
         );
         if (
           !reading ||
@@ -669,7 +673,7 @@ export function createPalette(win, post) {
           reading.scale !== scale ||
           reading.rows !== rows
         ) {
-          const { lines } = wrap(win, scale, note);
+          const lines = wrap(win, scale, note);
           reading = {
             lines,
             rows,
@@ -677,22 +681,27 @@ export function createPalette(win, post) {
             text: note,
             pages: Math.ceil(lines.length / rows),
             index: 0,
-            footer: 62 + 22 * rows,
+            footer: 62 + lineHeight * rows,
           };
         }
       } else reading = undefined;
     }
     const px = (n) => Math.round(n * scale);
+    if (mode === "standby")
+      standbyWidth = Math.max(
+        standbyZh ? 164 : 187,
+        94 + Math.ceil(measure(win, scale, startLabel) / scale),
+      );
     const image =
       mode === "standby"
-        ? standbyImage(win, scale)
+        ? standbyImage(win, scale, standbyWidth)
         : onboarding
           ? onboardingImage(win, scale, voice === "cloud")
           : confirm
             ? confirmationImage(
                 win,
                 scale,
-                confirm,
+                confirm.lines,
                 offerVisual,
                 voiceGrant,
                 rememberApp,
@@ -760,7 +769,7 @@ export function createPalette(win, post) {
             : "留空开麦 · 本机转写",
     );
     const previous = editFont;
-    editFont = font(win, px(15));
+    editFont = inputFont(win, px(16));
     win.SendMessageW(field, 0x30, editFont, 1); // WM_SETFONT
     if (previous) win.DeleteObject(previous);
     if (
@@ -768,9 +777,9 @@ export function createPalette(win, post) {
         field,
         -1,
         left + px(19),
-        top + px(15),
+        top + px(14),
         px(306),
-        px(23),
+        px(24),
         showInactive,
       ) ||
       !win.IsWindowVisible(field)
@@ -842,7 +851,7 @@ export function createPalette(win, post) {
       }
       offerVisual = message.offerVisual === true;
       avoidY = message.avoidY;
-      confirm = text.match(/.{1,23}/gu);
+      confirm = { text };
       return render();
     }
     if (
@@ -995,7 +1004,7 @@ export function createPalette(win, post) {
       return;
     }
     if (confirm) {
-      const top = confirmationTop(confirm);
+      const top = confirmationTop(confirm.lines);
       if (y < top || y >= top + 35) return;
       if (offerVisual) {
         if (x >= 14 && x < 118) return "decline";
