@@ -218,8 +218,8 @@ test("translated contents links point to sections in the same guide", () => {
   }
 });
 
-test("README animations and play previews link to their own players", () => {
-  for (const file of ["../../README.md", ...guides]) {
+test("Opensky animations and play previews link to their own players", () => {
+  for (const file of ["../../OPENSKY.md", ...guides]) {
     const page = readFileSync(join(root, file), "utf8");
     assert.match(
       page,
@@ -244,7 +244,7 @@ test("translated READMEs keep installation, provider and support details current
       ),
     );
   const expected = downloads(
-    readFileSync(join(root, "../../README.md"), "utf8"),
+    readFileSync(join(root, "../../OPENSKY.md"), "utf8"),
   );
   assert.ok(expected.size > 0);
   const providers = {
