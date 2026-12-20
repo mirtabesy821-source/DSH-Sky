@@ -30,6 +30,9 @@ const output = [
   "const { createReader } = " + local("stream-speech") + ";",
   "const { createRealtime,askRealtime } = " + local("realtime") + ";",
   "const { createControlVoice } = " + local("control-voice") + ";",
+  "const { createUnifiedAudio } = " + local("unified-audio") + ";",
+  "const { runUnified } = " + local("unified") + ";",
+  "const unifiedAudio=createUnifiedAudio({openStreamAudio,encodePcm,possibleEcho,readReply});",
   "const { createMedia } = " + local("media") + ";",
   "const wasm = " +
     JSON.stringify(
@@ -39,7 +42,7 @@ const output = [
   "const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase,possibleEcho,readReply});",
   "const controlVoice=createControlVoice({openStreamAudio,stopPhrase});",
   "const { makePlugin } = " + local("panel") + ";",
-  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice}, ' +
+  'return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice,unifiedAudio,runUnified}, ' +
     JSON.stringify(read("src/panel.css")) +
     "," +
     JSON.stringify(read("src/preferences.css")) +

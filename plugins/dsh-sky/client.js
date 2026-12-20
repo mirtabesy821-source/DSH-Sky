@@ -735,7 +735,13 @@ function connectWake(onAction, browser = globalThis) {
       return request(
         "POST",
         headers,
-        method === "control" ? 140000 : method === "ask" ? 155000 : 5000,
+        method === "control"
+          ? 140000
+          : method === "ask"
+            ? 155000
+            : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
+              ? 605000
+              : 5000,
         body,
         opts.signal,
       );
@@ -1246,6 +1252,21 @@ function installPreferences(ctx, React, css, active) {
       h(
         "section",
         null,
+        h("h3", null, "语音操控", h("span", null, "Ctrl + Alt + J 停止")),
+        h(
+          "p",
+          null,
+          "开启「跨应用继续听」，保持浮窗输入框为空，点「语音操控」并确认。持续收音最多 10 分钟或 120 个语段。说「暂停」「继续」「然后向下滚动」或直接说新目标。需要看画面时说「共享窗口」。",
+        ),
+        h(
+          "p",
+          null,
+          "插话会暂停后续操作并打断朗读。每次授权只在本会话、同一窗口内复用普通导航权限。敏感操作与坐标点击仍需单独确认。云端转写会上传录音，模型和转写可能计费。",
+        ),
+      ),
+      h(
+        "section",
+        null,
         h("h3", null, "电脑操作", h("span", null, "Ctrl + Alt + J 停止")),
         h(
           "p",
@@ -1272,7 +1293,11 @@ function installPreferences(ctx, React, css, active) {
         "section",
         null,
         h("h3", null, "语音对话"),
-        row("readOut", "朗读回复", "使用本机中文语音朗读连续对话的回复。"),
+        row(
+          "readOut",
+          "朗读回复",
+          "使用本机中文语音朗读连续对话和语音操控的回复。",
+        ),
         row(
           "duplex",
           "双工打断",
@@ -2036,6 +2061,308 @@ module.exports = { createControlVoice };
 
 return module.exports;
 })();
+const { createUnifiedAudio } = (() => {
+const module = {exports:{}};
+// The desktop host owns action cancellation. The audio loop only pauses it
+// at speech onset and sends the new instruction after the end of the segment.
+function createUnifiedAudio({
+  openStreamAudio,
+  encodePcm,
+  possibleEcho,
+  readReply,
+}) {
+  return async function unifiedAudio({
+    provider,
+    signal,
+    media,
+    check,
+    verifyVoice,
+    transcribe,
+    readOut,
+    onSpeech,
+    submit,
+    reply,
+    now = () => performance.now(),
+  }) {
+    signal.throwIfAborted();
+    check();
+    const limit = Math.floor(
+      Math.min(provider.maxSeconds * 32000, provider.maxAudioBytes - 44) / 1024,
+    );
+    if (!Number.isSafeInteger(limit) || limit < 24)
+      throw Error("语音操控时限过短，请检查转写服务。");
+
+    const session = new AbortController();
+    const life = session.signal;
+    const done = Promise.withResolvers();
+    let stream, capture, playback;
+    let frames = [],
+      turn = 0,
+      pending = 0;
+    let tailUntil = 0,
+      lastSpeech = "";
+
+    function finish(error) {
+      if (life.aborted) return;
+      session.abort();
+      done.resolve(error);
+    }
+    const stop = () => finish(signal.reason);
+    function current(id) {
+      if (life.aborted || turn !== id) return false;
+      check();
+      return true;
+    }
+    async function speak(answer) {
+      const speaker = new AbortController();
+      playback = speaker;
+      lastSpeech = answer;
+      const cancel = AbortSignal.any([life, speaker.signal]);
+      try {
+        await readReply(answer, cancel, globalThis, 45);
+      } catch (e) {
+        if (!cancel.aborted || e.name !== "AbortError") throw e;
+      } finally {
+        if (playback === speaker) {
+          playback = undefined;
+          tailUntil = now() + 320;
+        }
+      }
+    }
+    async function dispatch(text, id) {
+      // Do not serialize host work with recognition. In particular, the
+      // next turn must be able to correct an action that is still pending.
+      const result = await submit(text, id);
+      if (!current(id) || result?.superseded === true) return;
+      if (typeof result?.answer !== "string" || !result.answer.trim())
+        throw Error("语音操控没有返回结果，请检查后台服务。");
+      reply(result.answer);
+      if (result.ended === true) return finish();
+      if (readOut && current(id)) await speak(result.answer);
+    }
+    async function recognize({ id, paused, echo }, packets) {
+      try {
+        await paused;
+        if (!current(id)) return;
+        await verifyVoice();
+        if (!current(id)) return;
+        const mono = new Float32Array(packets.length * 512);
+        for (const [i, frame] of packets.entries()) {
+          const samples = new DataView(frame.buffer, frame.byteOffset, 1024);
+          for (let j = 0; j < 512; j++)
+            mono[i * 512 + j] = samples.getInt16(2 * j, true) / 32768;
+        }
+        const text = await transcribe(encodePcm(mono), provider, life);
+        if (life.aborted) return;
+        await verifyVoice();
+        // A correction may have arrived during cloud transcription. Never
+        // execute the superseded text or join it to the new command.
+        if (!current(id)) return;
+        if (typeof text !== "string" || !text.trim())
+          throw Error("没有听清，请重新说出指令。");
+        if (echo && possibleEcho(echo, text))
+          throw Error("检测到可能的回声，已停止。请戴耳机后重试。");
+        void dispatch(text.trim(), id).catch(finish);
+      } finally {
+        pending--;
+      }
+    }
+    function onAudio(frame) {
+      if (life.aborted) return false;
+      try {
+        check();
+        const playing = !!playback || now() < tailUntil;
+        const edge = media.detect(frame, playing);
+        frames.push(frame);
+        if (!capture && frames.length > 10) frames.shift();
+        if (edge === 1) {
+          playback?.abort();
+          // Attach a rejection handler immediately. An early failure must
+          // also end the session when the user is still speaking.
+          const paused = Promise.resolve(onSpeech(++turn)).catch(finish);
+          if (capture || ++pending > 3)
+            throw Error("转写速度跟不上讲话，已停止收音，请稍后重试。");
+          capture = { id: turn, paused, echo: playing ? lastSpeech : "" };
+        }
+        if (capture && frames.length > limit)
+          throw Error("这段语音太长，请缩短后再试。");
+        if (edge === 2) {
+          if (!capture) throw Error("语音起点丢失，已停止收音。");
+          void recognize(capture, frames.slice(0, -8)).catch(finish);
+          frames = [];
+          capture = undefined;
+        }
+      } catch (error) {
+        finish(error);
+        return false;
+      }
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      stream = await openStreamAudio({
+        signal: life,
+        onAudio,
+        onError: finish,
+      });
+      const error = await done.promise;
+      if (error) throw error;
+    } finally {
+      signal.removeEventListener("abort", stop);
+      session.abort();
+      frames = [];
+      capture = undefined;
+      await stream?.close();
+    }
+  };
+}
+module.exports = { createUnifiedAudio };
+
+return module.exports;
+})();
+const { runUnified } = (() => {
+const module = {exports:{}};
+// One microphone for the whole conversation. A separately granted window
+// can be attached and detached without granting control of its pixels.
+async function runUnified({
+  job,
+  unifiedAudio,
+  openView,
+  post,
+  signal,
+  media,
+  provider,
+  readOut,
+  motion,
+  check,
+  verifyVoice,
+  transcribe,
+  reply,
+  fail,
+}) {
+  let window,
+    choosing,
+    viewExpiry,
+    latest = 0,
+    activeQuestion;
+  let statusTail = Promise.resolve();
+  const stale = { superseded: true };
+  function status(state) {
+    statusTail = statusTail.then(async () => {
+      check();
+      await post("status", { state, signal });
+      check();
+    });
+    return statusTail;
+  }
+  function release() {
+    clearTimeout(viewExpiry);
+    activeQuestion?.abort();
+    choosing?.abort();
+    window?.close();
+    window = undefined;
+    choosing = undefined;
+  }
+  async function onSpeech(turn) {
+    latest = turn;
+    // Send the edge first, before recording any further command packets.
+    const pause = post("voiceEdge", { data: { turn }, signal });
+    activeQuestion?.abort();
+    if (choosing) {
+      release();
+      await Promise.all([pause, status("unified")]);
+    } else await pause;
+  }
+  async function submit(text, turn) {
+    check();
+    const result = await post("voiceTurn", { data: { text, turn }, signal });
+    if (turn !== latest || result.superseded) return stale;
+    if (result.release) {
+      release();
+      await status("unified");
+      if (turn !== latest) return stale;
+      return post("voiceRelease", { data: { turn }, signal });
+    }
+    if (!result.view) return result;
+    const question = (activeQuestion = new AbortController());
+    const local = AbortSignal.any([signal, question.signal]);
+    try {
+      if (!window) {
+        const opening = (choosing = new AbortController());
+        const stream = await openView({
+          job,
+          media,
+          motion,
+          check,
+          fail,
+          signal: AbortSignal.any([signal, opening.signal]),
+          indicator: (phase) =>
+            status(phase === "choosing" ? "unifiedChoosing" : "unifiedSharing"),
+          bridge: {
+            async ask(_text, _cancel, extra) {
+              // openView's batch counter is local to one share. Voice turns
+              // continue monotonically across repeated window grants.
+              const id = latest;
+              _cancel.throwIfAborted();
+              const response = await post("voiceView", {
+                data: { ...extra, turn: id },
+                signal,
+              });
+              _cancel.throwIfAborted();
+              if (response.superseded)
+                throw new DOMException("已打断", "AbortError");
+              return response.answer;
+            },
+          },
+        });
+        if (local.aborted || opening !== choosing) {
+          stream.close();
+          return stale;
+        }
+        window = stream;
+        choosing = undefined;
+        viewExpiry = setTimeout(() => {
+          release();
+          void status("unified").catch(fail);
+        }, 119000);
+      }
+      const answer = await window.bridge.ask(text, local);
+      local.throwIfAborted();
+      if (window.bridge.exhausted()) {
+        release();
+        await status("unified");
+      }
+      return { answer };
+    } catch (error) {
+      if (turn !== latest && local.aborted) return stale;
+      throw error;
+    } finally {
+      if (activeQuestion === question) activeQuestion = undefined;
+    }
+  }
+  try {
+    await status("unified");
+    await verifyVoice();
+    await unifiedAudio({
+      provider,
+      signal,
+      media,
+      check,
+      verifyVoice,
+      transcribe,
+      readOut,
+      onSpeech,
+      submit,
+      reply,
+    });
+  } finally {
+    release();
+  }
+}
+module.exports = { runUnified };
+
+return module.exports;
+})();
+const unifiedAudio=createUnifiedAudio({openStreamAudio,encodePcm,possibleEcho,readReply});
 const { createMedia } = (() => {
 const module = {exports:{}};
 // A new Wasm instance for each share. This runs entirely inside the DSH
@@ -2117,6 +2444,8 @@ function makePlugin(
     installPreferences,
     createMedia,
     controlVoice,
+    unifiedAudio,
+    runUnified,
     realtime,
     askRealtime,
   },
@@ -2149,7 +2478,7 @@ function makePlugin(
         return;
       }
       if (current) return;
-      if (event.action === "controlMic") {
+      if (event.action === "controlMic" || event.action === "unified") {
         // Only a fresh job for a palette with a known speech service may start capture.
         if (
           !paletteId ||
@@ -2213,6 +2542,7 @@ function makePlugin(
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
       const control = event.action === "controlMic";
+      const unified = event.action === "unified";
       const visual = continuous || event.action === "chat";
       let view,
         media,
@@ -2305,13 +2635,20 @@ function makePlugin(
       let result;
       try {
         check();
+        if (unified && !prefs.background)
+          throw Error("请先在 DSH-Sky 设置开启「跨应用继续听」。");
         if (!prefs.background) globalThis.addEventListener("blur", blur);
-        else if (control)
+        else if (control || unified)
           unsubscribe = preferences.subscribe(() => {
-            if (!preferences.getSnapshot().background) interrupt();
+            const current = preferences.getSnapshot();
+            if (
+              !current.background ||
+              (unified && prefs.readOut && !current.readOut)
+            )
+              interrupt();
           });
         await verifyVoice();
-        if (continuous) {
+        if (continuous || unified) {
           if (provider.cloud && provider.id !== "deepseek-asr")
             throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
           media = await createMedia();
@@ -2340,7 +2677,26 @@ function makePlugin(
           reply,
           speak: prefs.readOut ? readReply : null,
         };
-        if (continuous) {
+        if (unified) {
+          expiry = setTimeout(
+            () => cancel("语音操控已达十分钟，已停止。"),
+            600000,
+          );
+          await runUnified({
+            ...options,
+            job: event.job,
+            unifiedAudio,
+            media,
+            provider,
+            verifyVoice,
+            openView,
+            motion: prefs.motion,
+            readOut: prefs.readOut,
+            transcribe: speech.transcribe,
+            post: (method, opts) => wake.post(method, event, opts),
+            fail: (error) => cancel(error.message),
+          });
+        } else if (continuous) {
           if (!same(provider, await speech.voice(signal)))
             throw Error("转写设置已改变，请重新确认。");
           check();
@@ -2476,6 +2832,6 @@ module.exports = { makePlugin };
 
 return module.exports;
 })();
-return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3 {\n  flex-wrap: wrap;\n}\n.dsh-sky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.dsh-sky-pref-links span[data-cloud=\"true\"],\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.dsh-sky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.dsh-sky-pref-row + .dsh-sky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .dsh-sky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input::after {\n    display: none;\n  }\n}\n");
+return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice,unifiedAudio,runUnified}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links,\n.dsh-sky-preferences h3 {\n  flex-wrap: wrap;\n}\n.dsh-sky-pref-links span {\n  margin-right: auto;\n  font-size: 12px;\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-links span[data-cloud=\"false\"] {\n  color: var(--pref-accent);\n}\n.dsh-sky-pref-links span[data-cloud=\"true\"],\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-pref-links button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 30px;\n  padding: 4px 9px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-pref-links button:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n}\n.dsh-sky-preferences :is(p, small, h3 span) {\n  color: var(--pref-muted);\n  font-size: 12px;\n  font-weight: 400;\n  line-height: 18px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences section {\n  margin: 18px 0 0;\n  padding: 12px 16px 0;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  justify-content: space-between;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n  cursor: pointer;\n}\n.dsh-sky-pref-row + .dsh-sky-pref-row {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-pref-row input:disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-pref-links span {\n    width: calc(100% - 102px);\n  }\n  .dsh-sky-preferences section {\n    padding: 10px 12px 0;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input::after {\n    display: none;\n  }\n}\n");
 }
 });

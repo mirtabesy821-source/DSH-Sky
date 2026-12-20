@@ -29,6 +29,7 @@ $files = @(
   'backend/Cargo.toml', 'backend/Cargo.lock', 'backend/src/main.rs', 'backend/src/task.rs',
   'backend/src/uia.rs', 'backend/src/handoff.rs',
   'THIRD-PARTY.txt', 'src/control-voice.js',
+  'dialogue.mjs', 'src/unified.js', 'src/unified-audio.js',
   'palette.mjs', 'actions.mjs', 'engine.mjs', 'inference.mjs', 'pointer.mjs',
   'index.mjs', 'native.mjs', 'package.json', 'wake.mjs',
   'capture.mjs', 'overlay.mjs', 'vision.mjs', 'view-worker.mjs', 'src/view.js',

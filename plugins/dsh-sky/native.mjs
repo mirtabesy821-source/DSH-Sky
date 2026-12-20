@@ -13,6 +13,9 @@ const labels = {
   sharing: ["窗口共享中", "Sharing"],
   seeing: ["共享中 · 正在听", "Sharing + Mic"],
   realtime: ["窗口共享 · 正在听", "Sharing window + Mic"],
+  unified: ["语音操控 · 正在听", "Voice control + Mic"],
+  unifiedChoosing: ["请选择窗口 · 收音中", "Choose window + Mic"],
+  unifiedSharing: ["窗口共享 · 正在听", "Sharing window + Mic"],
   controlling: ["电脑操作 · 正在听", "Control + Mic"],
   operating: ["电脑操作中", "Computer control"],
   duplex: ["边听边读", "Listening + TTS"],
@@ -184,6 +187,9 @@ function pill(win, value, label, zh, scale) {
     "seeing",
     "sharingDuplex",
     "realtime",
+    "unified",
+    "unifiedChoosing",
+    "unifiedSharing",
     "controlling",
   ].includes(value)
     ? 0xffc881
@@ -314,7 +320,8 @@ export function startNative(port, win) {
           }
           return;
         }
-        if (message.value === "confirm") {
+        if (message.value === "confirm" || message.value === "cancelConfirm") {
+          if (action?.approvalId) action = undefined;
           caption = undefined;
           if (active && !show(win, hwnd, active)) return dispose("unsupported");
         }

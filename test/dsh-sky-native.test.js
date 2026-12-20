@@ -360,6 +360,39 @@ test("realtime captions preserve the window and microphone warning, click stop a
   post({ type: "dispose" });
 });
 
+test("continuous voice keeps its microphone and stop indicator while a stale prompt is dismissed", (t) => {
+  const { events, bar, post, deliver } = desktop(t, {
+    GetDpiForWindow: () => 288,
+  });
+  const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
+  const approvalId = "2a8dd734-5b24-4253-b9d4-0a3ff156db41";
+  const palette = (value, text) =>
+    post({ type: "palette", id, value, text, approvalId, voice: "cloud" });
+  palette("open");
+  for (const [value, warning] of [
+    ["unified", /语音操控.*正在听|Voice control.*Mic/],
+    ["unifiedChoosing", /请选择窗口.*收音中|Choose window.*Mic/],
+    ["unifiedSharing", /窗口共享.*正在听|Sharing.*Mic/],
+  ]) {
+    post({ type: "status", value });
+    assert.deepEqual(events.at(-1), { type: "shown", value });
+    assert.ok(bar.x >= 0 && bar.x + bar.width <= 1200);
+    assert.match(bar.text, warning);
+    assert.match(bar.text, /Ctrl\+Alt\+J/);
+    palette("confirm", "确认本次动作？");
+    assert.equal(bar.windows.size, 1);
+    palette("cancelConfirm");
+    assert.equal(bar.windows.size, 0);
+    assert.ok(bar.visible);
+    assert.match(bar.text, warning);
+    palette("caption", "继续听取指令");
+    assert.ok(bar.drawn.includes("继续听取指令"));
+  }
+  deliver([0x201, 0, 7]);
+  assert.deepEqual(events.at(-1), { type: "wake" });
+  post({ type: "dispose" });
+});
+
 test("on a narrow 300% DPI desktop, a control caption fits without disabling stop", (t) => {
   const { events, bar, post, deliver } = desktop(t, {
     GetDpiForWindow: () => 288,

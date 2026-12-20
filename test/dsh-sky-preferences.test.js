@@ -191,6 +191,8 @@ test("settings explain the scope and stop controls without adding a standing per
     if (node.type === "p") text.push(...node.children);
   });
   const copy = text.join("");
+  assert.match(copy, /「语音操控」.*10 分钟.*120 个语段.*共享窗口/);
+  assert.match(copy, /插话.*同一窗口.*普通导航.*确认/);
   assert.match(copy, /「电脑操作」/);
   assert.match(copy, /留空.*转写一次.*说话.*停止/);
   assert.match(copy, /4 秒.*切到.*目标窗口/);

@@ -370,7 +370,7 @@ test("DSH-Sky shows four equally spaced controls and leaves the gutters inactive
     const header = h.drawn.filter(({ rect }) => rect[1] < px(40));
     assert.deepEqual(
       header.map(({ label }) => label),
-      ["DSH-Sky", "云端转写 · 可能计费", "实时音视频", "Ctrl+Alt+J", "×"],
+      ["DSH-Sky", "云端转写 · 可能计费", "实时音视频", "语音操控", "×"],
     );
     for (let i = 1; i < header.length; i++)
       assert.ok(header[i - 1].rect[2] <= header[i].rect[0]);
@@ -431,6 +431,109 @@ test("the compact realtime entry stays visible at high DPI but needs voice and a
     h.update("reply", { text: "过期答复" });
     assert.equal(h.windows.size, 0);
     h.panel.dispose();
+  }
+});
+
+test("unified voice keeps the bar compact and needs a known recognizer and a truly empty field", () => {
+  for (const dpi of [96, 144, 192]) {
+    const h = harness({ GetDpiForWindow: () => dpi });
+    h.update("open");
+    const [[surface, card], [, edit]] = h.windows;
+    assert.equal(card.height, Math.round((146 * dpi) / 96));
+    const [x, y, r, b] = h.drawn.find((item) => item.label === "语音操控").rect;
+    const cx = (x + r) >> 1;
+    const cy = (y + b) >> 1;
+    h.click(cx, cy);
+    h.message(surface, 0x201, 1, cx, cy);
+    h.update("ready", { voice: "cloud" });
+    h.message(surface, 0x202, 0, cx, cy);
+    assert.match(edit.cue, /Ctrl\+Alt\+J/);
+    for (const text of ["  ", "草稿"]) {
+      edit.text = text;
+      h.click(cx, cy);
+      assert.equal(edit.text, text);
+    }
+    edit.text = "";
+    assert.deepEqual(h.actions, []);
+    h.click(cx, cy);
+    assert.deepEqual(h.actions, [{ type: "action", action: "unified", id }]);
+    assert.equal(h.windows.size, 0);
+  }
+});
+
+test("unified voice fails closed on a missing cue, a failed draft read or injected press", () => {
+  for (const override of [
+    { SetCue: () => 0 },
+    { GetWindowTextW: () => 0 },
+    ...[1, 2].map((badEdge) => {
+      let edge = 0;
+      return {
+        GetCurrentInputMessageSource(source) {
+          source[0] = 2;
+          source[1] = ++edge === badEdge ? 2 : 1;
+          return 1;
+        },
+      };
+    }),
+  ]) {
+    const h = harness(override);
+    h.update("open", { voice: "local" });
+    if (override.GetWindowTextW) [...h.windows.values()][1].text = "草稿";
+    h.click(380, 23);
+    assert.deepEqual(h.actions, []);
+    assert.equal(h.windows.size, 2);
+  }
+});
+
+test("a spoken interruption drops the prompt and its pending press without losing the session", () => {
+  const h = harness();
+  const first = "556c87c5-52df-4400-9928-cff3624318b1";
+  const next = "77a7b317-0764-45dc-912d-63b668b67bb8";
+  h.update("open");
+  h.update("confirm", {
+    text: "授权「测试」执行任务？",
+    appGrant: true,
+    voiceGrant: true,
+    approvalId: first,
+  });
+  assert.ok(h.labels.includes("仅本次会话"));
+  const [old] = h.windows.keys();
+  h.message(old, 0x201, 1, 368, 87);
+  h.update("cancelConfirm", { id: next });
+  assert.ok(h.panel.confirming());
+  h.update("cancelConfirm");
+  assert.equal(h.windows.size, 0);
+  h.update("confirm", { text: "确认本次动作？", approvalId: next });
+  const [fresh] = h.windows.keys();
+  h.message(old, 0x202, 0, 368, 87);
+  h.message(fresh, 0x202, 0, 368, 87);
+  assert.deepEqual(h.actions, []);
+  assert.ok(h.labels.includes("仅允许这一次"));
+  h.click(368, 87);
+  assert.deepEqual(h.actions, [
+    { type: "action", id, action: "approve", approvalId: next },
+  ]);
+});
+
+test("unified approval IDs follow the exact prompt including visual choices, rejection and invalid text", () => {
+  const approvalId = "bd3d65fe-318a-4aad-a624-19956b4366b4";
+  for (const [text, x, action] of [
+    ["共享窗口？", 202, "approve"],
+    ["共享窗口？", 350, "approveVisual"],
+    ["共享窗口？", 82, "decline"],
+    ["\u202e", null, "decline"],
+  ]) {
+    const h = harness();
+    h.update("open");
+    h.update("confirm", {
+      text,
+      offerVisual: true,
+      appGrant: true,
+      approvalId,
+    });
+    if (x) h.click(x, 87);
+    assert.deepEqual(h.actions, [{ type: "action", id, action, approvalId }]);
+    assert.equal(h.windows.size, 0);
   }
 });
 

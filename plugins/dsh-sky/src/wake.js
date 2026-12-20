@@ -74,7 +74,13 @@ function connectWake(onAction, browser = globalThis) {
       return request(
         "POST",
         headers,
-        method === "control" ? 140000 : method === "ask" ? 155000 : 5000,
+        method === "control"
+          ? 140000
+          : method === "ask"
+            ? 155000
+            : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
+              ? 605000
+              : 5000,
         body,
         opts.signal,
       );

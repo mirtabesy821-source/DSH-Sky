@@ -209,6 +209,21 @@ function installPreferences(ctx, React, css, active) {
       h(
         "section",
         null,
+        h("h3", null, "语音操控", h("span", null, "Ctrl + Alt + J 停止")),
+        h(
+          "p",
+          null,
+          "开启「跨应用继续听」，保持浮窗输入框为空，点「语音操控」并确认。持续收音最多 10 分钟或 120 个语段。说「暂停」「继续」「然后向下滚动」或直接说新目标。需要看画面时说「共享窗口」。",
+        ),
+        h(
+          "p",
+          null,
+          "插话会暂停后续操作并打断朗读。每次授权只在本会话、同一窗口内复用普通导航权限。敏感操作与坐标点击仍需单独确认。云端转写会上传录音，模型和转写可能计费。",
+        ),
+      ),
+      h(
+        "section",
+        null,
         h("h3", null, "电脑操作", h("span", null, "Ctrl + Alt + J 停止")),
         h(
           "p",
@@ -235,7 +250,11 @@ function installPreferences(ctx, React, css, active) {
         "section",
         null,
         h("h3", null, "语音对话"),
-        row("readOut", "朗读回复", "使用本机中文语音朗读连续对话的回复。"),
+        row(
+          "readOut",
+          "朗读回复",
+          "使用本机中文语音朗读连续对话和语音操控的回复。",
+        ),
         row(
           "duplex",
           "双工打断",

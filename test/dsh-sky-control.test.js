@@ -1,6 +1,9 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { runControl } = require("../plugins/dsh-sky/control.mjs");
+const {
+  runControl,
+  createVoiceGrants,
+} = require("../plugins/dsh-sky/control.mjs");
 const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
 const windows = { skip: process.platform !== "win32" };
 test(
@@ -400,6 +403,357 @@ function harness(t) {
   f.run = () => runControl(scope, f.options, f.deps);
   return f;
 }
+function voiceWindow(t) {
+  const f = harness(t);
+  f.selected = { ...example, dpi: 96, klass: "ExampleWindow" };
+  f.options.text = "点击搜索";
+  f.options.voiceGrants = createVoiceGrants();
+  f.deps.desktop = () => ({
+    current: () => f.selected,
+    locate: () => ({ kind: "found", target: f.selected, foreground: true }),
+  });
+  return f;
+}
+test(
+  "only the same voice session, exact window and model can reuse navigation consent",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    const original = f.options.confirm;
+    f.options.confirm = (msg, options) => {
+      assert.ok(options.voiceGrant && options.appGrant);
+      assert.match(msg, /会话/);
+      return original(msg);
+    };
+    await f.run();
+    await f.run();
+    assert.equal(f.reviews.length, 1);
+    assert.equal(f.execute.length, 2);
+    assert.equal(f.connections, 2);
+    assert.equal(f.closed, 2);
+    for (const patch of [
+      { hwnd: 321n },
+      { started: 422n },
+      { pid: 43 },
+      { tid: 99 },
+      { path: "C:\\Elsewhere\\Example.exe" },
+      { title: "不同文档" },
+      { dpi: 144 },
+      { width: 809 },
+      { klass: "Other" },
+    ]) {
+      const before = f.reviews.length;
+      f.selected = { ...f.selected, ...patch };
+      await f.run();
+      assert.equal(f.reviews.length, before + 1);
+    }
+    const before = f.reviews.length;
+    f.provider = "deepseek-official";
+    await f.run();
+    f.options.voiceGrants.clear();
+    await f.run();
+    f.options.voiceGrants = createVoiceGrants();
+    await f.run();
+    assert.equal(f.reviews.length, before + 3);
+  },
+);
+test(
+  "voice navigation cannot inherit a visual grant or authorize typing and sensitive clicks",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    f.vision = true;
+    f.allow = "visual";
+    await f.run();
+    f.allow = true;
+    await f.run();
+    assert.equal(f.reviews.length, 2);
+    f.options.text = "输入「天气」";
+    await f.run();
+    assert.equal(f.reviews.length, 3);
+    f.options.text = "点击发送";
+    await f.run();
+    assert.equal(f.reviews.length, 5);
+    assert.match(f.reviews[4], /发送/);
+    f.options.text = "点击屏幕中的蓝色图标";
+    f.allow = false;
+    await assert.rejects(f.run(), /拒绝/);
+    assert.equal(f.reviews.length, 6);
+    assert.equal(f.captures, undefined);
+    f.options.text = "点击搜索";
+    f.allow = true;
+    await f.run();
+    assert.equal(f.reviews.length, 7);
+  },
+);
+test(
+  "voice checkpoints pause before selection, model submission and dispatch, then recheck the target",
+  windows,
+  async (t) => {
+    for (const phase of ["select", "model", "execute"]) {
+      const f = voiceWindow(t);
+      if (phase === "model") {
+        f.options.text = "请找到相关内容";
+        f.outputs.push(done);
+      }
+      const waiting = Promise.withResolvers(),
+        resume = Promise.withResolvers();
+      f.options.beforeAction = async (signal) => {
+        assert.ok(signal instanceof AbortSignal);
+        if (
+          phase === "select" ||
+          (phase === "model" && f.log.at(-1)?.includes("DeepSeek 正在核对")) ||
+          (phase === "execute" && f.log.at(-1)?.startsWith("正在操作"))
+        ) {
+          waiting.resolve();
+          await resume.promise;
+        }
+      };
+      const attempt = f.run();
+      await waiting.promise;
+      if (phase === "select") {
+        assert.equal(f.reviews.length, 0);
+        f.life.abort();
+      } else {
+        assert.equal(f.observation, 1);
+        f.selected = { ...f.selected, title: "替换窗口" };
+      }
+      resume.resolve();
+      await assert.rejects(attempt);
+      assert.equal(f.submissions, undefined);
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
+  "voice grants expire after denial, takeover and mid-task revocation",
+  windows,
+  async (t) => {
+    for (const reason of ["deny", "takeover", "revoke"]) {
+      const f = voiceWindow(t);
+      await f.run();
+      f.options.beforeAction = async () => {
+        if (f.observation < 3) return;
+        if (reason === "deny") f.denied = true;
+        if (reason === "takeover") f.takeover();
+        if (reason === "revoke") f.options.voiceGrants.clear();
+      };
+      await assert.rejects(f.run());
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.reviews.length, 1);
+      f.denied = false;
+      delete f.options.beforeAction;
+      await f.run();
+      assert.equal(f.reviews.length, 2);
+    }
+  },
+);
+test(
+  "speech arriving during a final MCP check or UIA arm fences dispatch and forces a fresh guard",
+  windows,
+  async (t) => {
+    for (const native of [false, true]) {
+      for (const revoke of [false, true]) {
+        const f = voiceWindow(t);
+        const make = f.deps.backend,
+          view = f.deps.window;
+        let dispatching = false,
+          held = false,
+          calls = 0,
+          resumed = false;
+        let checked = false,
+          rearmed = false;
+        if (native) {
+          f.options.text = "请选择搜索控件";
+          f.outputs.push({ action: "click", node: 0 }, done);
+        }
+        f.options.isHeld = () => held;
+        f.options.beforeAction = async () => {
+          if (!held) return;
+          assert.equal(calls, 0);
+          held = false;
+          resumed = true;
+          if (revoke) f.selected = { ...f.selected, started: 456n };
+        };
+        f.deps.backend = (options) => {
+          const rust = make(options);
+          return {
+            ...rust,
+            async request(data) {
+              if (data.op === "nativeAction") {
+                assert.ok(checked && rearmed && !held);
+                calls++;
+                return { kind: "selected", dispatched: true };
+              }
+              const result = await rust.request(data);
+              if (
+                dispatching &&
+                !resumed &&
+                data.op === (native ? "arm" : "check")
+              )
+                held = true;
+              if (resumed && data.op === "check") checked = true;
+              if (resumed && data.op === "arm") rearmed = true;
+              return result;
+            },
+          };
+        };
+        f.deps.window = (client, target) => {
+          const driver = view(client, target);
+          return {
+            ...driver,
+            async observe(...args) {
+              const screen = await driver.observe(...args);
+              screen.nodes[0].role = "Button";
+              return screen;
+            },
+            nativeCenter: () => native && { x: 55, y: 72 },
+            async act(action, _signal, options) {
+              dispatching = true;
+              await client.beforeRun();
+              if (native)
+                return options.nativeAction({
+                  id: action.id,
+                  role: "Button",
+                  name: "搜索",
+                  rect: [45, 62, 20, 20],
+                });
+              assert.ok(checked && !held);
+              calls++;
+              return { dispatched: true };
+            },
+          };
+        };
+        if (revoke) await assert.rejects(f.run(), /改变/);
+        else await f.run();
+        assert.equal(calls, revoke ? 0 : 1);
+        assert.ok(resumed);
+      }
+    }
+  },
+);
+test(
+  "directional voice scrolling checks the requested direction at dispatch",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    await f.run();
+    const view = f.deps.window;
+    f.deps.window = (...args) => {
+      const driver = view(...args);
+      return {
+        ...driver,
+        async observe(...params) {
+          const screen = await driver.observe(...params);
+          screen.nodes[0].scrollable = true;
+          return screen;
+        },
+      };
+    };
+    f.options.text = "向下滚动";
+    await f.run();
+    assert.equal(f.reviews.length, 1);
+    assert.equal(f.execute.at(-1).lines, -1);
+    const make = f.deps.backend;
+    f.deps.backend = (options) => {
+      const backend = make(options);
+      return {
+        ...backend,
+        async request(data) {
+          const result = await backend.request(data);
+          if (result.kind === "execute") result.action.lines = 1;
+          return result;
+        },
+      };
+    };
+    await assert.rejects(f.run(), /导航/);
+    assert.equal(f.execute.length, 2);
+  },
+);
+test(
+  "a reused voice grant cannot choose a different control after a missing match",
+  windows,
+  async (t) => {
+    for (const proposal of [{ action: "click", node: 0 }, click]) {
+      const f = voiceWindow(t);
+      await f.run();
+      f.options.text = "下一页";
+      f.outputs.push(proposal);
+      await assert.rejects(f.run(), /导航/);
+      assert.equal(f.reviews.length, 1);
+      assert.equal(f.execute.length, 1);
+    }
+  },
+);
+test(
+  "a voice window can be reused in a named route only after its own approval",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    f.options.voiceGrants = createVoiceGrants();
+    const desktop = f.deps.desktop();
+    const complete = (target) => ({
+      ...target,
+      klass: "ExampleWindow",
+      dpi: 96,
+    });
+    f.deps.desktop = () => ({
+      ...desktop,
+      current: () => complete(desktop.current()),
+      locate: (...args) => {
+        const found = desktop.locate(...args);
+        return { ...found, target: complete(found.target) };
+      },
+    });
+    await f.run();
+    assert.equal(f.reviews.length, 2);
+    await f.run();
+    assert.equal(f.execute.length, 6);
+    assert.equal(f.reviews.length, 2);
+  },
+);
+test(
+  "clearing consent during MCP shutdown cannot publish a just-finished grant",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    const mcp = f.deps.mcp;
+    f.deps.mcp = (options) => {
+      const client = mcp(options);
+      return {
+        ...client,
+        async close() {
+          f.options.voiceGrants.clear();
+          await client.close();
+        },
+      };
+    };
+    await f.run();
+    f.deps.mcp = mcp;
+    await f.run();
+    assert.equal(f.reviews.length, 2);
+  },
+);
+test(
+  "a voice interruption while preparing a model request rechecks denials before submission",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    f.options.text = "请找到相关内容";
+    let preparing = false;
+    f.options.beforeAction = async () => {
+      if (preparing) f.denied = true;
+    };
+    f.deps.infer = async (_, { beforeSubmit }) => {
+      preparing = true;
+      await beforeSubmit();
+      assert.fail("model request should have been blocked");
+    };
+    await assert.rejects(f.run(), /拒绝/);
+    assert.ok(preparing);
+    assert.equal(f.execute.length, 0);
+  },
+);
 test(
   "unique foreground window avoids the countdown, local commands skip model calls",
   windows,

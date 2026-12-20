@@ -31,6 +31,7 @@ export function createEngine(
     confirm,
     onText,
     readOnly = false,
+    deepSeekOnly = false,
   }) {
     signal.throwIfAborted();
     if (
@@ -71,6 +72,11 @@ export function createEngine(
     check();
     if (!model?.model || !model.provider)
       throw Error("未找到可用的 Harness 默认模型。");
+    if (
+      deepSeekOnly &&
+      !["deepseek-account", "deepseek-official"].includes(model.provider)
+    )
+      throw Error("语音操控仅支持 DeepSeek 账号或官方 API 模型。");
     const identity = JSON.stringify([model.provider, model.model, !!screen]);
     if (route !== identity) {
       history = [];

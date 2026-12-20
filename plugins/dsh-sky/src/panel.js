@@ -12,6 +12,8 @@ function makePlugin(
     installPreferences,
     createMedia,
     controlVoice,
+    unifiedAudio,
+    runUnified,
     realtime,
     askRealtime,
   },
@@ -44,7 +46,7 @@ function makePlugin(
         return;
       }
       if (current) return;
-      if (event.action === "controlMic") {
+      if (event.action === "controlMic" || event.action === "unified") {
         // Only a fresh job for a palette with a known speech service may start capture.
         if (
           !paletteId ||
@@ -108,6 +110,7 @@ function makePlugin(
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
       const control = event.action === "controlMic";
+      const unified = event.action === "unified";
       const visual = continuous || event.action === "chat";
       let view,
         media,
@@ -200,13 +203,20 @@ function makePlugin(
       let result;
       try {
         check();
+        if (unified && !prefs.background)
+          throw Error("请先在 DSH-Sky 设置开启「跨应用继续听」。");
         if (!prefs.background) globalThis.addEventListener("blur", blur);
-        else if (control)
+        else if (control || unified)
           unsubscribe = preferences.subscribe(() => {
-            if (!preferences.getSnapshot().background) interrupt();
+            const current = preferences.getSnapshot();
+            if (
+              !current.background ||
+              (unified && prefs.readOut && !current.readOut)
+            )
+              interrupt();
           });
         await verifyVoice();
-        if (continuous) {
+        if (continuous || unified) {
           if (provider.cloud && provider.id !== "deepseek-asr")
             throw Error("实时模式仅支持 DeepSeek 转写或本地转写。");
           media = await createMedia();
@@ -235,7 +245,26 @@ function makePlugin(
           reply,
           speak: prefs.readOut ? readReply : null,
         };
-        if (continuous) {
+        if (unified) {
+          expiry = setTimeout(
+            () => cancel("语音操控已达十分钟，已停止。"),
+            600000,
+          );
+          await runUnified({
+            ...options,
+            job: event.job,
+            unifiedAudio,
+            media,
+            provider,
+            verifyVoice,
+            openView,
+            motion: prefs.motion,
+            readOut: prefs.readOut,
+            transcribe: speech.transcribe,
+            post: (method, opts) => wake.post(method, event, opts),
+            fail: (error) => cancel(error.message),
+          });
+        } else if (continuous) {
           if (!same(provider, await speech.voice(signal)))
             throw Error("转写设置已改变，请重新确认。");
           check();

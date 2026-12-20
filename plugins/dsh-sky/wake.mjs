@@ -2,7 +2,8 @@ import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 import { createVision } from "./vision.mjs";
-import { runControl } from "./control.mjs";
+import { runControl, createVoiceGrants } from "./control.mjs";
+import { createDialogue } from "./dialogue.mjs";
 import { prepareCuaMcp } from "./cua-mcp.mjs";
 import { parseLaunch, launch, checkTarget } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
@@ -22,6 +23,9 @@ const states = new Set([
   "realtime",
   "controlling",
   "operating",
+  "unified",
+  "unifiedChoosing",
+  "unifiedSharing",
 ]);
 const voices = new Set(["off", "local", "cloud"]);
 export function isDesktop(p) {
@@ -104,6 +108,9 @@ export function createWake(worker, engine, vision, control, prepare) {
     const old = job;
     job = null;
     old?.ctl.abort();
+    clearTimeout(old?.deadline);
+    old?.grants?.clear();
+    if (old?.mode === "unified") engine.clear();
     discardPrepared();
     approval?.(false);
     idle();
@@ -152,7 +159,13 @@ export function createWake(worker, engine, vision, control, prepare) {
         clearTimeout(timer);
         pending = null;
         if (!ok || job !== task) return reject(Error("未能确认状态浮条。"));
-        vision.status(value);
+        vision.status(
+          value === "unifiedChoosing"
+            ? "choosing"
+            : value === "unifiedSharing"
+              ? "sharing"
+              : value,
+        );
         resolve();
       };
       worker.postMessage({ type: "status", value });
@@ -161,7 +174,7 @@ export function createWake(worker, engine, vision, control, prepare) {
   function confirm(
     task,
     prompt,
-    { offerVisual = false, appGrant = false, avoidY } = {},
+    { offerVisual = false, appGrant = false, voiceGrant = false, avoidY } = {},
   ) {
     if (
       job !== task ||
@@ -171,6 +184,7 @@ export function createWake(worker, engine, vision, control, prepare) {
     )
       return Promise.resolve(false);
     return new Promise((resolve) => {
+      const approvalId = task.mode === "unified" ? randomUUID() : undefined;
       // Only a click in the worker can complete a confirmation. The web route
       // never accepts an approval, a program path or a click coordinate.
       const timer = setTimeout(() => {
@@ -184,7 +198,10 @@ export function createWake(worker, engine, vision, control, prepare) {
             (ok === "visual" ? (offerVisual ? "visual" : false) : ok === true),
         );
       };
+      approval.id = approvalId;
       palette("confirm", prompt, {
+        ...(approvalId ? { approvalId } : {}),
+        ...(approvalId && appGrant && voiceGrant ? { voiceGrant: true } : {}),
         ...(offerVisual ? { offerVisual: true } : {}),
         ...(appGrant ? { appGrant: true } : {}),
         ...(Number.isSafeInteger(avoidY) ? { avoidY } : {}),
@@ -284,6 +301,142 @@ export function createWake(worker, engine, vision, control, prepare) {
         : "本机决策")
     );
   }
+  function setupDialogue(task) {
+    const signal = task.ctl.signal;
+    task.grants = createVoiceGrants();
+    task.deadline = setTimeout(() => {
+      if (task === job) close();
+    }, 600000);
+    task.deadline.unref();
+    task.dialogue = createDialogue({
+      signal,
+      shared: () => task.sharing,
+      cancelApproval() {
+        if (!approval || !approval.id) return false;
+        approval(false);
+        palette("cancelConfirm");
+        return true;
+      },
+      async perform(plan, { signal, beforeAction, extra, active, isHeld }) {
+        const caption = (text) => {
+          if (job === task && active())
+            palette("caption", text.slice(0, 220).toWellFormed());
+        };
+        const review = (prompt, options) => {
+          signal.throwIfAborted();
+          // Rust may already be paused for the physical approval. Don't
+          // extend that unguarded time while waiting for recognition.
+          if (isHeld()) return false;
+          return confirm(task, prompt, options);
+        };
+        const text = plan.text;
+        if (plan.kind === "control") {
+          if (task.sharing) throw Error("请先结束共享。");
+          return control({
+            text,
+            signal,
+            beforeAction,
+            isHeld,
+            confirm: review,
+            caption,
+            voiceGrants: task.grants,
+          });
+        }
+        const screen = extra ? vision.context(extra.token, task.id) : null;
+        if (
+          extra &&
+          (!screen ||
+            !Array.isArray(extra.frames) ||
+            !extra.frames.length ||
+            extra.frames.length > 3 ||
+            !Number.isSafeInteger(extra.seq) ||
+            ++task.images > 8)
+        )
+          throw Error("共享已失效或达到八轮上限。");
+        if (plan.kind === "mark" && !screen) throw Error("共享已结束。");
+        let preview = "",
+          last = 0;
+        return engine.ask({
+          text,
+          screen,
+          signal,
+          frames: extra?.frames,
+          seq: extra?.seq,
+          deepSeekOnly: true,
+          readOnly: !["launch", "mark"].includes(plan.kind),
+          confirm: review,
+          onText: (delta) => {
+            preview += delta;
+            if (Date.now() - last > 160) {
+              last = Date.now();
+              caption(preview.split("[[")[0].slice(-120));
+            }
+          },
+        });
+      },
+    });
+    notify("unified", { id: desk.id, job: task.id });
+  }
+  async function voicePacket(task, method, req, peer, reply) {
+    if (!task.dialogue || !task.listening) return reply(409);
+    const body = await readRequest(
+      req,
+      method === "voiceView" ? 13 * 1024 * 1024 : 4096,
+    );
+    if (job !== task || peer.signal.aborted) return reply(409);
+    const { turn } = body;
+    if (!Number.isSafeInteger(turn) || turn < 1) return reply(400);
+    const allowed =
+      method === "voiceTurn"
+        ? ["turn", "text"]
+        : method === "voiceView"
+          ? ["turn", "token", "seq", "frames"]
+          : ["turn"];
+    if (Object.keys(body).some((key) => !allowed.includes(key)))
+      return reply(400);
+    if (method === "voiceEdge") {
+      task.dialogue.edge(turn);
+      task.latest = turn;
+      palette("caption", "正在听 · 已暂停后续动作");
+      return reply(200);
+    }
+    if (turn < task.latest) return reply(200, { superseded: true });
+    const disconnect = () => {
+      if (job === task && task.latest === turn) close("suspend");
+    };
+    peer.signal.addEventListener("abort", disconnect, { once: true });
+    try {
+      const result =
+        method === "voiceTurn"
+          ? await task.dialogue.submit(turn, body.text)
+          : await task.dialogue.complete(
+              method,
+              turn,
+              method === "voiceView" ? body : undefined,
+            );
+      if (job !== task || peer.signal.aborted) return reply(409);
+      if (task.latest !== turn) return reply(200, { superseded: true });
+      if (result.ended) {
+        task.ended = true;
+        pending?.(false);
+        task.listening = task.sharing = task.choosing = false;
+        task.grants.clear();
+        vision.status("idle");
+        engine.clear();
+      }
+      if (result.answer) {
+        task.last = result.answer
+          .split("[[box:")[0]
+          .trim()
+          .slice(0, 4000)
+          .toWellFormed();
+        palette("caption", task.last);
+      }
+      return reply(200, result);
+    } finally {
+      peer.signal.removeEventListener("abort", disconnect);
+    }
+  }
   function begin(mode, text) {
     if (job || !desk) return;
     if (mode !== "control" && mode !== "controlMic") discardPrepared();
@@ -298,7 +451,23 @@ export function createWake(worker, engine, vision, control, prepare) {
       count: 0,
     });
     renew();
-    if (mode === "send" || mode === "control") {
+    if (mode === "unified") {
+      engine.clear();
+      const voice =
+        task.voice === "cloud"
+          ? "DeepSeek 云端转写会上传录音，可能计费。"
+          : "本机转写。";
+      void confirm(
+        task,
+        "开启语音操控？" +
+          voice +
+          "持续收音最多10分钟。口令可操作获准窗口，插话可改目标。模型可能计费。按 Ctrl+Alt+J 停止。",
+      ).then((ok) => {
+        if (task !== job) return;
+        if (!ok) return done(task, "reply", "已取消，未开始收音。");
+        setupDialogue(task);
+      });
+    } else if (mode === "send" || mode === "control") {
       void status(task, mode === "control" ? "operating" : "working")
         .then(() =>
           mode === "control" ? operate(task, text) : ask(task, { text }),
@@ -329,6 +498,11 @@ export function createWake(worker, engine, vision, control, prepare) {
     if (msg.type !== "action" || !desk || msg.id !== desk.id) return;
     const action = msg.action;
     if (action === "close" || action === "stop") return close();
+    if (
+      ["approve", "decline", "approveVisual"].includes(action) &&
+      approval?.id !== msg.approvalId
+    )
+      return;
     if (action === "approveVisual") return approval?.("visual");
     if (action === "approve" || action === "decline")
       return approval?.(action === "approve");
@@ -342,6 +516,7 @@ export function createWake(worker, engine, vision, control, prepare) {
         "realtime",
         "control",
         "controlMic",
+        "unified",
       ].includes(action)
     )
       return;
@@ -425,10 +600,35 @@ export function createWake(worker, engine, vision, control, prepare) {
       )
         return reply(409);
       try {
+        if (task.ended && method !== "finish" && method !== "stop")
+          return reply(409);
         if (method === "status") {
           const value = req.headers["x-dsh-sky-state"];
           if (!states.has(value)) return reply(400);
-          if (task.mode === "controlMic") {
+          if (task.mode === "unified") {
+            if (
+              !task.dialogue ||
+              !["unified", "unifiedChoosing", "unifiedSharing"].includes(value)
+            )
+              return reply(409);
+            if (
+              value !== "unified" &&
+              (!task.listening ||
+                !task.dialogue.expectView() ||
+                (value === "unifiedChoosing"
+                  ? task.choosing || task.sharing
+                  : !task.choosing))
+            )
+              return reply(409);
+            await status(task, value);
+            if (task.ended || job !== task) return reply(409);
+            if (task.sharing && value === "unified") engine.clear();
+            task.listening = true;
+            task.choosing = value === "unifiedChoosing";
+            task.sharing = value === "unifiedSharing";
+            if (task.sharing) task.images = 0;
+          } else if (value.startsWith("unified")) return reply(400);
+          else if (task.mode === "controlMic") {
             const phases = ["listening", "transcribing", "controlling"];
             if (value !== phases[task.count]) return reply(409);
             await status(task, value);
@@ -443,6 +643,15 @@ export function createWake(worker, engine, vision, control, prepare) {
         if (method === "stop") {
           close();
           return reply(200);
+        }
+        if (task.mode === "unified" && method !== "finish") {
+          if (
+            !["voiceEdge", "voiceTurn", "voiceView", "voiceRelease"].includes(
+              method,
+            )
+          )
+            return reply(400);
+          return await voicePacket(task, method, req, peer, reply);
         }
         // Only the native button can issue this job. Reserve it synchronously
         // before reading the body so two requests cannot race to submit it.
@@ -528,7 +737,8 @@ export function createWake(worker, engine, vision, control, prepare) {
   };
   return {
     route,
-    active: (id) => job?.id === id && job.visual,
+    active: (id) =>
+      job?.id === id && (job.visual || !!job.choosing || !!job.sharing),
     describe: (id) =>
       job?.id === id
         ? { realtime: job.mode === "realtime", voice: job.voice }

@@ -85,6 +85,94 @@ function uniqueTarget(nodes, name) {
 const office = /^(?:WINWORD|EXCEL|POWERPNT)\.EXE$/i;
 const tabName =
   /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
+// Only the desktop controller owns this capability. Never transfer a CUA
+// handle, a visual grant or an action approval from one utterance to another.
+const voiceSessions = new WeakMap();
+export function createVoiceGrants() {
+  const state = { windows: new Map() };
+  const grants = Object.freeze({
+    clear() {
+      // Retire this map even when the task is already shutting down. Late
+      // cleanup from that task cannot publish a grant into the next turn.
+      state.windows = new Map();
+      state.active?.abort(Error("本次语音授权已撤销。"));
+    },
+  });
+  voiceSessions.set(grants, state);
+  return grants;
+}
+function completeTarget(target) {
+  return (
+    typeof target.hwnd === "bigint" &&
+    target.hwnd > 0n &&
+    typeof target.started === "bigint" &&
+    target.started > 0n &&
+    [target.app, target.path, target.title, target.klass].every(
+      (s) => typeof s === "string" && s.trim(),
+    ) &&
+    [target.pid, target.tid, target.dpi, target.width, target.height].every(
+      (v) => Number.isSafeInteger(v) && v > 0,
+    ) &&
+    [target.x, target.y].every(Number.isSafeInteger)
+  );
+}
+const navigationLabel =
+  /^(?:下一页|上一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新|next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoomin|zoomout)$/i;
+// Narrow both the *request* and the eventual action. A planner cannot
+// upgrade a request for page navigation into a write or another click.
+function voiceNavigation(text, app, ordered) {
+  const goal = text
+    .trim()
+    .replace(/^(?:请\s*)?(?:帮我\s*)?先?/, "")
+    .replace(/。$/, "");
+  if (/^(?:向下滚动(?:一下)?|往下滚动|下滚)$/.test(goal)) return { lines: -1 };
+  if (/^(?:向上滚动(?:一下)?|往上滚动|上滚)$/.test(goal)) return { lines: 1 };
+  if (office.test(app) && ribbonSequence(goal, ordered))
+    return { ribbon: true };
+  const named =
+    /^在\s*([\p{L}\p{N}.+_-]{1,32}?)\s*[中里内]?\s*((?:点击|单击).+)$/u.exec(
+      goal,
+    );
+  const label =
+    singleTarget(goal) ||
+    (named && matchesApplication(named[1], app) && singleTarget(named[2]));
+  if (label && navigationLabel.test(label)) return { label };
+  if (label && office.test(app) && tabName.test(label))
+    return { label, ribbon: true };
+  if (
+    ordered &&
+    goal.split(/[,，;；]/).every((clause) => {
+      const name = /(?:点击|单击)\s*(?:表示(.+)的按钮|([\p{L}\p{N}]+))$/u.exec(
+        clause.trim(),
+      );
+      return name && navigationLabel.test(name[1] || name[2]);
+    })
+  )
+    return { ordered: true };
+}
+function checkNavigation(nav, nodes, action) {
+  const node = nodes.find((n) => n.id === action.id);
+  if (!node) return false;
+  if (nav.lines)
+    return (
+      action.kind === "scroll" &&
+      action.lines === nav.lines &&
+      node.scrollable === true
+    );
+  if (
+    action.kind !== "click" ||
+    (nav.label && node.name !== nav.label) ||
+    nodes.some((n) => n !== node && n.name === node.name)
+  )
+    return false;
+  if (nav.ribbon) return node.role === "TabItem" && tabName.test(node.name);
+  return (
+    navigationLabel.test(node.name) &&
+    /^(Button|TabItem|TreeItem|ListItem|Edit|Hyperlink|MenuItem)$/.test(
+      node.role,
+    )
+  );
+}
 // Narrow the read only when the *entire* request names Office tabs. A
 // current-window sequence never authorizes a background window switch.
 function ribbonSequence(text, ordered) {
@@ -130,16 +218,31 @@ const production = {
   delay: (ms, signal) => sleep(ms, null, { signal }),
 };
 
-// Issued only from the native control button. Nothing here consumes a chat
+// Issued only from native control or unified voice. Nothing here consumes a chat
 // session, a chat API or a remote "approve" command.
 export async function runControl(
   scope,
-  { text, signal: outer, confirm, caption, onTiming, prepared },
+  {
+    text,
+    signal: outer,
+    confirm,
+    caption,
+    onTiming,
+    prepared,
+    voiceGrants,
+    beforeAction,
+    isHeld,
+  },
   deps = production,
 ) {
   outer.throwIfAborted();
   if (!validGoal(text)) throw Error("请提供不超过 500 个字符的单行任务。");
   const local = new AbortController();
+  const voice = voiceSessions.get(voiceGrants);
+  if (voiceGrants !== undefined && (!voice || voice.active))
+    throw Error("语音授权无效或上一个操作尚未结束。");
+  if (voice) voice.active = local;
+  const windows = voice?.windows;
   const signal = AbortSignal.any([outer, local.signal]);
   const timer = setTimeout(
     () => local.abort(Error("任务已达两分钟，已停止。")),
@@ -240,7 +343,7 @@ export async function runControl(
     )
       throw Error(unavailable);
   }
-  async function verify(checkGuard = true) {
+  async function verifyWindow(checkGuard) {
     pinned();
     await checkTarget(scope, current.target.app);
     pinned();
@@ -259,6 +362,7 @@ export async function runControl(
       : desktop.current();
     if (
       !sameWindow(target, current.target) ||
+      (current.reuse && target.title !== current.reuse.title) ||
       (current.observedTitle !== undefined &&
         target.title !== current.observedTitle)
     )
@@ -266,8 +370,24 @@ export async function runControl(
     if (checkGuard) await request({ op: "check" });
     return target;
   }
+  // Speech can start during either native round trip. A resumed operation
+  // must redo the entire check and arm sequence, never reuse the old permit.
+  async function verify({ armTarget = false } = {}) {
+    for (;;) {
+      signal.throwIfAborted();
+      if (beforeAction) await beforeAction(signal);
+      const target = await verifyWindow(true);
+      if (!isHeld?.()) {
+        if (!armTarget) return target;
+        await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+        if (!isHeld?.()) return target;
+      }
+      if (!beforeAction) throw Error("语音操作仍在暂停，已停止。");
+    }
+  }
   async function arm() {
-    const target = await verify(false);
+    // Rearm immediately after a physical approval before any speech wait.
+    const target = await verifyWindow(false);
     await request({
       op: "arm",
       hwnd: Number((foregroundGuard ?? target).hwnd),
@@ -323,16 +443,34 @@ export async function runControl(
       return false;
     const label = current.target.app;
     if (label.length > 32) return false;
+    const session = voice && completeTarget(current.target);
+    const saved = session && windows.get(label);
+    const nav = saved && !needsImage && voiceNavigation(text, label, ordered);
+    if (
+      nav &&
+      saved.appName === appName &&
+      saved.provider === model.provider &&
+      saved.model === model.model &&
+      sameWindow(saved.target, current.target) &&
+      saved.target.title === current.observedTitle
+    ) {
+      current.reuse = { nav, title: saved.target.title };
+      await verify({ armTarget: !!(current.ribbonGrant && foregroundGuard) });
+      current.granted = true;
+      return true;
+    }
     const who = appName === label ? label : appName + " / " + label;
     const offerVisual = model.vision === true && !foregroundGuard;
-    const suffix =
-      (foregroundGuard
-        ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
-        : ordered
-          ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
-          : "仅本任务允许按需启动、连续操作。") +
-      "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
-      (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
+    const suffix = session
+      ? "允许本条任务。仅控件可在本次语音会话复用此窗口的普通导航，可用原生 UIA、后台导航或置前并核对通知头。任务和控件名可发给 DeepSeek，可能计费。" +
+        (offerVisual ? "画面仅限本条，截图可能上传和缓存。" : "")
+      : (foregroundGuard
+          ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
+          : ordered
+            ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
+            : "仅本任务允许按需启动、连续操作。") +
+        "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
+        (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
     const header = "授权「" + who + "」";
     const room = 165 - header.length - suffix.length - 7;
     if (room < 14) return false;
@@ -348,18 +486,30 @@ export async function runControl(
         compact(text, room - title.length) +
         "？" +
         suffix,
-      { appGrant: true, offerVisual },
+      { appGrant: true, offerVisual, ...(session ? { voiceGrant: true } : {}) },
     );
     if (!accepted) return false;
     current.granted = true;
     current.visualGrant = accepted === "visual";
-    if (current.ribbonGrant && foregroundGuard) {
-      await verify();
-      await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+    if (session) {
+      windows.delete(label);
+      if (!current.visualGrant)
+        current.consent = {
+          appName,
+          provider: model.provider,
+          model: model.model,
+          target: { ...current.target },
+        };
     }
+    if (current.ribbonGrant && foregroundGuard)
+      await verify({ armTarget: true });
     return true;
   }
   async function choose(name) {
+    if (beforeAction) {
+      await beforeAction(signal);
+      pinned();
+    }
     const matches = apps.filter(
       (entry) => name && matchesApplication(name, entry.target.app),
     );
@@ -520,10 +670,9 @@ export async function runControl(
   async function dispatchNative(data) {
     if (!useNative() || !current.nativeTarget || !invokePoint)
       throw Error(changed);
-    await verify();
     // Arm only after the MCP binding round trip so its latency cannot
     // consume the one-use handoff window.
-    await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+    await verify({ armTarget: true });
     nativeInFlight = true;
     let receipt;
     try {
@@ -639,6 +788,7 @@ export async function runControl(
         ? nativeTarget(current.target, title)
         : undefined;
     current.nativeTabs = screen.nativeTabs;
+    if (current.reuse) current.reuse.nodes = screen.nodes;
     if (current.nativeTabs && (!current.nativeTarget || !ribbon))
       throw Error(changed);
     const next = await request({
@@ -666,9 +816,7 @@ export async function runControl(
       signal,
       confirm: grant,
       async beforeRun() {
-        await verify();
-        if (invokePoint && !nativeDispatch)
-          await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+        await verify({ armTarget: !!invokePoint && !nativeDispatch });
       },
     };
     client = prepared ? prepared.claim(gates) : deps.mcp(gates);
@@ -720,12 +868,23 @@ export async function runControl(
           break;
         }
         case "confirm":
+          if (current.reuse)
+            throw Error("本次语音授权仅限普通导航，请重新说明任务。");
           if (!(await review(next.prompt, {}, next.point)))
             throw Error("已取消该步骤，任务已停止。");
           next = await request({ op: "approve" });
           break;
         case "execute": {
           await verify();
+          if (current.reuse) {
+            const { nav, nodes, dispatched } = current.reuse;
+            if (
+              (dispatched && !nav.ordered && !(nav.ribbon && !nav.label)) ||
+              !checkNavigation(nav, nodes, next.action)
+            )
+              throw Error("此操作超出语音导航授权，已停止。");
+            current.reuse.dispatched = true;
+          }
           caption("正在操作 " + current.target.app + " · 移动鼠标可接管");
           const tab = ribbonNodes?.find(
             (n) => n.id === next.action.id && n.role === "TabItem",
@@ -820,6 +979,8 @@ export async function runControl(
           break;
         }
         case "switch":
+          if (current?.reuse && !ordered)
+            throw Error("本条导航不允许切换应用。");
           await choose(next.app);
           next = await request({ op: "switched" });
           break;
@@ -832,14 +993,30 @@ export async function runControl(
     }
     signal.throwIfAborted();
   }
+  let completed = false;
   try {
-    return await Promise.race([stopped.promise, run()]);
+    const result = await Promise.race([stopped.promise, run()]);
+    signal.throwIfAborted();
+    completed = true;
+    return result;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
     local.abort();
     pendingOverlay?.dispose();
     pendingOverlay = undefined;
-    await Promise.all([client?.close(), rust?.close()]);
+    try {
+      await Promise.all([client?.close(), rust?.close()]);
+      if (windows && completed && !outer.aborted) {
+        for (const entry of apps) {
+          if (entry.consent) windows.set(entry.target.app, entry.consent);
+        }
+      } else windows?.clear();
+    } catch (error) {
+      windows?.clear();
+      throw error;
+    } finally {
+      if (voice) voice.active = undefined;
+    }
   }
 }

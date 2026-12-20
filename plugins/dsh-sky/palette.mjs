@@ -172,6 +172,7 @@ const controlWidth =
   (width - 28 - controlGap * (controls.length - 1)) / controls.length;
 const controlLeft = (i) => 14 + (controlWidth + controlGap) * i;
 const realtimeButton = [256, 8, 84, 30];
+const unifiedButton = [345, 8, 72, 30];
 function plainText(text) {
   if (typeof text !== "string") return "";
   return text
@@ -288,7 +289,15 @@ function paletteImage(win, scale, voice, reading, isError) {
       true,
       true,
     );
-    label("Ctrl+Alt+J", 342, 8, 78, 30, 0xa1b8d8, 13, false, true);
+    rounded(...unifiedButton, 10, ready ? 0x225adc : background);
+    label(
+      "语音操控",
+      ...unifiedButton,
+      ready ? 0xffffff : 0x8399b9,
+      13,
+      true,
+      true,
+    );
     label("×", 420, 6, 34, 34, 0xddeaff, 22, false, true);
     rounded(14, 45, 436, 45, 13, 0xffffff);
     rounded(372, 50, 73, 35, 10, 0x225adc);
@@ -367,7 +376,7 @@ function paletteImage(win, scale, voice, reading, isError) {
 }
 
 const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
-function confirmationImage(win, scale, lines, offerVisual) {
+function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
   const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
     label("DSH-Sky   /   本机操作确认", 19, 6, 280, 27, 0xffce91, 14, true);
@@ -386,7 +395,11 @@ function confirmationImage(win, scale, lines, offerVisual) {
     label("取消", 14, y, 212, 35, 0x12213d, 14, true, true);
     rounded(236, y, 214, 35, 11, 0x304867);
     label(
-      lines[0].startsWith("授权「") ? "仅允许本次任务" : "仅允许这一次",
+      voiceGrant
+        ? "仅本次会话"
+        : lines[0].startsWith("授权「")
+          ? "仅允许本次任务"
+          : "仅允许这一次",
       236,
       y,
       214,
@@ -402,6 +415,8 @@ function confirmationImage(win, scale, lines, offerVisual) {
 export function createPalette(win, post) {
   let id, surface, field, editFont, scale;
   let confirm,
+    approvalId,
+    voiceGrant = false,
     reading,
     offerVisual = false,
     avoidY;
@@ -416,6 +431,8 @@ export function createPalette(win, post) {
     if (surface && !win.DestroyWindow(surface)) failed = true;
     if (editFont && !win.DeleteObject(editFont)) failed = true;
     surface = field = editFont = pressed = confirm = avoidY = undefined;
+    approvalId = undefined;
+    voiceGrant = false;
     offerVisual = false;
     note = "";
     reading = undefined;
@@ -478,7 +495,7 @@ export function createPalette(win, post) {
     }
     const px = (n) => Math.round(n * scale);
     const image = confirm
-      ? confirmationImage(win, scale, confirm, offerVisual)
+      ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
       : paletteImage(win, scale, voice, reading, isError);
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
@@ -534,8 +551,8 @@ export function createPalette(win, post) {
       0x1501,
       1,
       voice === "off"
-        ? "输入任务，点电脑操作或按回车问答"
-        : "输入任务点电脑操作，留空点它会开麦",
+        ? "输入任务点电脑操作 · Ctrl+Alt+J"
+        : "电脑操作留空开麦 · Ctrl+Alt+J 停止",
     );
     const previous = editFont;
     editFont = font(win, px(16));
@@ -563,9 +580,23 @@ export function createPalette(win, post) {
       voice = "off";
     } else if (message.id !== id) return;
     if (message.value === "close") return dispose();
+    if (message.value === "cancelConfirm") {
+      // Barge-in retires this prompt, not the palette or the live stop bar.
+      if (confirm) hide();
+      return;
+    }
     if (message.value === "confirm") {
       hide();
       const { text } = message;
+      if (message.approvalId !== undefined) {
+        if (
+          typeof message.approvalId !== "string" ||
+          !requestId.test(message.approvalId)
+        )
+          return post({ type: "action", id, action: "decline" });
+        approvalId = message.approvalId;
+        voiceGrant = message.appGrant === true && message.voiceGrant === true;
+      }
       if (
         typeof text !== "string" ||
         text.length > (message.appGrant === true ? 165 : 90) ||
@@ -573,7 +604,12 @@ export function createPalette(win, post) {
         !text.isWellFormed() ||
         /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
       )
-        return post({ type: "action", id, action: "decline" });
+        return post({
+          type: "action",
+          id,
+          action: "decline",
+          ...(approvalId && { approvalId }),
+        });
       offerVisual = message.offerVisual === true;
       avoidY = message.avoidY;
       confirm = text.match(/.{1,23}/gu);
@@ -619,10 +655,12 @@ export function createPalette(win, post) {
   function act(action) {
     if (!surface || !id) return;
     if (confirm) {
+      const prompt = approvalId;
       hide();
       post({
         type: "action",
         id,
+        ...(prompt && { approvalId: prompt }),
         action: ["approve", "approveVisual"].includes(action)
           ? action
           : "decline",
@@ -655,7 +693,7 @@ export function createPalette(win, post) {
       render();
       return;
     }
-    if (!text && action === "control") {
+    if (!text && (action === "control" || action === "unified")) {
       // A failed text read also returns zero. Check WM_GETTEXTLENGTH on
       // our own edit and require an explicit, visible voice prompt.
       if (
@@ -664,12 +702,15 @@ export function createPalette(win, post) {
         !cueVisible ||
         Number(win.SendMessageW(field, 0xe, 0, 0)) !== 0
       ) {
-        note = "请输入任务，再点电脑操作。";
+        note =
+          action === "unified"
+            ? "请清空输入框并确认转写方式后再试。"
+            : "请输入任务，再点电脑操作。";
         isError = true;
         render();
         return;
       }
-      action = "controlMic";
+      if (action === "control") action = "controlMic";
     }
     if (
       (text && !acceptsText) ||
@@ -702,8 +743,10 @@ export function createPalette(win, post) {
       return;
     }
     if (x >= 420 && x < 454 && y >= 6 && y < 40) return "close";
-    const [left, top, w, h] = realtimeButton;
-    if (x >= left && x < left + w && y >= top && y < top + h) return "realtime";
+    const inside = ([left, top, w, h]) =>
+      x >= left && x < left + w && y >= top && y < top + h;
+    if (inside(realtimeButton)) return "realtime";
+    if (inside(unifiedButton)) return "unified";
     if (x >= 372 && x < 445 && y >= 50 && y < 85) return "send";
     if (reading?.pages > 1 && y >= reading.footer && y < reading.footer + 28) {
       if (x >= 19 && x < 107) return "previous";
@@ -744,7 +787,8 @@ export function createPalette(win, post) {
       if (
         action === "approve" ||
         action === "approveVisual" ||
-        action === "control"
+        action === "control" ||
+        action === "unified"
       ) {
         // Query the origin of this particular queued pointer event. Reject
         // posted or injected input and unknown sources on either edge.

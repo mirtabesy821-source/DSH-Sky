@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-Sky",
-    "description": "DeepSeek Harness 后台助手。按 Ctrl + Alt + J 唤醒或停止。电脑操作支持自动选窗、本机快速操作和可选视觉辅助，不写入聊天。"
+    "description": "DeepSeek Harness 后台助手。按 Ctrl + Alt + J 唤醒或停止。语音操控支持连续提问、共享窗口、追加指令与插话改目标，不写入聊天。"
   }
 }
