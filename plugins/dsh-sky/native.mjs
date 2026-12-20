@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { labels, captureStates } from "./status.mjs";
 import { windowsLibraries } from "./capture.mjs";
 import { bindOverlay, drawLayer } from "./overlay.mjs";
 import {
@@ -7,30 +8,13 @@ import {
   fitWidth,
   withCaption,
   statusImage,
+  paintMeter,
 } from "./palette.mjs";
 
 const hotkey = 1;
 const noRepeatCtrlAlt = 0x4000 | 2 | 1;
 const topmostTool = 0x08000000 | 0x80000 | 0x80 | 8; // NOACTIVATE | LAYERED | TOOLWINDOW | TOPMOST
 const popup = 0x80000000 + 0x100; // SS_NOTIFY, the whole pill is clickable
-const labels = {
-  choosing: ["请切到目标窗口", "Switch to window"],
-  sharing: ["窗口共享中", "Sharing"],
-  seeing: ["共享中 · 正在听", "Sharing + Mic"],
-  realtime: ["窗口共享 · 正在听", "Sharing window + Mic"],
-  unified: ["正在听", "Listening"],
-  unifiedChoosing: ["请选择窗口 · 收音中", "Choose window + Mic"],
-  unifiedSharing: ["窗口共享 · 正在听", "Sharing window + Mic"],
-  controlling: ["电脑操作 · 正在听", "Control + Mic"],
-  operating: ["电脑操作中", "Computer control"],
-  duplex: ["边听边读", "Listening + TTS"],
-  sharingDuplex: ["共享 · 边听边读", "Share + Mic + TTS"],
-  listening: ["正在听", "Listening"],
-  transcribing: ["正在转写", "Transcribing"],
-  sending: ["正在发送", "Sending"],
-  working: ["正在执行", "Working"],
-  speaking: ["正在朗读", "Speaking"],
-};
 
 // Load only the DLL bridge bundled with the Windows x64 Desktop Host.
 export function bindWindows(anchor) {
@@ -86,7 +70,67 @@ export function bindWindows(anchor) {
   };
 }
 
-function show(win, hwnd, value, caption) {
+// The center bar responds first. Neighbors follow the same measured signal
+// over the next four pump ticks. No oscillator or extra timer runs at rest.
+export function createMeter() {
+  const idle = [4, 7, 10, 7, 4];
+  const range = [13, 17, 20, 18, 12];
+  const delay = [3, 1, 0, 2, 4];
+  const history = new Float32Array(5);
+  const heights = idle.slice();
+  let layer,
+    paint,
+    target = 0,
+    last = 0,
+    moving = false;
+  function reset() {
+    layer = paint = undefined;
+    history.fill(0);
+    heights.splice(0, 5, ...idle);
+    moving = false;
+    target = last = 0;
+  }
+  return {
+    reset,
+    attach(image, scale, pillWidth, sharing) {
+      layer = image;
+      paint = paintMeter(layer, scale, pillWidth, sharing);
+      paint(heights);
+    },
+    push(level, now) {
+      if (!paint || !Number.isInteger(level) || level < 0 || level > 31) return;
+      target = level / 31;
+      last = now;
+      if (target) moving = true;
+    },
+    draw(win, hwnd, now) {
+      if (!moving || !layer) return;
+      // Release even if a zero packet was lost or the track was muted.
+      if (now - last > 260 || now < last) target = 0;
+      history.copyWithin(1, 0, 4);
+      const amplitude = history[0];
+      const next =
+        amplitude + (target - amplitude) * (target > amplitude ? 0.74 : 0.36);
+      history[0] = next < 0.015 ? 0 : next;
+      let changed = false;
+      moving = target > 0;
+      for (let i = 0; i < heights.length; i++) {
+        const level = history[delay[i]];
+        const height = idle[i] + Math.round(range[i] * level);
+        if (level > 0) moving = true;
+        if (height !== heights[i]) changed = true;
+        heights[i] = height;
+      }
+      if (changed) {
+        paint(heights);
+        drawLayer(win, hwnd, layer);
+      }
+    },
+  };
+}
+
+function show(win, hwnd, value, caption, meter = createMeter()) {
+  if (!captureStates.has(value)) meter.reset();
   if (value === "idle") {
     win.ShowWindow(hwnd, 0);
     return !win.IsWindowVisible(hwnd);
@@ -102,19 +146,18 @@ function show(win, hwnd, value, caption) {
   const scale = Math.min(dpiScale, fitWidth(area));
   if (!(scale >= 0.75 && dpiScale <= 6)) return false;
   const gap = Math.round(10 * scale);
-  const image = withCaption(
-    win,
-    scale,
-    statusImage(win, scale, label, zh, /shar|seeing|realtime/i.test(value)),
-    caption,
-  );
+  const sharing = /shar|seeing|realtime/i.test(value);
+  const pill = statusImage(win, scale, label, zh, sharing);
+  const image = withCaption(win, scale, pill, caption);
   const { width, height } = image;
   const x = Math.round((area.readInt32LE(0) + area.readInt32LE(8) - width) / 2);
   const y = area.readInt32LE(4) + gap;
   if (x < area.readInt32LE(0) || y + height > area.readInt32LE(12))
     return false;
   if (!win.SetWindowTextW(hwnd, title)) return false;
-  drawLayer(win, hwnd, { ...image, left: x, top: y });
+  const layer = { ...image, left: x, top: y };
+  if (captureStates.has(value)) meter.attach(layer, scale, pill.width, sharing);
+  drawLayer(win, hwnd, layer);
   return (
     win.SetWindowPos(hwnd, -1, x, y, width, height, 0x50) && // SHOWWINDOW | NOACTIVATE
     win.IsWindowVisible(hwnd)
@@ -126,6 +169,8 @@ export function startNative(port, win) {
   const msg = Buffer.alloc(48);
   let hwnd, registered, monitoring, timer, previousDpi;
   let active, caption, action;
+  const meter = createMeter();
+  const display = (value, text) => show(win, hwnd, value, text, meter);
   // Delay dispatch until this batch has been checked for lock/stop events.
   const palette = createPalette(win, (event) => {
     action = event;
@@ -159,20 +204,24 @@ export function startNative(port, win) {
   function receive(message) {
     if (message?.type === "dispose") return dispose();
     try {
+      if (message?.type === "level") {
+        if (active && palette.matches(message.id))
+          meter.push(message.level, Date.now());
+        return;
+      }
       if (message?.type === "palette") {
         if (message.value !== "open" && !palette.matches(message.id)) return;
         if (message.value === "caption") {
           if (active && !palette.confirming()) {
             caption = message.text;
-            if (!show(win, hwnd, active, caption))
-              return dispose("unsupported");
+            if (!display(active, caption)) return dispose("unsupported");
           }
           return;
         }
         if (message.value === "confirm" || message.value === "cancelConfirm") {
           if (action?.approvalId) action = undefined;
           caption = undefined;
-          if (active && !show(win, hwnd, active)) return dispose("unsupported");
+          if (active && !display(active)) return dispose("unsupported");
         }
         if (message.value === "close" || message.value === "open")
           action = undefined;
@@ -192,8 +241,8 @@ export function startNative(port, win) {
         ].includes(message.value)
       )
         caption = undefined;
-      if (!show(win, hwnd, message.value, caption))
-        return dispose("unsupported");
+      if (message.value !== active) meter.reset();
+      if (!display(message.value, caption)) return dispose("unsupported");
       active = message.value === "idle" ? undefined : message.value;
       port.postMessage({ type: "shown", value: message.value });
     } catch {
@@ -237,7 +286,7 @@ export function startNative(port, win) {
         } else if (!suspend && !wake && !stop) palette.message(msg);
       }
       if (suspend) {
-        if (!show(win, hwnd, "idle")) return dispose("unsupported");
+        if (!display("idle")) return dispose("unsupported");
         active = caption = action = undefined;
         palette.dispose();
         port.postMessage({ type: "suspend" });
@@ -247,7 +296,7 @@ export function startNative(port, win) {
       if (
         active &&
         (!win.IsWindowVisible(hwnd) ||
-          (reposition && !show(win, hwnd, active, caption)))
+          (reposition && !display(active, caption)))
       )
         return dispose("unsupported");
       if (stop) {
@@ -255,6 +304,8 @@ export function startNative(port, win) {
         action = undefined;
         palette.dismiss("stop");
       } else if (wake && !palette.dismiss()) action = { type: "wake" };
+      if (active && !stop && !wake && !action && !reposition)
+        meter.draw(win, hwnd, now);
       if (action) {
         port.postMessage(action);
         action = undefined;

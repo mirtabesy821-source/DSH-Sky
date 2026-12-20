@@ -6,6 +6,7 @@ function createControlVoice({ openStreamAudio, stopPhrase }) {
     signal,
     check,
     indicator,
+    onLevel,
     verifyVoice,
     capture,
     transcribe,
@@ -32,6 +33,7 @@ function createControlVoice({ openStreamAudio, stopPhrase }) {
       await indicator("controlling");
       stream = await openStreamAudio({
         signal,
+        onLevel,
         onAudio(frame) {
           if (signal.aborted) return;
           check();

@@ -3,6 +3,10 @@ const assert = require("node:assert/strict");
 const { getEventListeners } = require("node:events");
 const vm = require("node:vm");
 const { openStreamAudio } = require("../plugins/dsh-sky/src/stream-audio");
+const { createControlVoice } = require("../plugins/dsh-sky/src/control-voice");
+const { createRealtime } = require("../plugins/dsh-sky/src/realtime");
+const { runUnified } = require("../plugins/dsh-sky/src/unified");
+const { createUnifiedAudio } = require("../plugins/dsh-sky/src/unified-audio");
 
 // Local-only Web Audio harness. A silent output graph stands in for the
 // renderer, and all samples are generated in the test.
@@ -164,6 +168,105 @@ function worklet(f) {
     f.worklet.process([[input]], [[output]]);
     assert.ok(output.every((sample) => sample === 0));
   };
+}
+
+test("the worklet meters one complete PCM packet at a time and ignores late frames", async (t) => {
+  const f = fixture(t);
+  worklet(f);
+  const levels = [];
+  const stream = await f.open({ onLevel: (value) => levels.push(value) });
+  f.block(128, -1);
+  assert.deepEqual(levels, []);
+  f.block(384, 0);
+  f.block(512, 0);
+  f.block(512, -1);
+  f.block(512, 0.125);
+  assert.deepEqual(levels, [0.5, 0, 1, 0.125]);
+  const delayed = f.processor.port.onmessage;
+  await stream.close();
+  delayed({ data: { bytes: f.frames[0], at: 0 } });
+  assert.equal(levels.length, 4);
+  assert.equal(f.calls, 1);
+  assert.equal(f.frames.length, 4);
+  f.released();
+});
+
+test("legacy capture reports silence on mute and stops metering immediately on cancellation", async (t) => {
+  const f = fixture(t);
+  const levels = [];
+  const stream = await f.open({
+    onLevel: (value) => levels.push(value),
+    onAudio(bytes) {
+      f.frames.push(bytes);
+      if (f.frames.length === 2) f.controller.abort();
+    },
+  });
+  const half = new Float32Array(512).fill(-0.5);
+  f.frame(half);
+  f.track.muted = true;
+  f.frame(half);
+  f.track.muted = false;
+  f.frame(half);
+  await stream.close();
+  assert.deepEqual(levels, [0.5, 0]);
+  assert.equal(f.frames.length, 2);
+  assert.deepEqual(f.errors, []);
+  f.released();
+});
+
+for (const mode of ["unified", "realtime", "control"]) {
+  test(mode + " meters the detector's existing capture graph", async (t) => {
+    const f = fixture(t);
+    const levels = [],
+      detected = [];
+    const media = {
+      detect(bytes) {
+        detected.push(bytes);
+        return 0;
+      },
+      close() {},
+    };
+    const deps = {
+      async openStreamAudio(options) {
+        const stream = await f.open(options);
+        f.frame(new Float32Array(512).fill(0.25));
+        f.frame();
+        f.controller.abort();
+        return stream;
+      },
+      stopPhrase: () => false,
+    };
+    const check = () => f.controller.signal.throwIfAborted();
+    const options = {
+      signal: f.controller.signal,
+      onLevel: (level) => levels.push(level),
+      check,
+      verifyVoice: check,
+      provider: { maxAudioBytes: 1024 * 1024, maxSeconds: 15 },
+      media,
+      post: check,
+      indicator: check,
+      unifiedAudio: createUnifiedAudio(deps),
+      view: { bridge: {} },
+      createMedia: () => media,
+      capture: () => "synthetic",
+      transcribe: () => "点击下一页",
+      interrupt: assert.fail,
+      submit: assert.fail,
+    };
+    const run = {
+      unified: runUnified,
+      realtime: createRealtime(deps),
+      control: createControlVoice(deps),
+    }[mode];
+    await assert.rejects(run(options), { name: "AbortError" });
+    assert.equal(f.calls, 1);
+    assert.deepEqual(levels, [0.25, 0]);
+    assert.equal(detected.length, 2);
+    assert.deepEqual([...detected[0].slice(0, 2)], [0, 32]);
+    assert.ok(detected[1].every((byte) => byte === 0));
+    f.released();
+  });
 }
 
 test("the preferred worklet batches arbitrary render quanta in order without losing or doubling samples", async (t) => {

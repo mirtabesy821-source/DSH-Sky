@@ -132,6 +132,24 @@ function microphone(t, options = {}) {
   return mic;
 }
 
+test("the recorder reports linear RMS without opening another microphone or retaining a stale meter", async (t) => {
+  const mic = microphone(t);
+  const result = mic.record();
+  await mic.ready;
+  for (const sample of [0, 0.125, -0.25, 1.25]) {
+    mic.level = sample;
+    t.mock.timers.tick(32);
+  }
+  mic.track.muted = true;
+  t.mock.timers.tick(32);
+  mic.stop();
+  await result;
+  t.mock.timers.tick(160);
+  assert.deepEqual(mic.levels, [0, 0.125, 0.25, 1, 0]);
+  assert.equal(mic.calls, 1);
+  mic.cleanup();
+});
+
 test("manual stop waits for the last chunk and returns bare mono PCM16 WAV base64", async (t) => {
   const mic = microphone(t);
   const result = mic.record();
@@ -199,6 +217,7 @@ test("duplex discards long readback and clicks but preserves the quiet first syl
   mic.frame(0.002, 1250);
   assert.equal(ready, 1);
   mic.frame(0.75, 2);
+  assert.equal(mic.levels.at(-1), 0.75);
   mic.frame(0.002, 25);
   assert.equal(heard, 0);
   mic.frame(0.015, 3);
@@ -206,6 +225,7 @@ test("duplex discards long readback and clicks but preserves the quiet first syl
   assert.equal(heard, 1);
   mic.frame(0.08, 8);
   mic.frame(0, 23);
+  assert.equal(mic.levels.at(-1), 0);
   const wave = Buffer.from(await result, "base64");
   assert.equal(wave.readUInt32LE(24), 16000);
   assert.ok(wave.length < 64044);

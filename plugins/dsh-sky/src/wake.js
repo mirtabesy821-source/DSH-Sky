@@ -72,6 +72,7 @@ function connectWake(onAction, browser = globalThis, onConsent) {
         "language",
         "intent",
         "state",
+        "level",
       ]) {
         const value = (key === "id" || key === "job" ? event : opts)[key];
         if (value !== undefined) headers["x-dsh-sky-" + key] = value;
@@ -84,13 +85,15 @@ function connectWake(onAction, browser = globalThis, onConsent) {
       return request(
         "POST",
         headers,
-        method === "control"
-          ? 140000
-          : method === "ask"
-            ? 155000
-            : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
-              ? 605000
-              : 5000,
+        method === "level"
+          ? 350
+          : method === "control"
+            ? 140000
+            : method === "ask"
+              ? 155000
+              : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
+                ? 605000
+                : 5000,
         body,
         opts.signal,
       );

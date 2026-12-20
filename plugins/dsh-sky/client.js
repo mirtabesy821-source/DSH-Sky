@@ -174,11 +174,20 @@ async function captureVoice(
 
   const result = Promise.withResolvers();
   const chunks = [];
-  let stream, context, recorder, meter, deadline, processor;
+  let stream, track, context, recorder, meter, deadline, processor;
   let closed = false;
   let stopping = false;
   let heard = false;
-  const lost = () => result.reject(Error(interrupted));
+  const lost = () => {
+    closed = true;
+    result.reject(Error(interrupted));
+  };
+  function reportLevel(level) {
+    if (closed || stopping || signal.aborted || track.readyState === "ended")
+      return;
+    // Keep display gain independent of the detector's raw input.
+    onLevel?.(!track.muted && Number.isFinite(level) ? Math.min(1, level) : 0);
+  }
   function release() {
     clearInterval(meter);
     clearTimeout(deadline);
@@ -251,7 +260,7 @@ async function captureVoice(
           ready = true;
           duplex.onReady();
         }
-        onLevel?.(Math.min(1, level * 5));
+        reportLevel(level);
         if (!heard) {
           if (!playing && (elapsed += size) >= limit)
             return result.reject(
@@ -297,7 +306,7 @@ async function captureVoice(
       return;
     }
     stream = input;
-    const track = stream.getAudioTracks()[0];
+    track = stream.getAudioTracks()[0];
     if (!track || track.readyState === "ended") return lost();
     if (
       duplex &&
@@ -340,7 +349,7 @@ async function captureVoice(
       try {
         analyser.getFloatTimeDomainData(samples);
         const level = rms(samples);
-        onLevel?.(Math.min(1, level * 5));
+        reportLevel(level);
         if (level >= threshold) {
           quiet = 0;
           if (++loud >= 3 && !heard) {
@@ -733,6 +742,7 @@ function connectWake(onAction, browser = globalThis, onConsent) {
         "language",
         "intent",
         "state",
+        "level",
       ]) {
         const value = (key === "id" || key === "job" ? event : opts)[key];
         if (value !== undefined) headers["x-dsh-sky-" + key] = value;
@@ -745,13 +755,15 @@ function connectWake(onAction, browser = globalThis, onConsent) {
       return request(
         "POST",
         headers,
-        method === "control"
-          ? 140000
-          : method === "ask"
-            ? 155000
-            : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
-              ? 605000
-              : 5000,
+        method === "level"
+          ? 350
+          : method === "control"
+            ? 140000
+            : method === "ask"
+              ? 155000
+              : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)
+                ? 605000
+                : 5000,
         body,
         opts.signal,
       );
@@ -1488,6 +1500,17 @@ function pcm16(samples) {
   return bytes;
 }
 
+// Meter the same PCM16LE packet as the detector without copying the samples.
+function packetLevel(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let energy = 0;
+  for (let i = 0; i < bytes.byteLength; i += 2) {
+    const sample = view.getInt16(i, true);
+    energy += sample * sample;
+  }
+  return Math.sqrt(energy / (bytes.byteLength / 2)) / 32768;
+}
+
 // Serialized verbatim into an in-memory worklet module. No supplied text or
 // network address can enter this module.
 function install(encode) {
@@ -1529,7 +1552,7 @@ function install(encode) {
 // return is backpressure: stop rather than deliver a partial command.
 // Startup errors reject openStreamAudio. Runtime errors go to onError.
 async function openStreamAudio(
-  { signal, onAudio, onError },
+  { signal, onAudio, onError, onLevel },
   browser = globalThis,
 ) {
   signal.throwIfAborted();
@@ -1595,12 +1618,18 @@ async function openStreamAudio(
   function receive(bytes) {
     if (closed) return;
     if (track.readyState === "ended" || track.enabled === false) return lost();
-    if (track.muted) return;
-    if (!(bytes instanceof Uint8Array) || bytes.length !== 1024) return lost();
-    heartbeat();
     let accepted;
     try {
+      if (track.muted) {
+        onLevel?.(0);
+        return;
+      }
+      if (!(bytes instanceof Uint8Array) || bytes.length !== 1024)
+        return lost();
+      heartbeat();
+      const level = onLevel && packetLevel(bytes);
       accepted = onAudio(bytes);
+      if (!closed && accepted !== false) onLevel?.(level);
     } catch {
       return finish(Error("音频处理失败，已停止实时录音。"));
     }
@@ -1908,6 +1937,7 @@ function createRealtime({
     signal,
     media,
     indicator,
+    onLevel,
     check,
     reply,
     now = () => performance.now(),
@@ -2063,6 +2093,7 @@ function createRealtime({
       stream = await openStreamAudio({
         signal: life,
         onAudio,
+        onLevel,
         onError: finish,
       });
       return await done.promise;
@@ -2089,6 +2120,7 @@ function createControlVoice({ openStreamAudio, stopPhrase }) {
     signal,
     check,
     indicator,
+    onLevel,
     verifyVoice,
     capture,
     transcribe,
@@ -2115,6 +2147,7 @@ function createControlVoice({ openStreamAudio, stopPhrase }) {
       await indicator("controlling");
       stream = await openStreamAudio({
         signal,
+        onLevel,
         onAudio(frame) {
           if (signal.aborted) return;
           check();
@@ -2160,6 +2193,7 @@ function createUnifiedAudio({
     transcribe,
     readOut,
     onSpeech,
+    onLevel,
     submit,
     reply,
     now = () => performance.now(),
@@ -2282,6 +2316,7 @@ function createUnifiedAudio({
       stream = await openStreamAudio({
         signal: life,
         onAudio,
+        onLevel,
         onError: finish,
       });
       const error = await done.promise;
@@ -2315,6 +2350,7 @@ async function runUnified({
   motion,
   check,
   verifyVoice,
+  onLevel,
   transcribe,
   reply,
   fail,
@@ -2428,6 +2464,7 @@ async function runUnified({
       media,
       check,
       verifyVoice,
+      onLevel,
       transcribe,
       readOut,
       onSpeech,
@@ -2510,6 +2547,49 @@ const realtime=createRealtime({openStreamAudio,createReader,encodePcm,stopPhrase
 const controlVoice=createControlVoice({openStreamAudio,stopPhrase});
 const { makePlugin } = (() => {
 const module = {exports:{}};
+// Map a room-noise floor near -46 dBFS to rest, leaving headroom for loud
+// speech. Only this five-bit reading crosses the local desktop bridge.
+function meterLevel(rms) {
+  if (!Number.isFinite(rms) || rms <= 0.005) return 0;
+  return Math.min(31, Math.round((31 * Math.log(rms / 0.005)) / Math.log(50)));
+}
+
+function createLevelSender(wake, event, signal, now = () => performance.now()) {
+  let last = -Infinity,
+    previous = 0,
+    peak = 0,
+    busy = false,
+    warned = false;
+  async function send(level) {
+    busy = true;
+    try {
+      await wake.post("level", event, { level: String(level), signal });
+    } catch {
+      if (!signal.aborted && !warned) {
+        warned = true;
+        console.warn("DSH-Sky: microphone level display unavailable.");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  return (rms) => {
+    if (signal.aborted || busy) return;
+    const time = now();
+    // Coalesce short peaks. A slow bridge must not build a queue, hold up
+    // the audio callback or replay old motion after the channel recovers.
+    if (time - last > 260) peak = 0;
+    peak = Math.max(peak, meterLevel(rms));
+    if (time - last < 80) return;
+    const next = peak;
+    peak = 0;
+    if (next === previous && (!next || time - last < 160)) return;
+    last = time;
+    previous = next;
+    void send(next);
+  };
+}
+
 // No chat controller or chat state. One renderer supplies the microphone,
 // speech synthesis and JPEG encoder even when no conversation is mounted.
 function makePlugin(
@@ -2534,8 +2614,6 @@ function makePlugin(
 ) {
   function apply(ctx) {
     const speech = createSpeech(ctx);
-    const capture = (signal, maxSeconds, onVoice, duplex) =>
-      captureVoice({ signal, maxSeconds, handsFree: true, onVoice, duplex });
     const controlJobs = new Set();
     let current,
       gesture,
@@ -2647,6 +2725,16 @@ function makePlugin(
     async function run(event) {
       const ctl = (current = new AbortController()),
         signal = ctl.signal;
+      const onLevel = createLevelSender(wake, event, signal);
+      const capture = (clipSignal, maxSeconds, onVoice, duplex) =>
+        captureVoice({
+          signal: clipSignal,
+          maxSeconds,
+          handsFree: true,
+          onVoice,
+          duplex,
+          onLevel,
+        });
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
       const control = event.action === "controlMic";
@@ -2782,6 +2870,7 @@ function makePlugin(
         }
         const options = {
           signal,
+          onLevel,
           check,
           indicator,
           reply,
@@ -2814,6 +2903,7 @@ function makePlugin(
         } else if (control) {
           last = await controlVoice({
             signal,
+            onLevel,
             check,
             indicator,
             verifyVoice,
@@ -2944,7 +3034,7 @@ function makePlugin(
   }
   return { apply, inject: ["slots", "remote"] };
 }
-module.exports = { makePlugin };
+module.exports = { makePlugin, meterLevel, createLevelSender };
 
 return module.exports;
 })();

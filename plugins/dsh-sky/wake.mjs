@@ -9,25 +9,9 @@ import { prepareCuaMcp } from "./cua-mcp.mjs";
 import { parseLaunch, launch, checkTarget } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
 import { infer, resolveModel } from "./inference.mjs";
+import { labels, captureStates } from "./status.mjs";
 
-const states = new Set([
-  "listening",
-  "transcribing",
-  "working",
-  "speaking",
-  "sending",
-  "choosing",
-  "sharing",
-  "seeing",
-  "duplex",
-  "sharingDuplex",
-  "realtime",
-  "controlling",
-  "operating",
-  "unified",
-  "unifiedChoosing",
-  "unifiedSharing",
-]);
+const states = new Set(Object.keys(labels));
 const modes = new Set([
   "unified",
   "text",
@@ -198,6 +182,8 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
   function status(task, value) {
     if (task !== job || !states.has(value) || pending)
       return Promise.reject(Error("桌面状态已失效。"));
+    // A transition retires any in-flight readings, even between two listening states.
+    task.meter = null;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => fail(), 2500);
       pending = (ok, label) => {
@@ -205,6 +191,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
         clearTimeout(timer);
         pending = null;
         if (!ok || job !== task) return reject(Error("未能确认状态浮条。"));
+        if (captureStates.has(value)) task.meter = Symbol();
         vision.status(
           value === "unifiedChoosing"
             ? "choosing"
@@ -729,6 +716,33 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
       try {
         if (task.ended && method !== "finish" && method !== "stop")
           return reply(409);
+        if (method === "level") {
+          const meter = task.meter;
+          if (!meter) return reply(409);
+          const value = req.headers["x-dsh-sky-level"];
+          if (
+            typeof value !== "string" ||
+            !/^(?:[0-9]|[12][0-9]|3[01])$/.test(value) ||
+            (req.headers["content-length"] ?? "0") !== "0"
+          )
+            return reply(400);
+          // The desktop proxy may relay an empty stream without a length.
+          // Reject the first nonempty chunk without buffering or parsing it.
+          for await (const chunk of req) if (chunk.length) return reply(400);
+          if (
+            job !== task ||
+            task.ended ||
+            task.meter !== meter ||
+            peer.signal.aborted
+          )
+            return reply(409);
+          worker.postMessage({
+            type: "level",
+            id: desk.id,
+            level: Number(value),
+          });
+          return reply(200);
+        }
         if (method === "status") {
           const value = req.headers["x-dsh-sky-state"];
           if (!states.has(value)) return reply(400);

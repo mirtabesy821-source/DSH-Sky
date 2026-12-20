@@ -358,6 +358,60 @@ test("typed invocation works without a renderer or any chat, approvals only via 
   await flush();
   assert.equal(f.sent.at(-1).text, "allowed");
 });
+test("the native meter follows capture phases across ordinary voice modes", async (t) => {
+  const { f, channel, events, action } = await openControl(t);
+  for (const [mode, phases] of [
+    [
+      "live",
+      {
+        listening: true,
+        transcribing: false,
+        working: false,
+        sending: false,
+        speaking: false,
+        duplex: true,
+      },
+    ],
+    [
+      "chat",
+      { choosing: false, sharing: false, seeing: true, sharingDuplex: true },
+    ],
+    ["realtime", { realtime: true }],
+    ["controlMic", { listening: true, transcribing: false, controlling: true }],
+  ]) {
+    action(mode);
+    await flush();
+    const event = events.at(-1);
+    assert.equal(event.action, mode);
+    const level = (headers = {}) =>
+      f.fetch(f.host.route.path, {
+        method: "POST",
+        headers: {
+          "x-dsh-sky-method": "level",
+          "x-dsh-sky-id": event.id,
+          "x-dsh-sky-job": event.job,
+          "x-dsh-sky-level": "14",
+          ...headers,
+        },
+      });
+    assert.equal((await level()).status, 409);
+    for (const [state, enabled] of Object.entries(phases)) {
+      await channel.post("status", event, { state });
+      const count = f.sent.length;
+      if (enabled)
+        assert.equal((await level({ "content-length": "1024" })).status, 400);
+      assert.equal((await level()).status, enabled ? 200 : 409);
+      assert.deepEqual(
+        f.sent.slice(count),
+        enabled ? [{ type: "level", id: event.id, level: 14 }] : [],
+      );
+    }
+    await channel.post("finish", event, {
+      data: { kind: "reply", text: "完成" },
+    });
+    assert.equal((await level()).status, 409);
+  }
+});
 test("owner-bound media operations require a native job and matching identity", async (t) => {
   const f = start(t),
     events = [];

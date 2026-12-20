@@ -93,11 +93,20 @@ async function captureVoice(
 
   const result = Promise.withResolvers();
   const chunks = [];
-  let stream, context, recorder, meter, deadline, processor;
+  let stream, track, context, recorder, meter, deadline, processor;
   let closed = false;
   let stopping = false;
   let heard = false;
-  const lost = () => result.reject(Error(interrupted));
+  const lost = () => {
+    closed = true;
+    result.reject(Error(interrupted));
+  };
+  function reportLevel(level) {
+    if (closed || stopping || signal.aborted || track.readyState === "ended")
+      return;
+    // Keep display gain independent of the detector's raw input.
+    onLevel?.(!track.muted && Number.isFinite(level) ? Math.min(1, level) : 0);
+  }
   function release() {
     clearInterval(meter);
     clearTimeout(deadline);
@@ -170,7 +179,7 @@ async function captureVoice(
           ready = true;
           duplex.onReady();
         }
-        onLevel?.(Math.min(1, level * 5));
+        reportLevel(level);
         if (!heard) {
           if (!playing && (elapsed += size) >= limit)
             return result.reject(
@@ -216,7 +225,7 @@ async function captureVoice(
       return;
     }
     stream = input;
-    const track = stream.getAudioTracks()[0];
+    track = stream.getAudioTracks()[0];
     if (!track || track.readyState === "ended") return lost();
     if (
       duplex &&
@@ -259,7 +268,7 @@ async function captureVoice(
       try {
         analyser.getFloatTimeDomainData(samples);
         const level = rms(samples);
-        onLevel?.(Math.min(1, level * 5));
+        reportLevel(level);
         if (level >= threshold) {
           quiet = 0;
           if (++loud >= 3 && !heard) {

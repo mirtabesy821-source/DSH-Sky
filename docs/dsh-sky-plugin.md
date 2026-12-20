@@ -1,4 +1,4 @@
-# 开发与验证 DSH-Sky 0.10.0-beta.4
+# 开发与验证 DSH-Sky 0.10.0-beta.5
 
 Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
@@ -11,7 +11,7 @@ Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保
 node scripts/build-dsh-sky.js
 node scripts/test-dsh-sky.js
 ./scripts/package-dsh-sky.ps1
-$file = './dist/DSH-Sky-Harness-0.10.0-beta.4.zip'
+$file = './dist/DSH-Sky-Harness-0.10.0-beta.5.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'
@@ -25,7 +25,7 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 | 模块 | 职责 |
 | --- | --- |
 | `index.mjs`、`wake.mjs` | 在桌面宿主内注册已鉴权的后台路由，持有交互状态、取消信号和原生确认。检测锁屏、关闭和超时。 |
-| `native.mjs`、`palette.mjs` | 独立工作线程处理全局热键、单行入口、语音状态栏、白色待机栏、字幕、分页和白色授权与操作确认卡。 |
+| `native.mjs`、`palette.mjs`、`status.mjs` | 独立工作线程处理全局热键、单行入口、语音状态栏、音量动画、白色待机栏、字幕、分页和白色授权与操作确认卡。 |
 | `voice-consent.mjs` | 在当前桌面配置目录中校验、写入和撤销连续收音授权。 |
 | `engine.mjs`、`actions.mjs` | 普通问答中匹配显式启动指令，核验安装信息并逐次确认。电脑操作也要检查应用拒绝策略。 |
 | `dialogue.mjs` | 本机判别口令。按语段序号暂停投递，调度追加、替换、取消和窗口共享。 |
@@ -52,6 +52,8 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
 **收音授权。** 首次唤起时，原生卡显示收音范围、转写方式与计费提示。点「暂不开启」关闭浮窗。点「允许并开始」后，宿主在当前桌面配置目录的 `dsh-sky-voice-consent.json` 写入格式版本、转写服务标识、云端标志和语言。只有与记录一致的后续唤起可以跳过此卡。设置页的「撤销语音授权」调用 `revoke`，停止当前交互并删除授权文件。删除失败会禁止本次运行直接开麦，并提示重试。默认入口和四项显示、语音偏好保存在客户端 `localStorage`，单次语音输入后直接处理的选项仅在内存中生效。
 
 **采集。** 客户端再次核对转写服务，要求开启「跨应用继续听」并支持回声消除。原生线程确认语音栏可见后才开始采集。朗读随「朗读回复」设置。全程最多 10 分钟或 120 个语段。
+
+**音量显示。** 客户端将麦克风输入的均方根值映射到 0–31 级，以 `level` 请求在本机传递整数，每 80 毫秒最多一次，不传音频正文。宿主只在当前任务已确认的收音状态下转发。左侧五条音量柱随音量变化，静音后回落。环境声也能触发，不能据此判断转写是否成功。转写服务和录音上传条件不变。
 
 **待机与关闭。** 点运行中的语音栏或停止键，宿主结束任务、关麦、停止共享并清空本次应用和窗口授权。白色待机栏使用新标识，不预连 CUA。选择「点击开始」或按 Ctrl + Alt + J 会发起新请求，重新读取默认入口。连续语音操控须重新核验转写服务、语言和收音授权。点待机栏的 ×、运行时按快捷键、说「停止」、锁屏、休眠或撤销授权都会收起浮窗，不会自动恢复。
 

@@ -1,3 +1,46 @@
+// Map a room-noise floor near -46 dBFS to rest, leaving headroom for loud
+// speech. Only this five-bit reading crosses the local desktop bridge.
+function meterLevel(rms) {
+  if (!Number.isFinite(rms) || rms <= 0.005) return 0;
+  return Math.min(31, Math.round((31 * Math.log(rms / 0.005)) / Math.log(50)));
+}
+
+function createLevelSender(wake, event, signal, now = () => performance.now()) {
+  let last = -Infinity,
+    previous = 0,
+    peak = 0,
+    busy = false,
+    warned = false;
+  async function send(level) {
+    busy = true;
+    try {
+      await wake.post("level", event, { level: String(level), signal });
+    } catch {
+      if (!signal.aborted && !warned) {
+        warned = true;
+        console.warn("DSH-Sky: microphone level display unavailable.");
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  return (rms) => {
+    if (signal.aborted || busy) return;
+    const time = now();
+    // Coalesce short peaks. A slow bridge must not build a queue, hold up
+    // the audio callback or replay old motion after the channel recovers.
+    if (time - last > 260) peak = 0;
+    peak = Math.max(peak, meterLevel(rms));
+    if (time - last < 80) return;
+    const next = peak;
+    peak = 0;
+    if (next === previous && (!next || time - last < 160)) return;
+    last = time;
+    previous = next;
+    void send(next);
+  };
+}
+
 // No chat controller or chat state. One renderer supplies the microphone,
 // speech synthesis and JPEG encoder even when no conversation is mounted.
 function makePlugin(
@@ -22,8 +65,6 @@ function makePlugin(
 ) {
   function apply(ctx) {
     const speech = createSpeech(ctx);
-    const capture = (signal, maxSeconds, onVoice, duplex) =>
-      captureVoice({ signal, maxSeconds, handsFree: true, onVoice, duplex });
     const controlJobs = new Set();
     let current,
       gesture,
@@ -135,6 +176,16 @@ function makePlugin(
     async function run(event) {
       const ctl = (current = new AbortController()),
         signal = ctl.signal;
+      const onLevel = createLevelSender(wake, event, signal);
+      const capture = (clipSignal, maxSeconds, onVoice, duplex) =>
+        captureVoice({
+          signal: clipSignal,
+          maxSeconds,
+          handsFree: true,
+          onVoice,
+          duplex,
+          onLevel,
+        });
       const prefs = preferences.getSnapshot();
       const continuous = event.action === "realtime";
       const control = event.action === "controlMic";
@@ -270,6 +321,7 @@ function makePlugin(
         }
         const options = {
           signal,
+          onLevel,
           check,
           indicator,
           reply,
@@ -302,6 +354,7 @@ function makePlugin(
         } else if (control) {
           last = await controlVoice({
             signal,
+            onLevel,
             check,
             indicator,
             verifyVoice,
@@ -432,4 +485,4 @@ function makePlugin(
   }
   return { apply, inject: ["slots", "remote"] };
 }
-module.exports = { makePlugin };
+module.exports = { makePlugin, meterLevel, createLevelSender };

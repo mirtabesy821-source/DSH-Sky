@@ -325,7 +325,7 @@ function createSession({
     const init = await request("initialize", {
       protocolVersion: protocol,
       capabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "dsh-sky", version: "0.10.0-beta.4" },
+      clientInfo: { name: "dsh-sky", version: "0.10.0-beta.5" },
     });
     if (
       init.protocolVersion !== protocol ||

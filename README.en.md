@@ -4,11 +4,13 @@
 
 **Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.4` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.5` · [MIT](LICENSE)
 
 > **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges on the white consent card. Select **允许并开始** (Allow and start). Speak when the bar shows “Listening”. Each time you open continuous voice control, the microphone starts immediately if the provider and language still match your saved consent.
 
-<img src="docs/media/dsh-sky-listening-en.png" alt="Compact listening bar with waveform, current microphone status and stop button" width="234"> &nbsp; <img src="docs/media/dsh-sky-standby-en.png" alt="White standby bar with the microphone off, a start control and a close button" width="234">
+<img src="docs/media/dsh-sky-listening-en.png" alt="Compact listening bar with five level bars, microphone status and a stop button" width="234"> &nbsp; <img src="docs/media/dsh-sky-standby-en.png" alt="White standby bar with the microphone off, a start control and a close button" width="234">
+
+The five bars on the left track microphone volume and settle when it’s quiet. Background noise can move them too, so movement alone cannot confirm transcription. The animation uses only a local volume reading from 0 to 31. [Watch the demo with a synthetic signal](docs/media/dsh-sky-voice-level.gif)
 
 **Click the active voice bar or its stop button to enter standby.** This ends the task, turns off the microphone, stops sharing and clears the session’s app and window permissions. Select **Click to start** or press the shortcut to reopen the current default mode. Select **×** to dismiss the bar.
 
@@ -150,7 +152,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 This compares documented behavior from [OpenAI’s Skydive guide](https://learn.chatgpt.com/docs/features/skydive) and [technical overview](https://openai.com/index/meet-skydive/). We have no head-to-head timing test on the same hardware.
 
-| Experience | DSH-Sky 0.10.0-beta.4 | OpenAI Skydive |
+| Experience | DSH-Sky 0.10.0-beta.5 | OpenAI Skydive |
 | --- | --- | --- |
 | Access | Background plugin for DeepSeek Harness on Windows x64 | ChatGPT desktop app on macOS and Windows |
 | Screen | Controls-only tasks skip screenshots. Visual actions use an on-demand window image. Live Q&A takes up to three frames per turn. | Continuous desktop video, including while actions are running |

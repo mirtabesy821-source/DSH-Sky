@@ -90,6 +90,7 @@ async function fixture(
           (voice === "cloud" ? "deepseek-asr" : "sensevoice-local"),
         "x-dsh-sky-intent": options.intent,
         "x-dsh-sky-state": options.state,
+        "x-dsh-sky-level": options.level,
       },
       async *[Symbol.asyncIterator]() {
         if (options.delay) await options.delay;
@@ -677,6 +678,98 @@ async function standby(h) {
   assert.notEqual(capsule.id, active.id);
   return capsule.id;
 }
+
+test("the voice meter only forwards a five-bit level for the acknowledged job", async (t) => {
+  const h = await fixture(t);
+  const meter = (level, options, data) =>
+    h.request("level", data, { level, ...options });
+  const id = h.approval().id;
+  assert.equal((await meter("1")).status, 409);
+  const job = await h.start();
+  h.shown("unified");
+  assert.equal((await meter("2")).status, 409);
+  const waiting = h.request("status", null, { state: "unified" });
+  h.shown("listening");
+  assert.equal((await meter("3")).status, 409);
+  h.shown("unified");
+  assert.equal((await waiting).status, 200);
+
+  const count = h.sent.length;
+  const cursor = (await h.request("poll")).cursor;
+  assert.equal((await meter("8", { principal: "guest" })).status, 403);
+  assert.equal((await meter("8", { id: randomUUID() })).status, 409);
+  assert.equal((await meter("8", { job: randomUUID() })).status, 409);
+  for (const value of [
+    undefined,
+    1,
+    ["2"],
+    "",
+    "01",
+    "32",
+    "255",
+    "-1",
+    " 1",
+    "1.0",
+    "1e1",
+    "+1",
+    "2\n",
+  ])
+    assert.equal((await meter(value)).status, 400);
+  assert.equal((await meter("3", {}, { synthetic: true })).status, 400);
+  assert.equal((await meter("0")).status, 200);
+  assert.equal((await meter("31")).status, 200);
+  assert.deepEqual(h.sent.slice(count), [
+    { type: "level", id, level: 0 },
+    { type: "level", id, level: 31 },
+  ]);
+  assert.equal((await h.request("poll")).cursor, cursor);
+  assert.deepEqual(h.visible, ["unified"]);
+  assert.equal(h.questions.length, 0);
+  assert.equal(h.controls.length, 0);
+
+  assert.equal((await h.say(1, "共享窗口")).view, true);
+  const buffered = Promise.withResolvers();
+  const previousPhase = meter("6", { delay: buffered.promise });
+  const choosing = h.request("status", null, { state: "unifiedChoosing" });
+  assert.equal((await meter("7")).status, 409);
+  h.shown("unifiedChoosing");
+  assert.equal((await choosing).status, 200);
+  buffered.resolve();
+  assert.equal((await previousPhase).status, 409);
+  assert.equal((await meter("8")).status, 200);
+  assert.equal((await h.status("unifiedSharing")).status, 200);
+  assert.equal((await meter("9")).status, 200);
+  const late = Promise.withResolvers();
+  const stale = meter("10", { delay: late.promise });
+  const capsule = await standby(h);
+  late.resolve();
+  assert.equal((await stale).status, 409);
+  assert.equal((await meter("11")).status, 409);
+  assert.equal((await meter("12", { id: capsule })).status, 409);
+  await h.open({ restartFrom: capsule });
+  await h.ready();
+  await h.session();
+  assert.equal((await h.status("unified")).status, 200);
+  assert.equal((await meter("13", { job })).status, 409);
+  assert.ok((await h.say(1, "停止")).ended);
+  assert.equal((await meter("14")).status, 409);
+  assert.deepEqual(
+    h.sent.filter((m) => m.type === "level").map((m) => m.level),
+    [0, 31, 8, 9],
+  );
+});
+
+test("meter updates never keep a disconnected voice renderer alive", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = await fixture(t);
+  await h.begin();
+  const send = () => h.request("level", null, { level: "9" });
+  t.mock.timers.tick(17999);
+  assert.equal((await send()).status, 200);
+  t.mock.timers.tick(2);
+  assert.equal((await send()).status, 409);
+  assert.equal((await h.request("poll")).action, "suspend");
+});
 
 test("the native stop button leaves a silent, untimed capsule with no window access", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

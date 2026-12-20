@@ -372,6 +372,86 @@ test("realtime captions preserve the window and microphone warning, click stop a
   post({ type: "dispose" });
 });
 
+for (const dpi of [96, 120, 144, 192]) {
+  test(`live levels repaint only the five bars and clear without ghosts at ${dpi} DPI`, (t) => {
+    let frames = 0;
+    const { events, bar, post } = desktop(t, {
+      GetDpiForWindow: () => dpi,
+      UpdateLayeredWindow() {
+        frames++;
+        return 1;
+      },
+    });
+    const tick = (n) => {
+      for (let i = 0; i < n; i++) t.mock.timers.tick(32);
+    };
+    const id = "ff72981d-0535-41bf-8ea8-536bb950f573";
+    const level = (level) => post({ type: "level", id, level });
+    post({ type: "palette", id, value: "open", mode: "loading" });
+    post({ type: "status", value: "unified" });
+    const pill = bar.width;
+    post({
+      type: "palette",
+      id,
+      value: "caption",
+      text: "这是一个保持不动的测试字幕。",
+    });
+    const idle = bar.pixels.slice();
+    const offset = Math.floor((bar.width - pill) / 2);
+    const px = (n) => Math.round((n * dpi) / 96);
+    const before = frames;
+    const messages = events.length;
+    const texts = bar.drawn.length;
+    post({ type: "level", id: "stale", level: 31 });
+    for (const invalid of [-1, 32, 1.2, "12", NaN, null]) level(invalid);
+    tick(5);
+    assert.equal(frames, before);
+    level(31);
+    tick(1);
+    assert.equal(frames, before + 1);
+    tick(5);
+    const changed = new Set();
+    for (let i = 0; i < idle.length; i++) {
+      if (bar.pixels[i] === idle[i]) continue;
+      const x = (i % bar.width) - offset;
+      const y = Math.floor(i / bar.width);
+      assert.ok(y >= px(6) && y < px(36));
+      const index = [17, 22, 27, 32, 37].findIndex(
+        (start) => x >= px(start) && x < px(start + 3),
+      );
+      assert.ok(index >= 0);
+      changed.add(index);
+    }
+    assert.equal(changed.size, 5);
+    level(0);
+    tick(16);
+    assert.deepEqual(bar.pixels, idle);
+    const stopped = frames;
+    tick(8);
+    assert.equal(frames, stopped);
+    level(9);
+    tick(2);
+    assert.ok(frames > stopped);
+    tick(25); // No zero arrived. Stale readings must decay on their own.
+    assert.deepEqual(bar.pixels, idle);
+    assert.equal(events.length, messages);
+    assert.equal(bar.drawn.length, texts);
+    level(31);
+    tick(1);
+    post({ type: "status", value: "transcribing" });
+    const quiet = frames;
+    level(31);
+    tick(10);
+    assert.equal(frames, quiet);
+    post({ type: "status", value: "idle" });
+    level(31);
+    tick(5);
+    assert.equal(bar.visible, false);
+    assert.equal(frames, quiet);
+    post({ type: "dispose" });
+  });
+}
+
 test("continuous voice keeps its microphone and stop indicator while a stale prompt is dismissed", (t) => {
   const { events, bar, post, deliver } = desktop(t, {
     GetDpiForWindow: () => 288,

@@ -70,6 +70,7 @@ function createRealtime({
     signal,
     media,
     indicator,
+    onLevel,
     check,
     reply,
     now = () => performance.now(),
@@ -225,6 +226,7 @@ function createRealtime({
       stream = await openStreamAudio({
         signal: life,
         onAudio,
+        onLevel,
         onError: finish,
       });
       return await done.promise;

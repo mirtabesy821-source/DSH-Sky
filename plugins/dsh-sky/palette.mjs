@@ -109,20 +109,19 @@ const capsule = {
   voice: 0x3063ee,
   sharing: 0x007d68,
 };
-function card(win, scale, height, paint, size = width, corner = 18) {
+function rounder({ width: w, pixels }, scale, offset = 0) {
   const px = (n) => Math.round(n * scale);
-  const w = px(size),
-    h = px(height);
-  const pixels = new Uint32Array(w * h);
-  const labels = [];
-  const image = { width: w, height: h, pixels };
-  function rounded(x, y, a, b, r, color) {
-    const l = px(x),
+  return function rounded(x, y, a, b, r, color) {
+    const l = offset + px(x),
       t = px(y),
-      right = px(x + a),
+      right = offset + px(x + a),
       bottom = px(y + b),
       radius = r * scale;
     for (let row = t; row < bottom; row++) {
+      if (radius === 0) {
+        pixels.fill(0xff000000 | color, row * w + l, row * w + right);
+        continue;
+      }
       const dy = Math.max(
         0,
         radius - Math.min(row + 0.5 - t, bottom - row - 0.5),
@@ -143,7 +142,16 @@ function card(win, scale, height, paint, size = width, corner = 18) {
           mix(old, color, alpha);
       }
     }
-  }
+  };
+}
+function card(win, scale, height, paint, size = width, corner = 18) {
+  const px = (n) => Math.round(n * scale);
+  const w = px(size),
+    h = px(height);
+  const pixels = new Uint32Array(w * h);
+  const labels = [];
+  const image = { width: w, height: h, pixels };
+  const rounded = rounder(image, scale);
   function label(
     text,
     x,
@@ -171,9 +179,29 @@ function card(win, scale, height, paint, size = width, corner = 18) {
   return image;
 }
 
-function wave(rounded, x, y, color = capsule.voice) {
-  for (const [i, h] of [7, 14, 21, 12, 6].entries())
+function wave(
+  rounded,
+  x,
+  y,
+  color = capsule.voice,
+  heights = [7, 14, 21, 12, 6],
+) {
+  for (const [i, h] of heights.entries())
     rounded(x + 5 * i, y - h / 2, 3, h, 1.5, color);
+}
+
+// Reuse the existing label, stop icon and caption pixels. The pill is
+// centered in the layer when a wider caption is present.
+export function paintMeter(layer, scale, pillWidth, sharing) {
+  const rounded = rounder(
+    layer,
+    scale,
+    Math.floor((layer.width - pillWidth) / 2),
+  );
+  return (heights) => {
+    rounded(17, 5, 23, 32, 0, capsule.background);
+    wave(rounded, 17, 21, sharing ? capsule.sharing : capsule.voice, heights);
+  };
 }
 
 // The entire non-activating pill is a stop target. Keep shortcuts in its

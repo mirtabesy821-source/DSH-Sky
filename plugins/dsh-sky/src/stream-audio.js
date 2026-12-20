@@ -15,6 +15,17 @@ function pcm16(samples) {
   return bytes;
 }
 
+// Meter the same PCM16LE packet as the detector without copying the samples.
+function packetLevel(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let energy = 0;
+  for (let i = 0; i < bytes.byteLength; i += 2) {
+    const sample = view.getInt16(i, true);
+    energy += sample * sample;
+  }
+  return Math.sqrt(energy / (bytes.byteLength / 2)) / 32768;
+}
+
 // Serialized verbatim into an in-memory worklet module. No supplied text or
 // network address can enter this module.
 function install(encode) {
@@ -56,7 +67,7 @@ function install(encode) {
 // return is backpressure: stop rather than deliver a partial command.
 // Startup errors reject openStreamAudio. Runtime errors go to onError.
 async function openStreamAudio(
-  { signal, onAudio, onError },
+  { signal, onAudio, onError, onLevel },
   browser = globalThis,
 ) {
   signal.throwIfAborted();
@@ -122,12 +133,18 @@ async function openStreamAudio(
   function receive(bytes) {
     if (closed) return;
     if (track.readyState === "ended" || track.enabled === false) return lost();
-    if (track.muted) return;
-    if (!(bytes instanceof Uint8Array) || bytes.length !== 1024) return lost();
-    heartbeat();
     let accepted;
     try {
+      if (track.muted) {
+        onLevel?.(0);
+        return;
+      }
+      if (!(bytes instanceof Uint8Array) || bytes.length !== 1024)
+        return lost();
+      heartbeat();
+      const level = onLevel && packetLevel(bytes);
       accepted = onAudio(bytes);
+      if (!closed && accepted !== false) onLevel?.(level);
     } catch {
       return finish(Error("音频处理失败，已停止实时录音。"));
     }

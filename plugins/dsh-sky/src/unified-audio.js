@@ -15,6 +15,7 @@ function createUnifiedAudio({
     transcribe,
     readOut,
     onSpeech,
+    onLevel,
     submit,
     reply,
     now = () => performance.now(),
@@ -137,6 +138,7 @@ function createUnifiedAudio({
       stream = await openStreamAudio({
         signal: life,
         onAudio,
+        onLevel,
         onError: finish,
       });
       const error = await done.promise;

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-dsh-sky",
-  "version": "0.10.0-beta.4",
+  "version": "0.10.0-beta.5",
   "private": true,
   "description": "DSH-Sky · 在同一次语音会话中提问、共享窗口和操控应用，支持插话、追加和更改目标。Rust UI Automation 与 Harness CUA MCP 协同执行，不写入聊天。",
   "license": "MIT",
@@ -36,6 +36,7 @@
     "backend/src/handoff.rs",
     "src/control-voice.js",
     "native.mjs",
+    "status.mjs",
     "capture.mjs",
     "overlay.mjs",
     "vision.mjs",
