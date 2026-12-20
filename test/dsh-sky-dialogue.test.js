@@ -5,6 +5,16 @@ const {
   createDialogue,
 } = require("../plugins/dsh-sky/dialogue.mjs");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+test("an explicit computer-operation request asks for screen planning", () => {
+  assert.deepEqual(voiceIntent("电脑操作，在 Excel 里点击那个蓝色的按钮"), {
+    kind: "control",
+    text: "在 Excel 里点击那个蓝色的按钮",
+    append: false,
+    general: true,
+  });
+  assert.equal(voiceIntent("点击搜索").general, undefined);
+  assert.equal(voiceIntent("然后点击下一页").general, undefined);
+});
 test("a correction in one speech segment discards the abandoned search", () => {
   assert.deepEqual(voiceIntent("在微信里搜索张三，不对，换成李四。"), {
     kind: "control",

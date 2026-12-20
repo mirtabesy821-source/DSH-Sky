@@ -102,7 +102,12 @@ export function voiceIntent(raw, previous = "") {
       return clarify;
     text = search[1] + text;
   }
-  return { kind: "control", text, append: append && !replace };
+  return {
+    kind: "control",
+    text,
+    append: append && !replace,
+    ...(force ? { general: true } : {}),
+  };
 }
 
 const stale = Object.freeze({ superseded: true });

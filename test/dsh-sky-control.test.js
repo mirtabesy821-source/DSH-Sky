@@ -3,9 +3,29 @@ const assert = require("node:assert/strict");
 const {
   runControl,
   createVoiceGrants,
+  controlGoal,
 } = require("../plugins/dsh-sky/control.mjs");
 const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
 const windows = { skip: process.platform !== "win32" };
+test("explicit computer-operation goals bypass the narrowed route parser", () => {
+  assert.deepEqual(controlGoal("点击搜索"), {
+    text: "点击搜索",
+    goal: "点击搜索",
+    forced: false,
+  });
+  assert.deepEqual(controlGoal("电脑操作，在 Excel 里点击那个蓝色的按钮"), {
+    text: "在 Excel 里点击那个蓝色的按钮",
+    goal: "电脑操作：在 Excel 里点击那个蓝色的按钮",
+    forced: true,
+  });
+  assert.equal(controlGoal("在微信里搜索张三", true).forced, true);
+  assert.equal(
+    controlGoal("在微信里搜索张三", true).goal,
+    "电脑操作：在微信里搜索张三",
+  );
+  assert.throws(() => controlGoal("电脑操作"), /说明/);
+  assert.throws(() => controlGoal("电脑操作，" + "a".repeat(496)), /缩短/);
+});
 test(
   "a cached model never arms the native guard before startup is acknowledged",
   windows,
@@ -1042,6 +1062,24 @@ test(
     assert.deepEqual(f.submissions, [
       { app: "Example.exe", navigation: true, visual: false, frames: 0 },
     ]);
+  },
+);
+test(
+  "explicit computer-operation planning uses the frame instead of the local route",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.vision = true;
+    f.allow = "visual";
+    f.located = { kind: "found", target: example, foreground: true };
+    f.options.text =
+      "电脑操作，在 Example.exe 中点击搜索，然后切到记事本点击搜索，再回到 Example.exe 点击搜索";
+    f.outputs.push({ action: "done", message: "请核对结果" });
+    await f.run();
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.submissions[0].navigation, undefined);
+    assert.equal(f.submissions[0].visual, true);
+    assert.equal(f.submissions[0].frames, 1);
   },
 );
 test(

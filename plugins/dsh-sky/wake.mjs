@@ -430,6 +430,7 @@ export function createWake(
             confirm: review,
             caption,
             voiceGrants: task.grants,
+            general: plan.general === true,
           });
         }
         const screen = extra ? vision.context(extra.token, task.id) : null;

@@ -60,6 +60,20 @@ function validGoal(text) {
     !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
   );
 }
+// A spoken or typed “电脑操作” is an explicit request to let the model plan
+// the task. Keep that marker in the backend goal so the narrowed local route
+// parser does not turn an open-ended task into exact control-name matching.
+const explicitControl = /^(?:电脑操作|执行操作|操作电脑)[，,：:\s]*/u;
+function controlGoal(text, general = false) {
+  const forced = general === true || explicitControl.test(text);
+  const task = forced ? text.replace(explicitControl, "").trim() : text;
+  if (forced && !task) throw Error("请说明要执行的电脑操作。");
+  const goal = forced ? "电脑操作：" + task : task;
+  if (!validGoal(goal))
+    throw Error("任务过长，无法按画面规划；请缩短到 495 个字符以内。");
+  return { text: task, goal, forced };
+}
+export { controlGoal };
 const visualGoal =
   /如果|假如|否则|若|根据|取决于|判断|是否|颜色|色的|图标|截图|屏幕|画面|图表|图形|坐标|位置|形状|视觉|看图|\b(?:if|unless|visual|screen|screenshot|icon|color|chart)\b/i;
 function singleTarget(text) {
@@ -243,11 +257,14 @@ export async function runControl(
     voiceGrants,
     beforeAction,
     isHeld,
+    general = false,
   },
   deps = production,
 ) {
   outer.throwIfAborted();
   if (!validGoal(text)) throw Error("请提供不超过 500 个字符的单行任务。");
+  const planText = controlGoal(text, general);
+  text = planText.text;
   const local = new AbortController();
   const voice = voiceSessions.get(voiceGrants);
   if (voiceGrants !== undefined && (!voice || voice.active))
@@ -279,7 +296,7 @@ export async function runControl(
     nativeDispatch,
     reviewing = false;
   const apps = [];
-  const needsImage = visualGoal.test(text);
+  const needsImage = planText.forced || visualGoal.test(text);
   let single = !needsImage && singleTarget(text);
   const namedClick = !!single;
   let stepStart = 0,
@@ -888,7 +905,7 @@ export async function runControl(
     client = prepared ? prepared.claim(gates) : deps.mcp(gates);
     // A cached model can resolve before Rust replies. Its pipe accepts one
     // request at a time, so even the first arm must wait for start.
-    const started = request({ op: "start", goal: text });
+    const started = request({ op: "start", goal: planText.goal });
     async function prepare() {
       model = await deps.resolve(scope, signal, true);
       if (!["deepseek-account", "deepseek-official"].includes(model.provider))

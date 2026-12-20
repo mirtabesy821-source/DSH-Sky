@@ -76,6 +76,8 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 | 实时音视频 · Live audio and video | Enable **跨应用继续听**. Click to start, switch to the target within four seconds and review window and microphone access. Interruptions are supported. This mode only answers questions and annotates the window. |
 | 单次电脑操作 · Single computer task | Enter a task and click **操作** (Run). With speech enabled and the field empty, the button starts one spoken task. Speaking again interrupts it. |
 
+**Ask for screen-based planning with 「电脑操作」.** A task that starts with 「电脑操作」 is not limited to the exact cross-app control names in the local route. The model plans step by step from the current window’s controls and any authorized screen capture. Use this for an unclear control name, a target found by position, or a longer cross-app task. The model must support images, and you can choose 「控件＋画面」 when granting access; for a new app grant, 「仅控件」 still works. Exact button names and Office tabs do not need this prefix and keep the faster local route.
+
 **Try switching apps.** In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Set the default mode to **单次电脑操作**, open the bar, paste the line below and click **操作**. Check each app and window. On first use you can choose **记住 · 仅控件** (remember the app, controls only). The sequence selects Excel Data, Word View and Excel Review.
 
 ```text
