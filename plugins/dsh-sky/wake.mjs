@@ -23,6 +23,35 @@ const modes = new Set([
   "blocked",
 ]);
 const voices = new Set(["off", "local", "cloud"]);
+const recognitionIssues = {
+  "rate-limited": "转写请求过多",
+  timeout: "转写超时",
+  "service-error": "转写服务出错",
+  "service-unavailable": "转写服务暂不可用",
+  certificate: "转写连接证书校验失败",
+  "sign-in-required": "请重新登录 DeepSeek",
+  "api-key-invalid": "转写密钥无效，请检查语音设置",
+  "quota-exceeded": "转写额度不足",
+  "invalid-audio": "转写服务未接受这段录音",
+  empty: "没有听清",
+  unknown: "转写失败，服务未说明原因",
+  offline: "请检查网络或语音服务连接",
+};
+const guidance = {
+  certificate: "请检查网络或代理",
+  "sign-in-required": "登录后再说",
+  "api-key-invalid": "更新后再说",
+  "quota-exceeded": "请检查账户额度",
+  "service-unavailable": "请检查网络或稍后再说",
+};
+const pausedCaption = "已暂停后续操作";
+// The "view" entry runs as a "chat" job. Its indicator remains on
+// "sharing" during transcription so the window disclosure stays visible.
+const recognitionPhase = {
+  live: "transcribing",
+  chat: "sharing",
+  realtime: "realtime",
+};
 export function isDesktop(p) {
   return (
     p.platform === "win32" &&
@@ -192,6 +221,9 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
         pending = null;
         if (!ok || job !== task) return reject(Error("未能确认状态浮条。"));
         if (captureStates.has(value)) task.meter = Symbol();
+        if (task.mode !== "unified")
+          task.recognition =
+            value === recognitionPhase[task.mode] ? { turn: 0 } : undefined;
         vision.status(
           value === "unifiedChoosing"
             ? "choosing"
@@ -275,6 +307,9 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
       throw Error("实时请求已失效。");
     if (task.busy || job !== task) throw Error("请等待当前操作完成。");
     if (task.visual && ++task.count > 8) throw Error("本次共享已达 8 轮。");
+    clearNotice(task);
+    // A pending notice must not replace the reply to a submitted question.
+    task.recognition = realtime ? { turn: 0 } : undefined;
     const op = (task.busy = { turn, ctl: new AbortController(), preview: "" });
     const signal = AbortSignal.any([task.ctl.signal, op.ctl.signal]);
     if (realtime) task.retired = turn;
@@ -419,6 +454,54 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
     });
     notify("unified", { id: desk.id, job: task.id });
   }
+  function clearNotice(task) {
+    if (!task.notice) return;
+    task.notice = undefined;
+    palette("caption", task.recognition?.paused ? pausedCaption : "");
+  }
+  async function voiceNotice(task, req, peer, reply) {
+    // A notice never submits text, changes sharing or opens the dispatch gate.
+    const { recognition, notice } = task;
+    if (!recognition || pending || approval || task.busy) return reply(409);
+    const body = await readRequest(req, 256);
+    const { turn, code, attempt } = body;
+    if (
+      Object.keys(body).length !== 3 ||
+      !Number.isSafeInteger(turn) ||
+      ![0, 1, 2].includes(attempt) ||
+      typeof code !== "string" ||
+      (code === "clear"
+        ? attempt !== 0
+        : !Object.hasOwn(recognitionIssues, code))
+    )
+      return reply(400);
+    // The stream may have advanced or submitted this turn while the body arrived.
+    if (
+      job !== task ||
+      task.ended ||
+      peer.signal.aborted ||
+      pending ||
+      approval ||
+      task.busy ||
+      recognition !== task.recognition ||
+      notice !== task.notice ||
+      turn !== recognition.turn ||
+      (recognition.failed && code !== "clear")
+    )
+      return reply(409);
+    if (code === "clear") clearNotice(task);
+    else {
+      // A final failure retires this utterance, never the paused operation.
+      if (turn && !attempt) recognition.failed = true;
+      const prefix = recognition.paused ? pausedCaption + " · " : "";
+      const next = attempt
+        ? `正在重试 ${attempt}/2`
+        : (guidance[code] ?? "请再说一次");
+      palette("caption", prefix + recognitionIssues[code] + " · " + next);
+      task.notice = Symbol();
+    }
+    return reply(200);
+  }
   async function voicePacket(task, method, req, peer, reply) {
     if (!task.dialogue || !task.listening) return reply(409);
     const body = await readRequest(
@@ -439,10 +522,17 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
     if (method === "voiceEdge") {
       const paused = task.dialogue.edge(turn);
       task.latest = turn;
-      palette("caption", paused ? "已暂停后续操作" : "");
+      task.recognition = { turn, paused };
+      task.notice = undefined;
+      palette("caption", paused ? pausedCaption : "");
       return reply(200);
     }
     if (turn < task.latest) return reply(200, { superseded: true });
+    if (method === "voiceTurn" && turn === task.latest) {
+      if (task.recognition?.failed) return reply(409);
+      clearNotice(task);
+      task.recognition = undefined;
+    }
     const disconnect = () => {
       if (job === task && task.latest === turn) close("suspend");
     };
@@ -716,6 +806,8 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
       try {
         if (task.ended && method !== "finish" && method !== "stop")
           return reply(409);
+        if (method === "voiceNotice")
+          return await voiceNotice(task, req, peer, reply);
         if (method === "level") {
           const meter = task.meter;
           if (!meter) return reply(409);

@@ -373,6 +373,69 @@ test("an RPC failure, empty transcript or late result is never retried or expose
   }
 });
 
+test("credential, quota, invalid audio and empty results never resend the clip", async () => {
+  for (const code of [
+    "sign-in-required",
+    "api-key-invalid",
+    "quota-exceeded",
+    "invalid-audio",
+    "empty",
+  ]) {
+    const f = fixture();
+    const selected = await f.speech.voice(f.signal);
+    const sent = [],
+      notices = [];
+    f.service.transcribe = async (request) => {
+      sent.push(request);
+      if (code === "empty") return { ok: true, value: { text: "   " } };
+      if (code === "invalid-audio")
+        return { ok: false, error: { code: "speech/invalid-audio" } };
+      return {
+        ok: false,
+        error: {
+          code: "speech/transcription-failed",
+          details: { code, reason: "private" },
+        },
+      };
+    };
+    assert.equal(
+      await f.speech.transcribe("YQ==", selected, f.signal, {
+        turn: 1,
+        notice: (...args) => notices.push(args),
+      }),
+      null,
+    );
+    assert.deepEqual(notices, [[code, 0, 1]]);
+    assert.equal(sent.length, 1);
+  }
+});
+
+test("a recognizer change during retry backoff blocks the next upload", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  const selected = await f.speech.voice(f.signal);
+  let calls = 0;
+  f.service.transcribe = async () => {
+    calls++;
+    return {
+      ok: false,
+      error: {
+        code: "speech/transcription-failed",
+        details: { code: "timeout" },
+      },
+    };
+  };
+  const blocked = assert.rejects(
+    f.speech.transcribe("YQ==", selected, f.signal, {}),
+    /设置已改变/,
+  );
+  await flush();
+  f.catalog.selection.providerId = "deepseek-asr";
+  t.mock.timers.tick(400);
+  await blocked;
+  assert.equal(calls, 1);
+});
+
 test("stopping aborts the open audio stream before standby and a new gesture starts a fresh stream", async (t) => {
   const { runUnified } = require("../plugins/dsh-sky/src/unified");
   const {

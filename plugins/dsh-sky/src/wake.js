@@ -85,7 +85,7 @@ function connectWake(onAction, browser = globalThis, onConsent) {
       return request(
         "POST",
         headers,
-        method === "level"
+        method === "level" || method === "voiceNotice"
           ? 350
           : method === "control"
             ? 140000

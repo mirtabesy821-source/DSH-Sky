@@ -71,6 +71,7 @@ function createRealtime({
     media,
     indicator,
     onLevel,
+    notice,
     check,
     reply,
     now = () => performance.now(),
@@ -87,6 +88,7 @@ function createRealtime({
       throw Error("实时语音时限过短，请检查转写服务。");
     let stream,
       turn,
+      retry,
       active = false,
       frames = [],
       echo = "",
@@ -174,8 +176,21 @@ function createRealtime({
               mono[512 * i + j] = samples.getInt16(2 * j, true) / 32768;
           }
           const clip = encodePcm(mono);
-          const text = (await bridge.transcribe(clip, provider, life)).trim();
+          // Preserve ordinary split utterances, but never replay an old
+          // failed fragment after the speaker has started a new one.
+          const controller = (retry = new AbortController());
+          if (active || queued > 1) controller.abort();
+          const transcript = await bridge.transcribe(clip, provider, life, {
+            notice,
+            retrySignal: controller.signal,
+          });
+          retry = undefined;
           verify();
+          if (transcript === null) {
+            accumulated = "";
+            return;
+          }
+          const text = transcript.trim();
           if (stopPhrase(text)) return finish();
           if (spoken && possibleEcho(spoken, text))
             throw Error("检测到可能的回声，已停止。请戴耳机后重试。");
@@ -200,6 +215,7 @@ function createRealtime({
         frames.push(frame);
         if (!active && frames.length > 10) frames.shift();
         if (edge === 1) {
+          retry?.abort();
           active = true;
           echo = playing ? turn?.reader.spoken() || lastSpeech : "";
           interrupt();

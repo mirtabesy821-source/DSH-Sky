@@ -322,6 +322,18 @@ function makePlugin(
         const options = {
           signal,
           onLevel,
+          async notice(code, attempt, turn = 0) {
+            if (signal.aborted) return;
+            try {
+              await wake.post("voiceNotice", event, {
+                data: { code, attempt, turn },
+                signal,
+              });
+            } catch {
+              if (!signal.aborted)
+                console.warn("DSH-Sky: transcription notice unavailable.");
+            }
+          },
           check,
           indicator,
           reply,

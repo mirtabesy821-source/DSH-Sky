@@ -594,9 +594,18 @@ test("a new voice edge holds the old dispatch until a replacement cancels it", a
   assert.equal(h.controls.length, 1);
   assert.equal((await h.edge(2)).status, 200);
   assert.equal(h.sent.at(-1).text, "已暂停后续操作");
+  const send = (code, attempt) =>
+    h.request("voiceNotice", { turn: 2, code, attempt });
+  const count = h.sent.length;
+  await send("clear", 0);
+  assert.equal(h.sent.length, count);
+  assert.equal((await send("service-error", 1)).status, 200);
+  assert.match(h.sent.at(-1).text, /已暂停后续操作.*重试/);
   gate.resolve();
   await tick();
   assert.deepEqual(dispatched, []);
+  assert.equal((await send("clear", 0)).status, 200);
+  assert.equal(h.sent.at(-1).text, "已暂停后续操作");
   const second = await h.turn(2, "换成李四");
   assert.equal(second.status, 200);
   assert.equal((await first).superseded, true);
@@ -629,6 +638,13 @@ test("a canceled approval cannot authorize the next command or its visual option
   assert.notEqual(old.approvalId, initial);
   assert.match(old.approvalId, uuid);
   assert.equal(old.voiceGrant, true);
+  const late = await h.request("voiceNotice", {
+    turn: 1,
+    code: "timeout",
+    attempt: 2,
+  });
+  assert.equal(late.status, 409);
+  assert.equal(h.sent.at(-1), old);
   await h.edge(2);
   assert.equal((await first).superseded, true);
   assert.ok(h.sent.some((m) => m.value === "cancelConfirm"));
@@ -678,6 +694,89 @@ async function standby(h) {
   assert.notEqual(capsule.id, active.id);
   return capsule.id;
 }
+
+test("only the active speech edge can report a transcription problem in the native caption", async (t) => {
+  const h = await fixture(t);
+  const notice = { turn: 1, code: "timeout", attempt: 1 };
+  const send = (override, options) =>
+    h.request("voiceNotice", { ...notice, ...override }, options);
+  const job = await h.begin();
+  assert.ok((await send()).status >= 400);
+  await h.edge(1);
+  const before = h.sent.length;
+  assert.equal((await send({}, { principal: "guest" })).status, 403);
+  assert.equal((await send({}, { job: job + "x" })).status, 409);
+  for (const bad of [
+    { code: "private diagnostic" },
+    { code: "constructor" },
+    { code: ["timeout"] },
+    { code: "clear" },
+    { attempt: 3 },
+    { attempt: -1 },
+    { attempt: "1" },
+    { attempt: 1.5 },
+    { turn: 0 },
+    { turn: "1" },
+    { turn: 2 },
+    { text: "点击下一页" },
+    { audioBase64: "private" },
+    { approve: true },
+  ])
+    assert.ok((await send(bad)).status >= 400);
+  assert.equal(h.sent.length, before);
+  assert.equal((await send()).status, 200);
+  assert.equal(h.sent.at(-1).value, "caption");
+  assert.match(h.sent.at(-1).text, /超时.*正在重试 1\/2/);
+  assert.equal((await send({ code: "offline", attempt: 2 })).status, 200);
+  assert.match(h.sent.at(-1).text, /网络.*正在重试 2\/2/);
+  assert.equal((await send({ code: "empty", attempt: 0 })).status, 200);
+  assert.match(h.sent.at(-1).text, /听清.*再说/);
+  assert.equal(h.visible.at(-1), "unified");
+  assert.deepEqual(h.controls, []);
+  assert.deepEqual(h.questions, []);
+  await h.edge(2);
+  assert.equal(h.sent.at(-1).text, "");
+  assert.equal((await send()).status, 409);
+  assert.equal((await send({ turn: 2 })).status, 200);
+  const body = Promise.withResolvers();
+  const late = send({ turn: 2, attempt: 2 }, { delay: body.promise });
+  const previous = h.sent.length;
+  const reply = await h.turn(2, "什么是声音？");
+  assert.equal(reply.status, 200);
+  assert.equal(h.sent[previous].text, "");
+  assert.equal(h.sent.at(-1).text, reply.answer);
+  body.resolve();
+  assert.equal((await late).status, 409);
+  assert.equal(
+    (await send({ turn: 2, code: "clear", attempt: 0 })).status,
+    409,
+  );
+  assert.equal(h.sent.at(-1).text, reply.answer);
+});
+
+test("a missed utterance keeps the shared status and cannot trigger a late action", async (t) => {
+  const h = await fixture(t);
+  const job = await h.begin();
+  await share(h);
+  await h.edge(2);
+  const count = h.visible.length;
+  const send = (code, attempt, options) =>
+    h.request("voiceNotice", { turn: 2, code, attempt }, options);
+  await send("service-unavailable", 1);
+  const body = Promise.withResolvers();
+  const late = send("clear", 0, { delay: body.promise });
+  assert.equal((await send("sign-in-required", 0)).status, 200);
+  body.resolve();
+  assert.equal((await late).status, 409);
+  assert.match(h.sent.at(-1).text, /登录/);
+  assert.equal(h.visible.length, count);
+  assert.equal(h.visible.at(-1), "sharing");
+  assert.equal(h.host.active(job), true);
+  assert.equal((await h.turn(2, "点击下一页")).status, 409);
+  assert.equal((await h.say(3, "停止")).ended, true);
+  assert.equal((await send("timeout", 2)).status, 409);
+  assert.equal(h.controls.length, 0);
+});
 
 test("the voice meter only forwards a five-bit level for the acknowledged job", async (t) => {
   const h = await fixture(t);

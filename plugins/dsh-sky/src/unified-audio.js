@@ -16,6 +16,7 @@ function createUnifiedAudio({
     readOut,
     onSpeech,
     onLevel,
+    notice,
     submit,
     reply,
     now = () => performance.now(),
@@ -31,7 +32,7 @@ function createUnifiedAudio({
     const session = new AbortController();
     const life = session.signal;
     const done = Promise.withResolvers();
-    let stream, capture, playback;
+    let stream, capture, playback, recognition;
     let frames = [],
       turn = 0,
       pending = 0;
@@ -88,8 +89,21 @@ function createUnifiedAudio({
           for (let j = 0; j < 512; j++)
             mono[i * 512 + j] = samples.getInt16(2 * j, true) / 32768;
         }
-        const text = await transcribe(encodePcm(mono), provider, life);
-        if (life.aborted) return;
+        const controller = (recognition = new AbortController());
+        const segment = AbortSignal.any([life, controller.signal]);
+        let text;
+        try {
+          text = await transcribe(encodePcm(mono), provider, segment, {
+            notice,
+            turn: id,
+          });
+        } catch (error) {
+          if (segment.aborted) return;
+          throw error;
+        } finally {
+          if (recognition === controller) recognition = undefined;
+        }
+        if (segment.aborted || text === null) return;
         await verifyVoice();
         // A correction may have arrived during cloud transcription. Never
         // execute the superseded text or join it to the new command.
@@ -113,6 +127,7 @@ function createUnifiedAudio({
         if (!capture && frames.length > 10) frames.shift();
         if (edge === 1) {
           playback?.abort();
+          recognition?.abort();
           // Attach a rejection handler immediately. An early failure must
           // also end the session when the user is still speaking.
           const paused = Promise.resolve(onSpeech(++turn)).catch(finish);

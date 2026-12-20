@@ -6,6 +6,66 @@ factory(require) {
 const { createSpeech } = (() => {
 const module = {exports:{}};
 const missingVoice = "请在插件页启用「语音输入」，再重新打开 DSH-Sky。";
+// Only expose known categories. Provider messages and diagnostic reasons may
+// include private details and must not become captions or commands.
+const failures = {
+  "sign-in-required": "转写需要登录，请重新登录 DeepSeek。",
+  "api-key-invalid": "转写密钥无效，请检查语音输入设置。",
+  "quota-exceeded": "转写额度不足，请检查账户额度。",
+  "invalid-audio": "转写服务未接受这段录音，请重新说一句。",
+  "service-unavailable": "转写服务不可用，请检查网络和语音设置。",
+  certificate: "转写连接证书校验失败，请检查网络或代理。",
+  "rate-limited": "转写请求过于频繁，请稍后重试。",
+  "service-error": "转写服务出错，请稍后重试。",
+  timeout: "转写超时，请检查网络。",
+  offline: "无法连接语音服务，请检查 Harness 连接。",
+  empty: "没有听清，请重试。",
+  unknown: "转写失败，服务未提供具体原因。请重说。",
+};
+function category(error) {
+  if (error?.name === "TimeoutError") return "timeout";
+  if (error?.code === "speech/invalid-audio") return "invalid-audio";
+  if (error?.code === "gateway/internal") return "offline";
+  if (error?.code !== "speech/transcription-failed") return "unknown";
+  const { code, reason } = error.details ?? {};
+  // DSH groups certificate failures with other connection errors.
+  // Inspect the local diagnostic only to choose a fixed display category.
+  if (
+    code === "service-unavailable" &&
+    typeof reason === "string" &&
+    /self[-_ ]signed[_ ]cert|unable to verify (?:the )?first certificate|unable to get local issuer certificate|certificate has expired|cert_has_expired/i.test(
+      reason.slice(0, 512),
+    )
+  )
+    return "certificate";
+  return typeof code === "string" && Object.hasOwn(failures, code)
+    ? code
+    : "unknown";
+}
+function cooldown(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+// DSH reports transport failures before it receives HTTP headers as
+// service-unavailable. This can recover on the next request.
+const transient = new Set([
+  "timeout",
+  "rate-limited",
+  "service-error",
+  "service-unavailable",
+  "certificate",
+  "offline",
+]);
 function createSpeech(ctx) {
   const current = (signal) => signal?.throwIfAborted();
   async function voice(signal) {
@@ -37,7 +97,7 @@ function createSpeech(ctx) {
     };
   }
 
-  async function transcribe(audioBase64, selected, signal) {
+  async function attempt(audioBase64, selected, signal) {
     const latest = await voice(signal);
     if (
       latest.id !== selected.id ||
@@ -56,19 +116,65 @@ function createSpeech(ctx) {
     current(signal);
     const speech = ctx.get("remote.speech");
     if (!speech) throw Error(missingVoice);
-    const result = await speech.transcribe(
-      {
-        audioBase64,
-        providerId: selected.id,
-        language: selected.language,
-      },
-      signal,
-    );
-    current(signal);
-    if (!result.ok) throw Error("转写失败，请检查语音输入插件和模型状态。");
+    let result;
+    try {
+      result = await speech.transcribe(
+        {
+          audioBase64,
+          providerId: selected.id,
+          language: selected.language,
+        },
+        signal,
+      );
+      current(signal);
+    } catch (error) {
+      current(signal);
+      return { code: category(error) };
+    }
+    if (result?.ok !== true) return { code: category(result?.error) };
+    if (typeof result.value?.text !== "string") return { code: "unknown" };
     const text = result.value.text.trim();
-    if (!text) throw Error("没有听清，请重试。");
-    return text;
+    return text ? { text } : { code: "empty" };
+  }
+
+  // Retry only recognition. Each upload rechecks the provider and its limits.
+  // The caller keeps ownership of the action and the microphone.
+  async function transcribe(audioBase64, selected, signal, continuous) {
+    const retrySignal = continuous?.retrySignal;
+    const guarded = retrySignal
+      ? AbortSignal.any([signal, retrySignal])
+      : signal;
+    try {
+      for (let retries = 0; ; retries++) {
+        const { text, code } = await attempt(
+          audioBase64,
+          selected,
+          retries ? guarded : signal,
+        );
+        if (text) {
+          if (retries) await continuous.notice?.("clear", 0, continuous.turn);
+          current(signal);
+          return text;
+        }
+        if (!continuous) throw Error(failures[code]);
+        if (retrySignal?.aborted) return null;
+        if (retries === 2 || !transient.has(code)) {
+          await continuous.notice?.(code, 0, continuous.turn);
+          return null;
+        }
+        await continuous.notice?.(code, retries + 1, continuous.turn);
+        const delay = code === "rate-limited" ? [1500, 3000] : [400, 1200];
+        await cooldown(delay[retries], guarded);
+      }
+    } catch (error) {
+      if (
+        retrySignal?.aborted &&
+        !signal.aborted &&
+        error === retrySignal.reason
+      )
+        return null;
+      throw error;
+    }
   }
 
   return { voice, transcribe };
@@ -536,6 +642,7 @@ async function converse({
   check,
   draft,
   reply,
+  notice,
 }) {
   const pinned = { ...provider };
   function verify() {
@@ -569,8 +676,9 @@ async function converse({
     // A recognizer can change while the microphone is open. Never upload
     // that recording to a different service, including on a duplex capture.
     await selected();
-    const text = await bridge.transcribe(clip, pinned, signal);
+    const text = await bridge.transcribe(clip, pinned, signal, { notice });
     verify();
+    if (text === null) return null;
     if (typeof text !== "string" || !text.trim())
       throw Error("没有听清，请重试。");
     return text.trim();
@@ -619,6 +727,7 @@ async function converse({
       const [clip] = await Promise.all([recording, reading]);
       verify();
       const text = await transcribe(clip);
+      if (text === null) return null;
       if (
         speaker.signal.aborted &&
         !stopPhrase(text) &&
@@ -638,7 +747,12 @@ async function converse({
   }
 
   let text = await listen();
-  while (!stopPhrase(text)) {
+  for (;;) {
+    if (text === null) {
+      text = await listen();
+      continue;
+    }
+    if (stopPhrase(text)) return;
     draft?.(text);
     await set("working");
     const answer = await bridge.ask(text, signal);
@@ -755,7 +869,7 @@ function connectWake(onAction, browser = globalThis, onConsent) {
       return request(
         "POST",
         headers,
-        method === "level"
+        method === "level" || method === "voiceNotice"
           ? 350
           : method === "control"
             ? 140000
@@ -1938,6 +2052,7 @@ function createRealtime({
     media,
     indicator,
     onLevel,
+    notice,
     check,
     reply,
     now = () => performance.now(),
@@ -1954,6 +2069,7 @@ function createRealtime({
       throw Error("实时语音时限过短，请检查转写服务。");
     let stream,
       turn,
+      retry,
       active = false,
       frames = [],
       echo = "",
@@ -2041,8 +2157,21 @@ function createRealtime({
               mono[512 * i + j] = samples.getInt16(2 * j, true) / 32768;
           }
           const clip = encodePcm(mono);
-          const text = (await bridge.transcribe(clip, provider, life)).trim();
+          // Preserve ordinary split utterances, but never replay an old
+          // failed fragment after the speaker has started a new one.
+          const controller = (retry = new AbortController());
+          if (active || queued > 1) controller.abort();
+          const transcript = await bridge.transcribe(clip, provider, life, {
+            notice,
+            retrySignal: controller.signal,
+          });
+          retry = undefined;
           verify();
+          if (transcript === null) {
+            accumulated = "";
+            return;
+          }
+          const text = transcript.trim();
           if (stopPhrase(text)) return finish();
           if (spoken && possibleEcho(spoken, text))
             throw Error("检测到可能的回声，已停止。请戴耳机后重试。");
@@ -2067,6 +2196,7 @@ function createRealtime({
         frames.push(frame);
         if (!active && frames.length > 10) frames.shift();
         if (edge === 1) {
+          retry?.abort();
           active = true;
           echo = playing ? turn?.reader.spoken() || lastSpeech : "";
           interrupt();
@@ -2194,6 +2324,7 @@ function createUnifiedAudio({
     readOut,
     onSpeech,
     onLevel,
+    notice,
     submit,
     reply,
     now = () => performance.now(),
@@ -2209,7 +2340,7 @@ function createUnifiedAudio({
     const session = new AbortController();
     const life = session.signal;
     const done = Promise.withResolvers();
-    let stream, capture, playback;
+    let stream, capture, playback, recognition;
     let frames = [],
       turn = 0,
       pending = 0;
@@ -2266,8 +2397,21 @@ function createUnifiedAudio({
           for (let j = 0; j < 512; j++)
             mono[i * 512 + j] = samples.getInt16(2 * j, true) / 32768;
         }
-        const text = await transcribe(encodePcm(mono), provider, life);
-        if (life.aborted) return;
+        const controller = (recognition = new AbortController());
+        const segment = AbortSignal.any([life, controller.signal]);
+        let text;
+        try {
+          text = await transcribe(encodePcm(mono), provider, segment, {
+            notice,
+            turn: id,
+          });
+        } catch (error) {
+          if (segment.aborted) return;
+          throw error;
+        } finally {
+          if (recognition === controller) recognition = undefined;
+        }
+        if (segment.aborted || text === null) return;
         await verifyVoice();
         // A correction may have arrived during cloud transcription. Never
         // execute the superseded text or join it to the new command.
@@ -2291,6 +2435,7 @@ function createUnifiedAudio({
         if (!capture && frames.length > 10) frames.shift();
         if (edge === 1) {
           playback?.abort();
+          recognition?.abort();
           // Attach a rejection handler immediately. An early failure must
           // also end the session when the user is still speaking.
           const paused = Promise.resolve(onSpeech(++turn)).catch(finish);
@@ -2351,6 +2496,7 @@ async function runUnified({
   check,
   verifyVoice,
   onLevel,
+  notice,
   transcribe,
   reply,
   fail,
@@ -2465,6 +2611,7 @@ async function runUnified({
       check,
       verifyVoice,
       onLevel,
+      notice,
       transcribe,
       readOut,
       onSpeech,
@@ -2871,6 +3018,18 @@ function makePlugin(
         const options = {
           signal,
           onLevel,
+          async notice(code, attempt, turn = 0) {
+            if (signal.aborted) return;
+            try {
+              await wake.post("voiceNotice", event, {
+                data: { code, attempt, turn },
+                signal,
+              });
+            } catch {
+              if (!signal.aborted)
+                console.warn("DSH-Sky: transcription notice unavailable.");
+            }
+          },
           check,
           indicator,
           reply,

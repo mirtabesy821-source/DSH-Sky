@@ -339,6 +339,17 @@ test("duplex without readback stays sequential and requires no playback channel"
     "mic",
   ]);
 });
+test("a missed clip reopens listening without replaying the previous answer", async () => {
+  const { options, log } = scenario();
+  options.bridge.transcribe = async (text) => (text === "第二步" ? null : text);
+  await converse(options);
+  assert.equal(log.filter((s) => s === "mic").length, 3);
+  assert.deepEqual(
+    log.filter((s) => /^(ask|speech):/.test(s)),
+    ["ask:开始", "speech:收到开始"],
+  );
+});
+
 test("empty transcriptions fail closed", async () => {
   const { options, log } = scenario();
   options.bridge.transcribe = async () => "  ";

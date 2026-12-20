@@ -238,6 +238,20 @@ test("continuous PCM during inference cancels stale work, sends just the new utt
     assert.equal(bytes.readUInt32LE(40), bytes.length - 44);
   }
 });
+test("a failed video transcript drops the partial question and keeps the stream", async (t) => {
+  const h = await setup(t, { questions: ["前半句", null, "下一句", "停止"] });
+  h.say();
+  h.say();
+  await flush();
+  assert.equal(h.closed(), 0);
+  h.say();
+  await flush();
+  assert.deepEqual(h.calls, ["下一句"]);
+  h.say();
+  await h.result;
+  assert.equal(h.closed(), 1);
+});
+
 test("near-end speech preempts local TTS without reopening the microphone", async (t) => {
   const playing = [];
   const h = await setup(t, {

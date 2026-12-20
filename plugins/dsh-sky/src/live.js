@@ -38,6 +38,7 @@ async function converse({
   check,
   draft,
   reply,
+  notice,
 }) {
   const pinned = { ...provider };
   function verify() {
@@ -71,8 +72,9 @@ async function converse({
     // A recognizer can change while the microphone is open. Never upload
     // that recording to a different service, including on a duplex capture.
     await selected();
-    const text = await bridge.transcribe(clip, pinned, signal);
+    const text = await bridge.transcribe(clip, pinned, signal, { notice });
     verify();
+    if (text === null) return null;
     if (typeof text !== "string" || !text.trim())
       throw Error("没有听清，请重试。");
     return text.trim();
@@ -121,6 +123,7 @@ async function converse({
       const [clip] = await Promise.all([recording, reading]);
       verify();
       const text = await transcribe(clip);
+      if (text === null) return null;
       if (
         speaker.signal.aborted &&
         !stopPhrase(text) &&
@@ -140,7 +143,12 @@ async function converse({
   }
 
   let text = await listen();
-  while (!stopPhrase(text)) {
+  for (;;) {
+    if (text === null) {
+      text = await listen();
+      continue;
+    }
+    if (stopPhrase(text)) return;
     draft?.(text);
     await set("working");
     const answer = await bridge.ask(text, signal);

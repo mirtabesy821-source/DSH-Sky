@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-dsh-sky",
-  "version": "0.10.0-beta.5",
+  "version": "0.10.0-beta.6",
   "private": true,
   "description": "DSH-Sky · 在同一次语音会话中提问、共享窗口和操控应用，支持插话、追加和更改目标。Rust UI Automation 与 Harness CUA MCP 协同执行，不写入聊天。",
   "license": "MIT",

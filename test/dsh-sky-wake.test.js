@@ -358,6 +358,50 @@ test("typed invocation works without a renderer or any chat, approvals only via 
   await flush();
   assert.equal(f.sent.at(-1).text, "allowed");
 });
+test("only confirmed continuous transcription phases accept a notice with turn zero", async (t) => {
+  const { f, channel, events, action } = await openControl(t);
+  for (const [mode, phases] of [
+    ["live", { listening: false, transcribing: true, working: false }],
+    ["chat", { choosing: false, seeing: false, sharing: true }],
+    ["realtime", { choosing: false, sharing: false, realtime: true }],
+    ["mic", { listening: false, transcribing: false }],
+    [
+      "controlMic",
+      { listening: false, transcribing: false, controlling: false },
+    ],
+  ]) {
+    action(mode);
+    await flush();
+    const event = events.at(-1);
+    assert.equal(event.action, mode);
+    const send = (turn = 0, code = "rate-limited") =>
+      channel.post("voiceNotice", event, { data: { turn, code, attempt: 0 } });
+    await assert.rejects(send());
+    for (const [state, allowed] of Object.entries(phases)) {
+      await channel.post("status", event, { state });
+      const count = f.sent.length;
+      await assert.rejects(send(1));
+      if (!allowed) {
+        await assert.rejects(send());
+        assert.equal(f.sent.length, count);
+        continue;
+      }
+      await send(0, "clear");
+      assert.equal(f.sent.length, count);
+      await send();
+      assert.equal(f.sent.at(-1).value, "caption");
+      assert.match(f.sent.at(-1).text, /请求过多.*再说/);
+      await send(0, "clear");
+      assert.equal(f.sent.at(-1).text, "");
+      assert.equal(f.sent.length, count + 2);
+    }
+    await channel.post("finish", event, {
+      data: { kind: "reply", text: "完成" },
+    });
+    await assert.rejects(send());
+  }
+});
+
 test("the native meter follows capture phases across ordinary voice modes", async (t) => {
   const { f, channel, events, action } = await openControl(t);
   for (const [mode, phases] of [

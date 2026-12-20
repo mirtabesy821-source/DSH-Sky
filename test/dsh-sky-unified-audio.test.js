@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { createMedia } = require("../plugins/dsh-sky/src/media.js");
 const { encodePcm } = require("../plugins/dsh-sky/src/recorder.js");
+const { createSpeech } = require("../plugins/dsh-sky/src/session.js");
 const { possibleEcho } = require("../plugins/dsh-sky/src/live.js");
 const {
   createUnifiedAudio,
@@ -109,6 +110,209 @@ async function fixture(t, overrides = {}) {
     },
   };
 }
+
+async function recognizer(transcribe) {
+  const service = {
+    catalog: async () => ({
+      ok: true,
+      value: {
+        providers: [
+          {
+            id: "deepseek-asr",
+            location: "cloud",
+            preparation: { phase: "ready" },
+          },
+        ],
+        selection: { providerId: "deepseek-asr", language: "auto" },
+        maxDurationSeconds: 30,
+        maxAudioBytes: 1048576,
+      },
+    }),
+    transcribe,
+  };
+  const speech = createSpeech({ get: () => service });
+  return { provider: await speech.voice(), transcribe: speech.transcribe };
+}
+
+test("continuous listening survives a rejected transcript and only acts on the next sentence", async (t) => {
+  let calls = 0;
+  const notices = [];
+  const options = await recognizer(async () =>
+    ++calls === 1
+      ? { ok: false, error: { message: "private diagnostic" } }
+      : { ok: true, value: { text: "打开记事本" } },
+  );
+  const f = await fixture(t, {
+    options: { ...options, notice: (...args) => notices.push(args) },
+  });
+  f.say();
+  await tick();
+  assert.equal(f.closed(), 0);
+  assert.deepEqual(f.request, []);
+  assert.deepEqual(notices, [["unknown", 0, 1]]);
+  assert.deepEqual(f.replies, []);
+  f.say();
+  await tick();
+  assert.deepEqual(f.request, [["打开记事本", 2]]);
+  assert.equal(calls, 2);
+});
+
+function refusal(code) {
+  return {
+    ok: false,
+    error: {
+      code: "speech/transcription-failed",
+      details: { code, reason: "private" },
+    },
+  };
+}
+
+test("temporary ASR failures retry the same clip twice with backoff and submit exactly once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const uploads = [],
+    notices = [];
+  const options = await recognizer(async ({ audioBase64 }) => {
+    uploads.push(audioBase64);
+    if (uploads.length === 1) return refusal("timeout");
+    if (uploads.length === 2) return refusal("service-error");
+    return { ok: true, value: { text: "下一页" } };
+  });
+  const f = await fixture(t, {
+    options: { ...options, notice: (...args) => notices.push(args) },
+  });
+  f.say();
+  await tick();
+  assert.deepEqual(notices, [["timeout", 1, 1]]);
+  t.mock.timers.tick(399);
+  await tick();
+  assert.equal(uploads.length, 1);
+  t.mock.timers.tick(1);
+  await tick();
+  assert.deepEqual(notices.at(-1), ["service-error", 2, 1]);
+  t.mock.timers.tick(1200);
+  await tick();
+  assert.equal(uploads.length, 3);
+  assert.equal(new Set(uploads).size, 1);
+  assert.deepEqual(notices.at(-1), ["clear", 0, 1]);
+  assert.deepEqual(f.request, [["下一页", 1]]);
+  assert.equal(f.closed(), 0);
+});
+
+for (const interruption of ["correction", "stop"])
+  test(
+    "a " + interruption + " cancels pending recognition retries",
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const signals = [],
+        notices = [];
+      const options = await recognizer(async (_, signal) => {
+        signals.push(signal);
+        return signals.length === 1
+          ? refusal("rate-limited")
+          : { ok: true, value: { text: "改成下一页" } };
+      });
+      const f = await fixture(t, {
+        options: { ...options, notice: (...args) => notices.push(args) },
+      });
+      f.say();
+      await tick();
+      assert.deepEqual(notices, [["rate-limited", 1, 1]]);
+      if (interruption === "correction") f.say();
+      else f.ctl.abort();
+      assert.equal(signals[0].aborted, true);
+      await tick();
+      t.mock.timers.tick(6000);
+      await tick();
+      assert.equal(signals.length, interruption === "correction" ? 2 : 1);
+      assert.deepEqual(
+        f.request,
+        interruption === "correction" ? [["改成下一页", 2]] : [],
+      );
+      assert.equal(f.closed(), Number(interruption === "stop"));
+    },
+  );
+
+test("late ASR rejections cannot close the microphone on a newer turn", async (t) => {
+  const old = Promise.withResolvers();
+  const f = await fixture(t, {
+    recognize: (n) => (n === 1 ? old.promise : "下一页"),
+  });
+  f.say();
+  await tick();
+  f.say();
+  await tick();
+  old.reject(Error("late cancellation"));
+  await tick();
+  assert.equal(f.closed(), 0);
+  assert.deepEqual(f.request, [["下一页", 2]]);
+});
+
+test("an unavailable service retries twice, then retires that sentence and accepts another", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const notices = [];
+  const options = await recognizer(async () =>
+    ++calls <= 3
+      ? refusal("service-unavailable")
+      : { ok: true, value: { text: "第二句" } },
+  );
+  const f = await fixture(t, {
+    options: { ...options, notice: (...args) => notices.push(args) },
+  });
+  f.say();
+  await tick();
+  for (const ms of [400, 1200, 5000]) {
+    t.mock.timers.tick(ms);
+    await tick();
+  }
+  assert.equal(calls, 3);
+  assert.deepEqual(
+    notices,
+    [1, 2, 0].map((n) => ["service-unavailable", n, 1]),
+  );
+  assert.equal(f.closed(), 0);
+  assert.deepEqual(f.request, []);
+  f.say();
+  await tick();
+  assert.deepEqual(f.request, [["第二句", 2]]);
+});
+
+test("a TLS verification failure is classified locally and a verified retry can succeed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const notices = [];
+  const failed = refusal("service-unavailable");
+  failed.error.details.reason =
+    "Cloud recognition failed: request failed: fetch failed (self-signed certificate in certificate chain)";
+  let n = 0;
+  const options = await recognizer(async () =>
+    ++n === 1 ? failed : { ok: true, value: { text: "第二页" } },
+  );
+  const f = await fixture(t, {
+    options: { ...options, notice: (...args) => notices.push(args) },
+  });
+  f.say();
+  await tick();
+  assert.deepEqual(notices, [["certificate", 1, 1]]);
+  t.mock.timers.tick(400);
+  await tick();
+  assert.deepEqual(f.request, [["第二页", 1]]);
+  assert.equal(f.closed(), 0);
+});
+
+test("the recognizer can reject a request promise without leaking details or ending capture", async (t) => {
+  const options = await recognizer(async () => {
+    throw Error("private details");
+  });
+  const notices = [];
+  const f = await fixture(t, {
+    options: { ...options, notice: (...args) => notices.push(args) },
+  });
+  f.say();
+  await tick();
+  assert.equal(f.closed(), 0);
+  assert.deepEqual(notices, [["unknown", 0, 1]]);
+  assert.deepEqual(f.request, []);
+});
 
 test("unified VAD pauses at onset and keeps PCM until the host acknowledges", async (t) => {
   const wait = Promise.withResolvers();
