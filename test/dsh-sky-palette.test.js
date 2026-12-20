@@ -653,6 +653,29 @@ test("a confirmation with clipped, multiline or directional text is refused befo
   }
 });
 
+test("remembering an application is explicit and never silently includes later screenshots", () => {
+  const approvalId = "556c87c5-52df-4400-9928-cff3624318b1";
+  for (const [offerVisual, label, action] of [
+    [false, "允许并记住", "approve"],
+    [true, "记住 · 仅控件", "approve"],
+    [true, "记住＋本次画面", "approveVisual"],
+  ]) {
+    const h = harness();
+    h.update("open");
+    h.update("confirm", {
+      text: "授权「Chrome」并记住普通操作？",
+      offerVisual,
+      rememberApp: true,
+      appGrant: true,
+      approvalId,
+    });
+    const button = h.drawn.find((x) => x.label === label);
+    assert.ok(button);
+    const rect = button.rect;
+    h.click((rect[0] + rect[2]) >> 1, (rect[1] + rect[3]) >> 1);
+    assert.deepEqual(h.actions, [{ type: "action", id, action, approvalId }]);
+  }
+});
 test("native app authorization offers distinct physical controls for UIA only and window pixels", () => {
   for (const [button, action] of [
     ["仅控件", "approve"],

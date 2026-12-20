@@ -1302,6 +1302,527 @@ test("refuses corrupt results and consumes an uncertain dispatch even if aborted
   }
 });
 
+const chrome = {
+  app: "chrome.exe",
+  hwnd: 123n,
+  path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  title: "浏览器测试 - Google Chrome",
+  pid: 501,
+};
+const gitHub =
+  '- [7/11] Hyperlink "GitHub" patterns=["Invoke"] bounds=[4,25,65,24]';
+const preferred = { preferredName: "Github" };
+
+// Chromium's TextPattern can echo the field label even when the underlying
+// ValuePattern is empty. A zero-width selection also occurs in filled edits.
+const chromeEdit =
+  '- [2/1] Edit focused valueWritable=true selectionWritable=true "Search GitHub" = "" selection=[0,0] patterns=["ScrollItem", "Value", "Text"] bounds=[12,28,140,30]';
+const searchField = { preferredName: "Search GitHub" };
+const fillSearch = { kind: "type", id: "2/1", text: "rust" };
+
+test("Chrome selectionWritable routes possible empty searches only to a single native value check", async () => {
+  for (const browser of [
+    chrome,
+    { ...chrome, app: "msedge.exe", path: "C:\\Example\\msedge.exe" },
+  ]) {
+    const { client, state } = chromeWindow(browser);
+    const rect = [12, 28, 140, 30];
+    const control = { id: "2/1", name: "Search GitHub", role: "Edit", rect };
+    for (const value of ['""', '"Search GitHub"', '"\ufffc"']) {
+      state.rows = [chromeEdit.replace(' = ""', " = " + value)];
+      const { nodes } = await client.observe(
+        signal,
+        browser.title,
+        searchField,
+      );
+      assert.deepEqual(nodes, [
+        { ...control, focused: true, typeable: true, scrollable: false },
+      ]);
+      nodes[0].rect[0] = 55;
+      assert.deepEqual(client.nativeCenter(fillSearch), { x: 82, y: 43 });
+      assert.equal(
+        client.nativeCenter({ kind: "click", id: "2/1" }),
+        undefined,
+      );
+      const calls = [];
+      const nativeAction = async (c) => {
+        assert.ok(Object.isFrozen(c) && Object.isFrozen(c.rect));
+        calls.push(c);
+        return { dispatched: true };
+      };
+      await client.act(fillSearch, signal, { nativeAction });
+      await assert.rejects(client.act(fillSearch, signal, { nativeAction }));
+      assert.deepEqual(calls, [control]);
+      await client.observe(signal, browser.title, searchField);
+      await assert.rejects(client.act(fillSearch, signal));
+    }
+    assert.deepEqual(state.calls, []);
+    assert.doesNotMatch(JSON.stringify(state.commands), /"rust"/);
+    assert.doesNotMatch(JSON.stringify(state.blocks), /\ufffc/);
+  }
+});
+
+test("Chrome selectionWritable rejects filled, unknown, ambiguous, disabled and unsafe fields", async () => {
+  const h = chromeWindow();
+  let calls = 0;
+  const nativeAction = async () => {
+    calls++;
+    return { dispatched: true };
+  };
+  for (const row of [
+    ...[' = "rust"', " = unavailable", ""].map((v) =>
+      chromeEdit.replace(' = ""', v),
+    ),
+    chromeEdit.replace("focused ", ""),
+    chromeEdit.replace("focused", "disabled focused"),
+    chromeEdit.replace("valueWritable=true", "valueWritable=false"),
+    chromeEdit.replace('"Value", ', ""),
+    chromeEdit.replace("Search GitHub", "Search GitHub password"),
+    chromeEdit
+      .replace("Search GitHub", "Search GitHub submit")
+      .replace(' = ""', ' = "Search GitHub submit"'),
+    chromeEdit
+      .replace("Search GitHub", "Search a website")
+      .replace(' = ""', ' = "Search a website"'),
+    chromeEdit.replace("12,28", "201,28"),
+    chromeEdit.replace(
+      ' = "" selection=[0,0]',
+      ' = "Search GitHub" selection=[3,3]',
+    ),
+    chromeEdit
+      .replace(' = ""', ' = "Search GitHub"')
+      .replace("selectionWritable=true", "selectionWritable=false"),
+    [
+      chromeEdit,
+      chromeEdit.replace("2/1", "2/2").replace("Search GitHub", "搜索"),
+    ],
+    [chromeEdit, "[Child list incomplete]"],
+  ]) {
+    h.state.rows = [button, ...[row].flat()];
+    const { nodes } = await h.client.observe(signal, chrome.title, searchField);
+    assert.ok(
+      nodes.every((n) => !n.typeable && !n.rect),
+      String(row),
+    );
+    assert.equal(h.client.nativeCenter(fillSearch), undefined);
+    await assert.rejects(h.client.act(fillSearch, signal, { nativeAction }));
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(h.state.calls, []);
+  assert.equal(h.state.captures, 0);
+});
+
+test("Chrome retains explicit, checked MCP writes to non-search fields without promoting echoed values", async () => {
+  const { client, state } = chromeWindow();
+  state.rows = [chromeEdit.replace("Search GitHub", "Document title")];
+  const { nodes } = await client.observe(signal);
+  assert.equal(nodes[0].typeable, true);
+  assert.equal(nodes[0].rect, undefined);
+  assert.equal(client.nativeCenter(fillSearch), undefined);
+  await client.act(fillSearch, signal);
+  assert.deepEqual(state.calls, [
+    ["performAction", "2/1", "Value.SetValue", "rust"],
+  ]);
+  state.rows = [state.rows[0].replace(' = ""', ' = "Document title"')];
+  const next = await client.observe(signal);
+  assert.equal(next.nodes[0].typeable, false);
+  await assert.rejects(client.act(fillSearch, signal));
+  assert.equal(state.calls.length, 1);
+});
+
+test("Chrome selectionWritable forbids visual, untrusted or revoked edits and never retries native failures with MCP", async () => {
+  const { client, state } = chromeWindow();
+  state.rows = [chromeEdit];
+  let calls = 0,
+    eligible = true;
+  const nativeAction = async () => {
+    calls++;
+    return { dispatched: false };
+  };
+  for (const options of [visual, { useNative: () => false }]) {
+    const { nodes } = await client.observe(signal, chrome.title, options);
+    assert.equal(nodes[0].typeable, false);
+    assert.equal(nodes[0].rect, undefined);
+    await assert.rejects(client.act(fillSearch, signal, { nativeAction }));
+  }
+  await client.observe(signal, chrome.title, { useNative: () => eligible });
+  eligible = false;
+  await assert.rejects(client.act(fillSearch, signal, { nativeAction }));
+  for (const action of [
+    { ...fillSearch, text: "rust\n" },
+    { ...fillSearch, key: "Enter" },
+    { ...fillSearch, text: "" },
+  ]) {
+    await client.observe(signal);
+    await assert.rejects(client.act(action, signal, { nativeAction }));
+  }
+  assert.equal(calls, 0);
+  await client.observe(signal);
+  await assert.rejects(client.act(fillSearch, signal, { nativeAction }));
+  await assert.rejects(client.act(fillSearch, signal, { nativeAction }));
+  assert.equal(calls, 1);
+  assert.deepEqual(state.calls, []);
+});
+
+function chromeWindow(app = chrome) {
+  const appUserModelId = app === chrome ? "Chrome.DSHLab" : "MSEdge.DSHLab";
+  const h = fixture({ ...app, appUserModelId, hwnd: 123n });
+  const exposed = h.state.apps[0];
+  h.found = [{ ...exposed, isRunning: false }];
+  h.listed = [
+    { ...exposed, id: "Chrome", displayName: "Google Chrome" },
+    { ...exposed, id: appUserModelId, displayName: "Browser" },
+  ];
+  h.opened = [];
+  h.cua.findApps = async (path) => {
+    assert.equal(path, app.path);
+    return h.found;
+  };
+  h.cua.listApps = async () => h.listed;
+  const open = h.cua.getApp;
+  h.cua.getApp = async (id) => {
+    h.opened.push(id);
+    return open(app.path);
+  };
+  return h;
+}
+test("Chrome without an AUMID requires a unique running executable ID shared by both lookups and the selected HWND", async () => {
+  for (const change of [
+    (h) => {
+      h.cua.listApps = async () => [{ id: "Chrome", isRunning: true }];
+    },
+    (h) => {
+      h.cua.listApps = async () => [
+        h.state.apps[0],
+        { ...h.state.apps[0], id: chrome.path.toUpperCase() },
+      ];
+    },
+    (h) => {
+      h.state.apps[0].id = "C:\\Other\\chrome.exe";
+    },
+    (h) => {
+      h.state.apps[0].pid = 999;
+    },
+    (h) => {
+      h.state.apps[0].isRunning = false;
+    },
+  ]) {
+    const h = fixture(chrome);
+    change(h);
+    await assert.rejects(h.client.observe(signal, chrome.title, preferred));
+    assert.equal(h.state.reads.open, 0);
+  }
+  const h = fixture(chrome);
+  h.state.apps[0].pid = chrome.pid;
+  h.state.rows = [gitHub];
+  const { nodes } = await h.client.observe(signal, chrome.title, preferred);
+  assert.equal(nodes[0].name, "GitHub");
+  h.state.windows[0].windowId = "456";
+  await assert.rejects(
+    h.client.act({ kind: "click", id: nodes[0].id }, signal),
+    /变化/,
+  );
+  assert.deepEqual(h.state.calls, []);
+});
+
+test("Chrome and Edge use the exact running shell ID from the selected HWND, never the stopped path or another profile", async () => {
+  const edge = {
+    ...chrome,
+    app: "msedge.exe",
+    path: "C:\\Example\\msedge.exe",
+  };
+  for (const app of [chrome, edge]) {
+    const h = chromeWindow(app);
+    h.state.rows = [gitHub];
+    const { nodes } = await h.client.observe(signal, app.title, preferred);
+    assert.equal(nodes[0].name, "GitHub");
+    await h.client.act({ kind: "click", id: nodes[0].id }, signal);
+    assert.deepEqual(h.opened, [h.listed[1].id]);
+    assert.deepEqual(h.state.calls, [["click", "7/11"]]);
+    assert.equal(h.state.captures, 0);
+  }
+});
+
+test("Chrome rereads the same window once if UIA initially exposes only the browser shell", async () => {
+  const h = chromeWindow();
+  const tree = h.window.getAccessibilityTree;
+  h.window.getAccessibilityTree = async (opts) => {
+    if (h.state.reads.tree === 1)
+      h.state.rows.push(
+        '- [7/10] Document "测试页" bounds=[2,22,240,90]',
+        gitHub,
+      );
+    return tree(opts);
+  };
+  const { nodes } = await h.client.observe(signal, chrome.title, preferred);
+  assert.ok(nodes.some((n) => n.role === "Hyperlink" && n.name === "GitHub"));
+  assert.equal(h.state.reads.tree, 2);
+  assert.equal(h.state.reads.open, 1);
+  assert.equal(h.state.captures, 0);
+  assert.deepEqual(h.state.calls, []);
+});
+
+test("Chrome rereads cannot survive a cancellation or a changed HWND", async () => {
+  for (const cancel of [true, false]) {
+    const h = chromeWindow();
+    const stop = new AbortController();
+    const run = h.mcp.run;
+    h.mcp.run = async (...args) => {
+      const result = await run(...args);
+      if (cancel) setImmediate(() => stop.abort());
+      else h.state.windows[0].windowId = "124";
+      return result;
+    };
+    await assert.rejects(
+      h.client.observe(stop.signal, chrome.title, preferred),
+      cancel ? { name: "AbortError" } : /窗口或控件已变化/,
+    );
+    assert.equal(h.state.reads.tree, 1);
+    assert.equal(h.state.reads.open, 1);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+
+test("Chrome refuses an ambiguous shell ID, conflicting PID or path and a different HWND before reading UIA", async () => {
+  for (const change of [
+    (h) => h.listed.push({ ...h.listed[1] }),
+    (h) => {
+      h.listed[1].id = "chrome.dshlab";
+    },
+    (h) => {
+      h.listed[1].isRunning = false;
+    },
+    (h) => {
+      h.listed[1].pid = chrome.pid + 1;
+    },
+    (h) => {
+      h.listed[1].identity = "C:\\Other\\chrome.exe";
+    },
+    (h) => {
+      h.found[0].pid = chrome.pid + 1;
+    },
+    (h) => {
+      h.found[0].id = "C:\\other\\chrome.exe";
+    },
+    (h) => {
+      h.found[0].isRunning = true;
+      h.listed.pop();
+    },
+  ]) {
+    const h = chromeWindow();
+    change(h);
+    await assert.rejects(h.client.observe(signal));
+    assert.deepEqual(h.opened, []);
+    assert.equal(h.state.reads.tree, 0);
+  }
+  const h = chromeWindow();
+  h.state.windows[0].windowId = "124";
+  await assert.rejects(
+    h.client.observe(signal),
+    (error) => error.code !== "DSH_SKY_WINDOW_UNAVAILABLE",
+  );
+  assert.equal(h.state.reads.tree, 0);
+  assert.deepEqual(h.state.calls, []);
+});
+
+test("Chrome rejects untrusted app IDs, missing handles and invalid control hints before a call", async () => {
+  const h = chromeWindow();
+  for (const fields of [
+    { hwnd: 123n, appUserModelId: "MSEdge.DSHLab" },
+    { hwnd: 123n, appUserModelId: "Chrome.甲\n" },
+    { hwnd: 123n, appUserModelId: "Chrome." + "a".repeat(122) },
+    { hwnd: 0n, appUserModelId: "Chrome.DSHLab" },
+    { hwnd: undefined, appUserModelId: "Chrome.DSHLab" },
+    { hwnd: undefined },
+  ])
+    assert.throws(() => createCuaWindow(h.mcp, { ...chrome, ...fields }));
+  for (const preferredName of [
+    null,
+    9,
+    " ",
+    "tab\n",
+    "\ud800",
+    "a".repeat(121),
+  ])
+    await assert.rejects(
+      h.client.observe(signal, chrome.title, { preferredName }),
+    );
+  assert.equal(h.state.commands.length, 0);
+});
+
+test("Chrome collapses a link's repeated text without hiding unrelated or separately actionable names", async () => {
+  const { client, state } = fixture(chrome);
+  state.rows = [
+    gitHub,
+    '  - [7/12] Text "Github" bounds=[5,28,52,20]',
+    '  - [7/13] Text "代码托管" bounds=[5,28,52,20]',
+    '  - [7/14] Text "GitHub" patterns=["Invoke"] bounds=[5,28,52,20]',
+    '- [7/15] Text "GitHub" bounds=[20,90,52,20]',
+    '- [7/16] Hyperlink "GITHUB" bounds=[4,60,65,24]',
+    '  - [7/17] Text "GitHub" bounds=[5,63,52,20]',
+  ];
+  const { nodes } = await client.observe(signal, chrome.title, preferred);
+  assert.deepEqual(
+    nodes.map((n) => n.id),
+    ["7/11", "7/13", "7/14", "7/15", "7/16"],
+  );
+  assert.deepEqual(state.calls, []);
+});
+
+test("Chrome prioritizes named controls before the 100-node cut, preserving ambiguity and hiding values", async () => {
+  for (const visual of [false, true]) {
+    const { client, state } = fixture(chrome);
+    state.rows.push(
+      ...Array.from(
+        { length: 130 },
+        (_, i) => `- [9/${i}] Button "GitHub ${i}" bounds=[2,4,26,7]`,
+      ),
+      '- [7/7] Edit "地址栏" = "private value" patterns=["Value"] bounds=[4,10,30,16]',
+      '- [7/8] Hyperlink disabled "GitHub" bounds=[4,10,30,16]',
+      '- [7/9] Edit "GitHub" = "private token" patterns=["Value"] bounds=[4,10,30,16]',
+      gitHub,
+      '  - [7/12] Text "GitHub" bounds=[4,25,65,24]',
+      '- [7/13] Button "GITHUB" bounds=[4,50,65,24]',
+    );
+    if (visual) {
+      await assert.rejects(
+        client.observe(signal, chrome.title, { ...preferred, visual }),
+        /敏感/,
+      );
+      assert.equal(state.captures, 0);
+      state.rows = state.rows.filter((line) => !line.includes("private token"));
+    }
+    const { nodes } = await client.observe(signal, chrome.title, {
+      ...preferred,
+      visual,
+    });
+    assert.equal(nodes.length, 100);
+    assert.deepEqual(
+      nodes
+        .filter((n) => n.name.toLowerCase() === "github")
+        .map((n) => [n.id, n.name]),
+      [
+        ["7/11", "GitHub"],
+        ["7/13", "GITHUB"],
+      ],
+    );
+    assert.ok(nodes.some((n) => n.id === "2/1" && n.typeable === !visual));
+    assert.ok(nodes.some((n) => n.id === "2/2" && n.scrollable));
+    assert.doesNotMatch(
+      JSON.stringify(state.blocks),
+      /private value|private token|7\/8"|7\/9"/,
+    );
+    await assert.rejects(client.act({ kind: "click", id: "7/11" }, signal), {
+      code: "DSH_SKY_TARGET_AMBIGUOUS",
+    });
+    assert.deepEqual(state.calls, []);
+    assert.equal(state.captures, Number(visual));
+  }
+});
+
+test("Chrome never clicks when another named target appears after selection", async () => {
+  const h = chromeWindow();
+  h.state.rows = [gitHub];
+  await h.client.observe(signal, chrome.title, preferred);
+  h.state.rows.push(
+    ...Array.from(
+      { length: 112 },
+      (_, i) => `- [9/${i}] Button "项目 ${i}" bounds=[2,4,26,7]`,
+    ),
+    '- [9/180] Button "ＧＩＴＨＵＢ" bounds=[2,25,60,16]',
+  );
+  const action = { kind: "click", id: "7/11" };
+  await assert.rejects(h.client.act(action, signal), {
+    code: "DSH_SKY_TARGET_AMBIGUOUS",
+  });
+  await assert.rejects(h.client.act(action, signal));
+  assert.deepEqual(h.state.calls, []);
+});
+
+test("Chrome resolves identical titles by HWND, refusing a renamed, duplicated or missing HWND", async () => {
+  for (const change of [
+    (w) => {
+      w[1].title = "renamed";
+    },
+    (w) => {
+      w[1].windowId = "456";
+    },
+    (w) => {
+      w.push({ ...w[1] });
+    },
+  ]) {
+    const { state, client } = chromeWindow();
+    state.windows.unshift({ ...state.windows[0], windowId: "456" });
+    state.rows = [gitHub];
+    const { nodes } = await client.observe(signal, chrome.title, preferred);
+    change(state.windows);
+    await assert.rejects(
+      client.act({ kind: "click", id: nodes[0].id }, signal),
+      /变化/,
+    );
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("Chrome lookup misses are recoverable only during initial, unambiguous discovery", async () => {
+  const code = "DSH_SKY_WINDOW_UNAVAILABLE";
+  for (const setup of [
+    ({ state }) => state.apps.splice(0),
+    ({ state }) => {
+      state.apps[0].isRunning = false;
+    },
+    ({ state }) => state.windows.splice(0),
+  ]) {
+    const h = fixture(chrome);
+    setup(h);
+    await assert.rejects(h.client.observe(signal), { code });
+    assert.equal(h.state.reads.tree, 0);
+    assert.deepEqual(h.state.calls, []);
+  }
+  for (const change of [
+    ({ state }) => {
+      state.capabilities.sessionLocked = true;
+    },
+    ({ state }) => {
+      state.capabilities.permissions.accessibility = false;
+    },
+    ({ state }) => {
+      state.apps[0].pid = chrome.pid + 1;
+    },
+    ({ state }) => {
+      state.apps.push({ ...state.apps[0] });
+    },
+    ({ state }) => {
+      state.windows[0].title = "别的标签页";
+    },
+    ({ state }) => {
+      state.windows.push({ ...state.windows[0] });
+    },
+    ({ mcp }) => {
+      mcp.run = async () => [
+        { type: "text", text: 'DSHSKY:{"error":"missing","nodes":[]}:END' },
+      ];
+    },
+    ({ mcp }) => {
+      mcp.run = async () =>
+        Array(2).fill({ type: "text", text: 'DSHSKY:{"error":"missing"}:END' });
+    },
+  ]) {
+    const h = fixture(chrome);
+    change(h);
+    await assert.rejects(
+      h.client.observe(signal),
+      (error) => error.code !== code,
+    );
+    assert.deepEqual(h.state.calls, []);
+  }
+  const { client, state } = fixture(chrome);
+  await client.observe(signal);
+  state.windows = [];
+  await assert.rejects(client.observe(signal), (error) => error.code !== code);
+  assert.deepEqual(state.calls, []);
+});
+
 test("keeps focused inputs and navigation controls in long documents", async () => {
   const { state, client } = fixture();
   state.rows.unshift(

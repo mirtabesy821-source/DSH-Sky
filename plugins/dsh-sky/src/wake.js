@@ -1,6 +1,6 @@
 // The authenticated DSH desktop proxy carries only DSH-Sky events.
 // Never reconnect by replaying a capture request after losing the renderer.
-function connectWake(onAction, browser = globalThis, onConsent) {
+function connectWake(onAction, browser = globalThis, onConsent, onApps) {
   const allowed =
     browser.location?.protocol === "dsh-app:" &&
     browser.location.hostname === "app";
@@ -41,6 +41,7 @@ function connectWake(onAction, browser = globalThis, onConsent) {
         cursor = data.cursor;
         state = data.state;
         if (data.consent) onConsent?.(data.consent);
+        if (data.apps !== undefined) onApps?.(data.apps);
         if (changed && data.action !== "none") onAction(data);
         if (state === "conflict" || state === "unsupported") return;
       }
@@ -56,7 +57,10 @@ function connectWake(onAction, browser = globalThis, onConsent) {
   return {
     getSnapshot: () => state,
     async post(method, event = {}, opts = {}) {
-      if (state !== "ready" && !(method === "revoke" && allowed))
+      if (
+        state !== "ready" &&
+        !(["revoke", "revokeApp"].includes(method) && allowed)
+      )
         throw Error(
           state === "conflict"
             ? "Ctrl + Alt + J 已被占用。"

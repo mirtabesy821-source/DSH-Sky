@@ -64,8 +64,8 @@ function setup(t) {
     navigation,
     ctx,
     target: null,
-    load: (revoke) =>
-      installPreferences(ctx, React, "", () => f.target, revoke),
+    load: (revoke, revokeApp) =>
+      installPreferences(ctx, React, "", () => f.target, revoke, revokeApp),
     find: (query) =>
       find(component({ close: () => navigation.push("close") }), query),
     input: (name) =>
@@ -168,6 +168,30 @@ test("unreadable launch preferences cannot silently re-enable a previously disab
   assert.equal(store.getSnapshot().mode, "text");
   assert.match(f.text(), /跨应用继续听/);
   assert.ok(f.find((node) => node.props?.role === "alert"));
+});
+
+test("application grants are listed and revoked individually without changing microphone consent", async (t) => {
+  const f = setup(t);
+  const chrome = { app: "chrome.exe", id: "a".repeat(64) },
+    other = { app: "example.exe", id: "b".repeat(64) };
+  const store = f.load(undefined, async (id) => {
+    assert.equal(id, chrome.id);
+    return [other];
+  });
+  store.setConsent("local");
+  store.setApps([chrome, { ...chrome, id: "c".repeat(64) }]);
+  assert.match(f.text(), /chrome.exe · aaaaaaaa/);
+  assert.match(f.text(), /chrome.exe · cccccccc/);
+  store.setApps([chrome, other]);
+  const button = f.find(
+    (node) =>
+      node.type === "button" &&
+      node.props["aria-label"] === "撤销 chrome.exe 的授权",
+  );
+  await button.onClick();
+  assert.deepEqual(store.getSnapshot().apps, [other]);
+  assert.equal(store.getSnapshot().consent, "local");
+  assert.equal(f.saved.size, 0);
 });
 
 test("only the host supplies remembered voice consent and revocation waits for confirmation", async (t) => {

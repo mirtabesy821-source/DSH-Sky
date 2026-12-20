@@ -107,6 +107,59 @@ export function voiceIntent(raw, previous = "") {
 const stale = Object.freeze({ superseded: true });
 const invalid = () => Error("语音轮次已失效，请重新开始。");
 
+// Recover only from known task-level failures. Never use an exception's
+// own text as a caption, or convert cancellation into a successful answer.
+function taskFailure(plan, error) {
+  if (!(error instanceof Error) || error.name !== "Error") return;
+  if (plan.kind === "control") {
+    switch (error.code) {
+      case "DSH_SKY_WINDOW_UNAVAILABLE":
+        return "未能读取目标窗口";
+      case "DSH_SKY_TARGET_AMBIGUOUS":
+        return "找到多个同名控件，请说明位置";
+      case "DSH_SKY_TARGET_MISSING":
+        return "没有找到指定控件，请换个名称";
+    }
+  }
+  if (error.code !== undefined) return;
+  if (plan.kind === "launch") {
+    const app = parseLaunch(plan.text);
+    if (
+      app &&
+      error.message ===
+        "Windows 未能打开" + app.label + "，请检查应用安装状态。"
+    )
+      return "未能打开应用，请检查安装状态";
+    return;
+  }
+  if (plan.kind !== "control") return;
+  switch (error.message) {
+    case "搜索框已有内容，未覆盖。":
+      return "搜索框已有内容，未覆盖";
+    case "无法确定目标应用，已停止。":
+    case "请明确说明要切换到的应用。":
+    case "所选窗口与指定目标不符。":
+      return "找不到指定应用，请说出应用和窗口";
+    case "窗口标题无法完整显示，请更换窗口。":
+    case "窗口尺寸不支持，请调整后重试。":
+    case "后台按钮被遮挡，已停止。":
+      return "请调整目标窗口或切到前台";
+    case "此窗口没有可安全使用的辅助功能控件。":
+    case "没有可用控件，请换用支持画面的模型并选择「控件＋画面」。":
+      return "窗口没有可用控件";
+    case "窗口没有可用控件或控件过多，请缩小操作范围。":
+    case "窗口控件信息过长，请缩小操作范围。":
+    case "窗口控件过多，已停止。":
+      return "请缩小窗口中的操作范围";
+    case "目标控件缺失或重名，已停止跨应用操作。":
+    case "未找到指定的导航目标，未点击。":
+    case "未找到唯一匹配的普通 Office 选项卡，已停止。":
+    case "模型未确定当前导航控件，有序任务未完成。":
+    case "无法唯一确认指定的普通导航控件，已停止。":
+      return "找不到唯一目标，请说出更具体的位置";
+  }
+}
+
 // A speech edge closes the dispatch gate before recognition. An explicit
 // append releases that very same operation. Replacement aborts it and waits
 // for its cleanup before preparing the new window. Never replay a receipt.
@@ -198,10 +251,24 @@ export function createDialogue({
         return id === turn ? { answer } : stale;
       })
       .catch((error) => {
-        if (local.aborted) return stale;
-        // Never run an appended command after a denial, takeover or failed step.
-        group.abort();
-        throw error;
+        if (!local.aborted) {
+          // Cancel this batch before any queued action can acquire the gate.
+          // A newer speech edge owns its own pause and must not be released.
+          group.abort();
+          const reason = taskFailure(plan, error);
+          if (!reason) throw error;
+          if (batch === group) batch = undefined;
+          if (id !== turn && received) previous = "";
+          group.failure =
+            reason +
+            (id === turn
+              ? "。本次任务已停止，仍在听。"
+              : "。后续操作已取消，仍在听。");
+        }
+        // Queued turns share one cancellation. Only the newest may speak.
+        return !ended && !signal.aborted && id === turn && group.failure
+          ? { answer: group.failure }
+          : stale;
       })
       .finally(() => {
         depth--;

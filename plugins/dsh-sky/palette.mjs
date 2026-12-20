@@ -517,31 +517,69 @@ function onboardingImage(win, scale, cloud) {
 }
 
 const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
-function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
+function confirmationImage(
+  win,
+  scale,
+  lines,
+  offerVisual,
+  voiceGrant,
+  rememberApp,
+) {
   const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
     wave(rounded, 19, 20);
-    label("确认操作", 52, 6, 247, 27, night, 14, true);
+    label(
+      rememberApp ? "应用授权" : "确认操作",
+      52,
+      6,
+      247,
+      27,
+      night,
+      14,
+      true,
+    );
     label("Ctrl+Alt+J 取消", 317, 6, 132, 27, capsule.muted, 13, false, true);
     lines.forEach((line, i) => label(line, 19, 34 + i * 23, 426, 25));
     if (offerVisual) {
       rounded(14, y, 104, 35, 10, night);
       label("取消", 14, y, 104, 35, capsule.background, 14, true, true);
       rounded(127, y, 148, 35, 10, capsule.fill);
-      label("仅控件", 127, y, 148, 35, night, 14, true, true);
+      label(
+        rememberApp ? "记住 · 仅控件" : "仅控件",
+        127,
+        y,
+        148,
+        35,
+        night,
+        14,
+        true,
+        true,
+      );
       rounded(284, y, 166, 35, 10, capsule.fill);
-      label("控件＋画面", 284, y, 166, 35, capsule.warning, 14, true, true);
+      label(
+        rememberApp ? "记住＋本次画面" : "控件＋画面",
+        284,
+        y,
+        166,
+        35,
+        capsule.warning,
+        14,
+        true,
+        true,
+      );
       return;
     }
     rounded(14, y, 212, 35, 11, night);
     label("取消", 14, y, 212, 35, capsule.background, 14, true, true);
     rounded(236, y, 214, 35, 11, capsule.fill);
     label(
-      voiceGrant
-        ? "仅本次会话"
-        : lines[0].startsWith("授权「")
-          ? "仅允许本次任务"
-          : "仅允许这一次",
+      rememberApp
+        ? "允许并记住"
+        : voiceGrant
+          ? "仅本次会话"
+          : lines[0].startsWith("授权「")
+            ? "仅允许本次任务"
+            : "仅允许这一次",
       236,
       y,
       214,
@@ -561,6 +599,7 @@ export function createPalette(win, post) {
   let confirm,
     approvalId,
     voiceGrant = false,
+    rememberApp = false,
     reading,
     offerVisual = false,
     avoidY;
@@ -578,6 +617,7 @@ export function createPalette(win, post) {
     approvalId = undefined;
     onboarding = false;
     voiceGrant = false;
+    rememberApp = false;
     offerVisual = false;
     note = "";
     reading = undefined;
@@ -649,7 +689,14 @@ export function createPalette(win, post) {
         : onboarding
           ? onboardingImage(win, scale, voice === "cloud")
           : confirm
-            ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
+            ? confirmationImage(
+                win,
+                scale,
+                confirm,
+                offerVisual,
+                voiceGrant,
+                rememberApp,
+              )
             : paletteImage(win, scale, voice, reading, isError, mode);
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
@@ -760,9 +807,11 @@ export function createPalette(win, post) {
           return post({ type: "action", id, action: "decline" });
         approvalId = message.approvalId;
         voiceGrant = message.appGrant === true && message.voiceGrant === true;
+        rememberApp = message.appGrant === true && message.rememberApp === true;
       }
       if (
         typeof text !== "string" ||
+        (message.rememberApp === true && !rememberApp) ||
         text.length > (message.appGrant === true ? 165 : 90) ||
         !text.trim() ||
         !text.isWellFormed() ||

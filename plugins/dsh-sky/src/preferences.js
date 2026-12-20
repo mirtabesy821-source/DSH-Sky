@@ -42,7 +42,7 @@ function sameTarget(a, b) {
   );
 }
 
-function installPreferences(ctx, React, css, active, revoke) {
+function installPreferences(ctx, React, css, active, revoke, revokeApp) {
   const h = React.createElement;
   const listeners = new Set();
   const initial = { ...defaults, direct: false, consent: "off" };
@@ -134,6 +134,22 @@ function installPreferences(ctx, React, css, active, revoke) {
         throw Error("无效的语音授权状态。");
       if (consent !== state.consent) publish({ ...state, consent });
     },
+    setApps(apps) {
+      if (
+        !Array.isArray(apps) ||
+        apps.length > 64 ||
+        !apps.every(
+          (a) =>
+            typeof a?.id === "string" &&
+            /^[a-f0-9]{64}$/.test(a.id) &&
+            typeof a.app === "string" &&
+            a.app.length <= 132,
+        )
+      )
+        apps = null;
+      if (JSON.stringify(state.apps) !== JSON.stringify(apps))
+        publish({ ...state, apps });
+    },
     resetQuick() {
       bound = null;
       if (!state.direct) return;
@@ -152,6 +168,18 @@ function installPreferences(ctx, React, css, active, revoke) {
     const shown = target();
     const matches = sameTarget(shown, bound);
     const blocked = prefs.mode === "unified" && !prefs.background;
+    async function removeApp(id) {
+      if (revoking) return;
+      setRevoking(true);
+      warn("");
+      try {
+        store.setApps(await revokeApp(id));
+      } catch {
+        warn("未能确认撤销应用授权，请检查后台连接后重试。");
+      } finally {
+        setRevoking(false);
+      }
+    }
     async function forget() {
       if (revoking || state.consent === "off") return;
       setRevoking(true);
@@ -361,6 +389,50 @@ function installPreferences(ctx, React, css, active, revoke) {
         ),
       ),
       h(
+        "section",
+        { "aria-label": "应用授权" },
+        h("strong", null, "已授权应用"),
+        h(
+          "p",
+          null,
+          "授权适用于同一程序的所有窗口，包括不同的浏览器配置。撤销会结束当前会话，下次使用时重新询问。",
+        ),
+        prefs.apps === null
+          ? h(
+              "p",
+              { role: "alert" },
+              "无法读取应用授权，请检查 Harness 配置目录。",
+            )
+          : !prefs.apps?.length
+            ? h(
+                "small",
+                null,
+                prefs.apps ? "还没有已授权的应用。" : "正在读取应用授权…",
+              )
+            : prefs.apps.map(({ app, id }) => {
+                const duplicate = prefs.apps.some(
+                  (a) =>
+                    a.id !== id && a.app.toLowerCase() === app.toLowerCase(),
+                );
+                const label = duplicate ? app + " · " + id.slice(0, 8) : app;
+                return h(
+                  "div",
+                  { className: "dsh-sky-pref-row", key: id },
+                  h("span", null, label),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      "aria-label": "撤销 " + label + " 的授权",
+                      disabled: revoking,
+                      onClick: () => removeApp(id),
+                    },
+                    "撤销",
+                  ),
+                );
+              }),
+      ),
+      h(
         "details",
         null,
         h("summary", null, "语音指令和操作权限"),
@@ -388,7 +460,7 @@ function installPreferences(ctx, React, css, active, revoke) {
         h(
           "p",
           null,
-          "仅在本次语音会话的同一窗口复用已授权的普通导航权限。敏感操作和坐标点击逐次确认。请先核对标注位置。",
+          "每次都会重新核对窗口。同一窗口换页或再次打开已授权应用，普通导航、点击和搜索无需重新授权。敏感操作和坐标点击逐次确认。截图仅限本次任务。",
         ),
         h(
           "p",

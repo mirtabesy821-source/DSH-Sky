@@ -47,6 +47,35 @@ function fixture() {
   };
 }
 
+test("a remembered launch uses one explicit application grant and still honors a later DSH denial", async () => {
+  const f = fixture(),
+    prompts = [];
+  let approved;
+  const appGrants = {
+    identify: (path) => ({ path }),
+    allows: (identity) => identity.path === approved,
+    remember: (identity) => {
+      approved = identity.path;
+    },
+  };
+  const run = () =>
+    launch(f.scope, parseLaunch("打开微信"), f.controller.signal, f.host, {
+      appGrants,
+      confirm: (message, opts) => {
+        prompts.push([message, opts]);
+        return true;
+      },
+    });
+  await run();
+  await run();
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0][1].rememberApp, true);
+  assert.match(prompts[0][0], /记住.*撤销/);
+  f.scope.status.blockedApps.push(blocked);
+  await assert.rejects(run(), /拒绝/);
+  assert.equal(f.calls.filter(([kind]) => kind === "open").length, 2);
+});
+
 test("one approved parse allows only the registered signed application, never raw renderer objects", async () => {
   const f = fixture();
   const approved = parseLaunch("打开微信");

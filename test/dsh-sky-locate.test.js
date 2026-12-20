@@ -85,6 +85,7 @@ function desktop(...windows) {
       return 1;
     },
     GetDpiForWindow: () => 96,
+    appUserModelId: (h) => items.get(h).appUserModelId,
     OpenProcess(access, inherit, pid) {
       const item = [...items.values()].find((it) => it.pid === pid);
       if (!item || item.inaccessible) return 0;
@@ -120,7 +121,93 @@ function desktop(...windows) {
 }
 const wechat = { app: "Weixin.exe", title: "微信" };
 const note = { app: "Notepad.exe", title: "待办 - 记事本" };
-const edge = { app: "msedge.exe", title: "资讯 - Microsoft Edge" };
+const edge = {
+  app: "msedge.exe",
+  title: "资讯 - Microsoft Edge",
+  appUserModelId: "MSEdge",
+};
+const chrome = {
+  app: "chrome.exe",
+  title: "测试 - Google Chrome",
+  appUserModelId: "Chrome.Work.123",
+};
+
+test("bind Chrome and Edge by their selected HWND only and refuse a changed profile", () => {
+  const d = desktop(note, chrome, edge);
+  const read = [];
+  d.win.appUserModelId = (hwnd) => {
+    read.push(hwnd);
+    return d.state.items.get(hwnd).appUserModelId;
+  };
+  assert.equal(d.locate("切换到记事本").target.appUserModelId, undefined);
+  assert.equal(d.locate("在浏览器里搜索天气").reason, "ambiguous");
+  assert.deepEqual(read, []);
+  const target = d.locate("在 Chrome 里搜索天气").target;
+  assert.equal(target.appUserModelId, chrome.appUserModelId);
+  assert.deepEqual(read, [101n]);
+  assert.equal(d.inspect(target).appUserModelId, chrome.appUserModelId);
+  d.state.items.get(101n).appUserModelId = "Chrome.Other";
+  assert.throws(() => d.activate(target), /变化/);
+  assert.throws(() => d.inspect(target), /变化/);
+  assert.deepEqual(d.state.activated, []);
+  d.state.active = 102n;
+  assert.equal(d.current().appUserModelId, "MSEdge");
+  assert.equal(d.state.opened, d.state.closed);
+});
+
+test("an unset browser AppUserModelID keeps the exact process and HWND, while an unreadable property fails", () => {
+  for (const app of [chrome, edge]) {
+    const d = desktop({ ...app, appUserModelId: undefined });
+    const target = d.current();
+    assert.equal(target.appUserModelId, undefined);
+    assert.equal(target.hwnd, 100n);
+    assert.equal(target.pid, 4000);
+    assert.equal(d.inspect(target).path, "C:\\Apps\\" + app.app);
+    d.state.items.get(100n).appUserModelId = app.appUserModelId;
+    assert.throws(() => d.inspect(target), /变化/);
+    assert.throws(() => d.activate(target), /变化/);
+    d.win.appUserModelId = () => {
+      throw Error("无法读取属性");
+    };
+    assert.throws(() => d.current(), /无法读取属性/);
+    assert.deepEqual(d.state.activated, []);
+  }
+});
+
+test("ambiguous, malformed and mismatched browser identities never become selectors", () => {
+  for (const appUserModelId of [
+    null,
+    "",
+    "MSEdge",
+    "Chrome\n",
+    "Chrome.fake/1",
+    "Chrome:login",
+    "Chrome ",
+    "Chrome." + "a".repeat(122),
+  ]) {
+    const d = desktop({ ...chrome, appUserModelId });
+    assert.throws(() => d.current(), /浏览器/);
+    assert.throws(() => d.locate("切换到 Chrome"), /浏览器/);
+    assert.deepEqual(d.state.activated, []);
+  }
+});
+
+test("PID or process replacement during shell identity reads aborts window selection", () => {
+  for (const change of [
+    { pid: 6000 },
+    { start: 911n },
+    { app: "msedge.exe" },
+    { tid: 90 },
+  ]) {
+    const d = desktop(chrome);
+    d.win.appUserModelId = (hwnd) => {
+      Object.assign(d.state.items.get(hwnd), change);
+      return chrome.appUserModelId;
+    };
+    assert.throws(() => d.current(), /变化/);
+    assert.equal(d.state.closed, d.state.opened);
+  }
+});
 
 test("an explicit target identifies one eligible window without activation or capture", () => {
   const d = desktop({ title: "微信" }, wechat, note, edge);

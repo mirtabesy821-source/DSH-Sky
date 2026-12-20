@@ -1,10 +1,24 @@
 import { win32 } from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 const unavailable = "未能安全读取所选应用的窗口，请重新选择。";
 const stale = "窗口或控件已变化，本次操作已停止。";
 const unsafe = "目标控件不支持这项安全操作。";
 const invalidFrame = "无法核实本次窗口画面，请检查截图权限和窗口状态。";
+// Keep in sync with task.rs search_field. No fuzzy or substring matches.
+const searchNames = [
+  "搜索",
+  "搜索框",
+  "站内搜索",
+  "搜索内容",
+  "搜索仓库",
+  "search",
+  "search box",
+  "search field",
+  "search github",
+  "search repositories",
+];
 
 // This is the complete, fixed program sent to DSH. It is self-contained.
 // The only variable input is a JSON value. Neither a planner nor a control
@@ -59,41 +73,88 @@ async function windowProgram(cua, inspect, input) {
   let app = saved?.app,
     id = saved?.id,
     checkPid = saved?.checkPid;
+  const samePath = (path) =>
+    typeof path === "string" && path.toLowerCase() === input.path.toLowerCase();
+  const matchesOwner = (a) =>
+    (a.pid === undefined || a.pid === input.pid) &&
+    (!/^[A-Za-z]:[\\/]/.test(a.identity) || samePath(a.identity)) &&
+    (a.path === undefined || samePath(a.path)) &&
+    (a.executablePath === undefined || samePath(a.executablePath));
   // Windows omits PIDs. The host verifies HWND, PID, process creation time
   // and executable on every request. Keep fresh discovery when a provider
   // exposes an independent PID that must also be checked.
   if (!saved || checkPid) {
     const found = await cua.findApps(input.path);
-    const sameProcess = (a) =>
-      a.isRunning === true && (a.pid === undefined || a.pid === input.pid);
-    if (found.length !== 1 || !sameProcess(found[0])) return fail("app");
-    id = found[0].id;
-    // An explicit executable lookup is authoritative for running state.
-    // listApps can identify the very same window by its shell AUMID instead.
+    if (!Array.isArray(found)) return fail("app");
+    if (!saved && !found.length) return fail("missing");
+    if (found.length !== 1 || !matchesOwner(found[0])) return fail("app");
+    const candidate = found[0];
+    // On Windows a Chromium window can belong to a profile-specific AUMID.
+    // In that case the path entry reports stopped. Only getApp() the exact
+    // running listApps ID read from the selected HWND, never the stopped path.
+    if (input.appUserModelId) {
+      if (
+        !samePath(candidate.id) ||
+        typeof candidate.isRunning !== "boolean" ||
+        (!candidate.isRunning && candidate.pid !== undefined)
+      )
+        return fail("app");
+      id = input.appUserModelId;
+    } else {
+      if (
+        !saved &&
+        candidate.isRunning === false &&
+        candidate.pid === undefined &&
+        samePath(candidate.id)
+      )
+        return fail("missing");
+      if (
+        candidate.isRunning !== true ||
+        (input.hwnd && !samePath(candidate.id))
+      )
+        return fail("app");
+      id = candidate.id;
+    }
     if (typeof id !== "string" || !id) return fail("app");
-    const running = (await cua.listApps()).filter((a) => a.id === id);
+    const pathOnly = input.hwnd && !input.appUserModelId;
+    const running = (await cua.listApps()).filter(
+      (a) => a.id === id || (pathOnly && samePath(a.id)),
+    );
     if (
       running.length > 1 ||
-      (running.length && !sameProcess(running[0])) ||
-      (!running.length && id.toLowerCase() !== input.path.toLowerCase())
+      (running.length &&
+        (running[0].id !== id ||
+          running[0].isRunning !== true ||
+          !matchesOwner(running[0]))) ||
+      (!running.length && (input.hwnd || !samePath(id)))
     )
       return fail("app");
-    checkPid = found[0].pid !== undefined || running[0]?.pid !== undefined;
+    checkPid = candidate.pid !== undefined || running[0]?.pid !== undefined;
     if (saved && (saved.id !== id || !checkPid)) return fail("changed");
     if (!saved) {
       app = await cua.getApp(id);
-      if (typeof app.appHandle !== "string" || !app.appHandle)
+      if (
+        typeof app.appHandle !== "string" ||
+        !app.appHandle ||
+        !matchesOwner(app)
+      )
         return fail("app");
     }
   }
   const handle = saved?.handle ?? app.appHandle;
   const currentBinding = async () => {
-    const matches = (await app.getWindows()).filter(
-      (w) => w.title === input.title,
+    const windows = await app.getWindows();
+    if (Array.isArray(windows) && !windows.length && app.appHandle === handle)
+      return undefined;
+    const matches = windows.filter(
+      (w) =>
+        w.title === input.title && (!input.hwnd || w.windowId === input.hwnd),
     );
     if (
       app.appHandle !== handle ||
+      !matchesOwner(app) ||
       matches.length !== 1 ||
+      !matchesOwner(matches[0]) ||
       !matches[0].isOnScreen ||
       matches[0].onCurrentSpace === false
     )
@@ -104,6 +165,7 @@ async function windowProgram(cua, inspect, input) {
     return [id, windowId, bounds.x, bounds.y, bounds.width, bounds.height];
   };
   const binding = await currentBinding();
+  if (binding === undefined && !saved) return fail("missing");
   if (!binding) return fail("changed");
   const windowId = binding[1];
   if (
@@ -128,7 +190,8 @@ async function windowProgram(cua, inspect, input) {
     Object.defineProperty(globalThis, input.slot, { value });
   }
   const window = await app.getWindow(windowId);
-  if (window.windowId !== windowId) return fail("changed");
+  if (window.windowId !== windowId || !matchesOwner(window))
+    return fail("changed");
   // A prefix can neither authorize a Select nor seed a native UIA binding.
   const seed = input.native === "seed";
   const proof = seed || invokeOnly || (ribbon && !!input.action);
@@ -152,11 +215,15 @@ async function windowProgram(cua, inspect, input) {
   const nativeNames = new Map();
   const nativeIds = new Set();
   const generic = !input.visual && !input.action && !ribbon;
+  const browser = /\\(?:chrome|msedge)\.exe$/i.test(input.path);
+  let searches = 0;
+  const links = [];
   let lastTab = 0,
     tabCount = 0;
   const plainTab =
     /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
   const key = (s) => s.normalize("NFKC").trim().toLowerCase();
+  const preferred = input.preferredName && key(input.preferredName);
   const navigation =
     /^(?:next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoom ?in|zoom ?out|上一页|下一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新)$/i;
   const dangerous =
@@ -176,6 +243,8 @@ async function windowProgram(cua, inspect, input) {
     return fail("unsafe");
   const interactive =
     /^(Button|SplitButton|Hyperlink|Edit|MenuItem|TabItem|ComboBox|RadioButton|CheckBox|ListItem|TreeItem|Slider|ScrollBar|Spinner|DataItem)$/i;
+  const namedTarget = (n) =>
+    preferred && interactive.test(n.role) && key(n.name) === preferred;
   // CuaProtocol.AccessibilityText writes a quoted name *before* the optional
   // value. Do not promote values, help text or selection text to model input.
   const sensitive =
@@ -189,12 +258,19 @@ async function windowProgram(cua, inspect, input) {
       if (/^\s*- \[/.test(line)) incomplete = true;
       continue;
     }
-    if (line.search(/\S/) >= 2 * (maxDepth - 1)) incomplete = true;
+    const indent = line.search(/\S/);
+    if (indent >= 2 * (maxDepth - 1)) incomplete = true;
+    while (links.length && links.at(-1).indent >= indent) links.pop();
     const [, id, role, flags, rest] = row;
     if (seen.has(id)) return fail("changed");
     seen.add(id);
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
+    const search =
+      browser &&
+      role === "Edit" &&
+      input.searchNames.includes(name.trim().toLowerCase());
+    if (search) searches++;
     if (role === (ribbon ? "TabItem" : "Button"))
       names.set(key(name), (names.get(key(name)) ?? 0) + 1);
     if (generic && (role === "Button" || role === "TabItem"))
@@ -260,16 +336,42 @@ async function windowProgram(cua, inspect, input) {
     const focused = flags.includes(" focused");
     const scrollable = patterns.includes("Scroll");
     if (!scrollable && !name.trim()) continue;
-    const typeable =
+    // Chromium often repeats a hyperlink's accessible name in a nested
+    // static text row. Preserve siblings, other links and actionable text.
+    if (browser && role === "Hyperlink")
+      links.push({ indent, label: key(name) });
+    if (
+      role === "Text" &&
+      links.length &&
+      !focused &&
+      patterns.every((p) => p === "Text" || p === "Text2") &&
+      key(name) === links.at(-1).label
+    )
+      continue;
+    const writable =
       role === "Edit" &&
       focused &&
       !!name.trim() &&
       / valueWritable=true\b/i.test(flags) &&
-      patterns.includes("Value") &&
-      /^ = ""(?: |$)/.test(tail);
+      !/ valueWritable=(?!true\b)/i.test(flags) &&
+      patterns.includes("Value");
+    const empty = /^ = ""(?: |$)/.test(tail);
+    const typeable = !search && writable && empty;
+    // Chromium may report the accessible name or U+FFFC via TextPattern.
+    // Neither proves emptiness. Only Rust may check ValuePattern and write.
+    let nativeSearch = false;
+    if (generic && search && writable) {
+      const echo =
+        patterns.includes("Text") &&
+        flags.includes(" selectionWritable=true") &&
+        /^ = ("(?:[^"\\]|\\.)*") selection=\[0,\s*0\](?: |$)/.exec(tail);
+      const shown = echo && JSON.parse(echo[1]);
+      nativeSearch = empty || shown === name || shown === "\ufffc";
+    }
     const node = { id, role, name, focused, typeable, scrollable, rect };
     if (
-      ((role === "Button" && patterns.includes("Invoke")) ||
+      (nativeSearch ||
+        (role === "Button" && patterns.includes("Invoke")) ||
         (role === "TabItem" && patterns.includes("SelectionItem"))) &&
       !dangerous.test(rest) &&
       rect[0] >= binding[2] &&
@@ -279,7 +381,14 @@ async function windowProgram(cua, inspect, input) {
     ) {
       if (ribbon || (role === "Button" && navigation.test(name)))
         node.navigation = true;
-      if (generic && name.trim() && rect.every(Number.isSafeInteger))
+      // A browser can add same-named links while the user is reviewing a
+      // click. Re-read its tree before dispatch instead of using native UIA.
+      if (
+        generic &&
+        name.trim() &&
+        rect.every(Number.isSafeInteger) &&
+        (nativeSearch || !(browser && namedTarget(node)))
+      )
         nativeIds.add(id);
     }
     if (ribbon && flags.includes("selected="))
@@ -340,6 +449,12 @@ async function windowProgram(cua, inspect, input) {
     // On Windows 0.3.0-rc.4, typeText, paste and scroll always send system
     // input. Use the target's UIA patterns only. No keystroke fallback.
     const action = input.action;
+    if (
+      (action.kind === "click" || invokeOnly) &&
+      namedTarget(node) &&
+      nodes.some((n) => n !== node && namedTarget(n))
+    )
+      return fail("ambiguous");
     let result;
     if (ribbon && (invokeOnly || action.kind === "click")) {
       if (
@@ -410,7 +525,11 @@ async function windowProgram(cua, inspect, input) {
       ? {
           nativeIds: visible
             .filter(
-              (n) => nativeIds.has(n.id) && nativeNames.get(key(n.name)) === 1,
+              (n) =>
+                nativeIds.has(n.id) &&
+                (n.role === "Edit"
+                  ? searches === 1
+                  : nativeNames.get(key(n.name)) === 1),
             )
             .map((n) => n.id),
         }
@@ -425,13 +544,15 @@ async function windowProgram(cua, inspect, input) {
     if (nodes.length > 100) {
       // Preserve native reading order within each group in large documents.
       const rank = (n) =>
-        n.focused
-          ? 0
-          : n.scrollable
-            ? 1
-            : /^(Text|Group|Pane|Image|Document|Window)$/.test(n.role)
-              ? 3
-              : 2;
+        namedTarget(n)
+          ? -1
+          : n.focused
+            ? 0
+            : n.scrollable
+              ? 1
+              : /^(Text|Group|Pane|Image|Document|Window)$/.test(n.role)
+                ? 3
+                : 2;
       nodes.sort((a, b) => rank(a) - rank(b));
     }
     return nodes.slice(0, 100);
@@ -514,7 +635,7 @@ export function validateControlFrame(frame) {
   return size?.[0] === frame.width && size[1] === frame.height;
 }
 
-function resultOf(blocks, expectFrame) {
+function resultOf(blocks, expectFrame, args) {
   const text =
     Array.isArray(blocks) && blocks[0]?.type === "text" && blocks[0].text;
   if (typeof text !== "string" || text.length > 65536) throw Error(unavailable);
@@ -526,6 +647,29 @@ function resultOf(blocks, expectFrame) {
   } catch {
     throw Error(unavailable);
   }
+  // Only a clean discovery miss can let voice control accept another task.
+  // A mixed response, identity change or missing bound window is fatal.
+  if (
+    blocks.slice(1).some((b) => b.type === "text" && b.text.includes("DSHSKY:"))
+  )
+    throw Error(unavailable);
+  if (
+    data.error &&
+    (Object.keys(data).length !== 1 || blocks.some((b) => b.type !== "text"))
+  )
+    throw Error(unavailable);
+  if (
+    data.error === "ambiguous" &&
+    args.preferredName &&
+    (args.action?.kind === "click" || args.action?.kind === "invokeOnly")
+  )
+    throw Object.assign(Error("存在多个同名控件，请说出更具体的目标。"), {
+      code: "DSH_SKY_TARGET_AMBIGUOUS",
+    });
+  if (data.error === "missing" && !args.binding && !args.action)
+    throw Object.assign(Error("没有找到运行中的目标窗口，请打开后再试。"), {
+      code: "DSH_SKY_WINDOW_UNAVAILABLE",
+    });
   if (data.error === "changed") throw Error(stale);
   if (data.error === "sensitive")
     throw Error("检测到敏感输入框，未截取窗口画面。");
@@ -536,11 +680,6 @@ function resultOf(blocks, expectFrame) {
   if (data.error === "empty")
     throw Error("此窗口没有可安全使用的辅助功能控件。");
   if (data.error) throw Error(unavailable);
-  // The host may append a sandbox notice, but never another result or image.
-  if (
-    blocks.slice(1).some((b) => b.type === "text" && b.text.includes("DSHSKY:"))
-  )
-    throw Error(unavailable);
   const images = blocks.filter((b) => b.type === "image");
   if (
     images.length !== (expectFrame ? 1 : 0) ||
@@ -679,7 +818,7 @@ function wholeControl(rect, [, , x, y, width, height]) {
 
 // Generic controls are valid only for this observation. Never promote
 // a foreground Invoke or Select to a background navigation capability.
-function nativeControls({ nativeIds, nodes, binding }) {
+function nativeControls({ nativeIds, nodes, binding }, browser) {
   if (nativeIds === undefined) return;
   if (!Array.isArray(nativeIds) || nativeIds.length > nodes.length)
     throw Error(unavailable);
@@ -689,7 +828,14 @@ function nativeControls({ nativeIds, nodes, binding }) {
     if (
       !node ||
       controls.has(id) ||
-      !["Button", "TabItem"].includes(node.role) ||
+      !(
+        ["Button", "TabItem"].includes(node.role) ||
+        (browser &&
+          node.role === "Edit" &&
+          node.focused &&
+          !node.typeable &&
+          searchNames.includes(node.name.trim().toLowerCase()))
+      ) ||
       !node.name.trim() ||
       !wholeControl(node.rect, binding)
     )
@@ -704,7 +850,15 @@ function nativeControls({ nativeIds, nodes, binding }) {
 }
 
 function nativeControl(view, action) {
-  return view?.controls?.get(clickNode(view, action)?.id);
+  if (action?.kind === "type") {
+    const edit = view?.controls?.get(action.id);
+    if (edit?.role !== "Edit" || view.shot || Object.keys(action).length !== 3)
+      return;
+    instruction({ typeable: true }, action);
+    return edit;
+  }
+  const control = view?.controls?.get(clickNode(view, action)?.id);
+  return control?.role === "Edit" ? undefined : control;
 }
 
 function nativeRibbon({ fullRibbon, nodes, binding }, title) {
@@ -757,7 +911,16 @@ async function refreshRibbon(snapshot, read) {
 
 export function createCuaWindow(mcp, target) {
   const slot = "dshSkyApp_" + randomUUID();
-  const { app, path, pid, title } = target;
+  const { app, path, pid, title, appUserModelId } = target;
+  const shellId = /^chrome\.exe$/i.test(app)
+    ? /^Chrome(?:[. _-][a-z0-9._ -]+)?$/i
+    : /^msedge\.exe$/i.test(app)
+      ? /^MSEdge(?:[. _-][a-z0-9._ -]+)?$/i
+      : undefined;
+  const hwnd =
+    shellId && typeof target.hwnd === "bigint" && target.hwnd > 0n
+      ? String(target.hwnd)
+      : undefined;
   if (
     !Number.isSafeInteger(pid) ||
     pid < 1 ||
@@ -765,6 +928,13 @@ export function createCuaWindow(mcp, target) {
     !/^[A-Za-z]:\\[^:*?"<>|\x00-\x1f]+\.exe$/i.test(path) ||
     win32.normalize(path) !== path ||
     win32.basename(path) !== app ||
+    (shellId && !hwnd) ||
+    (appUserModelId !== undefined &&
+      (!hwnd ||
+        typeof appUserModelId !== "string" ||
+        appUserModelId.length > 128 ||
+        appUserModelId.trim() !== appUserModelId ||
+        !shellId.test(appUserModelId))) ||
     typeof title !== "string" ||
     !title.trim() ||
     title.length > 240
@@ -781,6 +951,7 @@ export function createCuaWindow(mcp, target) {
     {
       action,
       expected,
+      preferredName,
       visual = false,
       allowEmpty = false,
       ribbon = false,
@@ -798,26 +969,57 @@ export function createCuaWindow(mcp, target) {
     )
       throw Error(unavailable);
     signal.throwIfAborted();
-    const args = JSON.stringify({
+    const browserRead = shellId && !binding && !action && !visual;
+    const args = {
       slot,
       path,
       pid,
+      appUserModelId,
+      hwnd,
+      searchNames: shellId ? searchNames : undefined,
       title: currentTitle,
       binding,
       action,
       expected,
+      preferredName,
       visual,
-      allowEmpty,
+      allowEmpty: allowEmpty || !!browserRead,
       ribbon,
       limit,
       native: afterVerify ? "verify" : seed ? "seed" : undefined,
-    });
-    const code = "await (" + windowProgram + ")(cua, inspect, " + args + ");";
-    busy = true;
-    try {
+    };
+    async function call() {
+      const code =
+        "await (" +
+        windowProgram +
+        ")(cua, inspect, " +
+        JSON.stringify(args) +
+        ");";
       const blocks = await mcp.run(code, signal);
       signal.throwIfAborted();
-      const result = resultOf(blocks, visual && !action);
+      return resultOf(blocks, visual && !action, args);
+    }
+    busy = true;
+    try {
+      let result = await call();
+      // On first access Chromium can publish the toolbar before the page.
+      // Give its accessibility tree one bounded, cancellable chance to fill.
+      if (
+        browserRead &&
+        validObservation(result, true) &&
+        !result.nodes.some(
+          (n) =>
+            n.role === "Document" ||
+            (preferredName &&
+              n.name.normalize("NFKC").trim().toLowerCase() ===
+                preferredName.normalize("NFKC").trim().toLowerCase()),
+        )
+      ) {
+        await delay(350, undefined, { signal });
+        args.binding = result.binding;
+        args.allowEmpty = allowEmpty;
+        result = await call();
+      }
       if (!afterVerify) return result;
       if (
         result.verified !== true ||
@@ -842,6 +1044,7 @@ export function createCuaWindow(mcp, target) {
         visual = false,
         allowEmpty = false,
         ribbon = false,
+        preferredName,
         nativeRead,
         useNative = () => true,
       } = {},
@@ -851,6 +1054,12 @@ export function createCuaWindow(mcp, target) {
         typeof visual !== "boolean" ||
         typeof allowEmpty !== "boolean" ||
         typeof ribbon !== "boolean" ||
+        (preferredName !== undefined &&
+          (typeof preferredName !== "string" ||
+            !preferredName.trim() ||
+            preferredName.length > 120 ||
+            !preferredName.isWellFormed() ||
+            /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(preferredName))) ||
         typeof useNative !== "function" ||
         (nativeRead !== undefined && typeof nativeRead !== "function") ||
         (ribbon && (visual || !/^(?:EXCEL|WINWORD|POWERPNT)\.EXE$/i.test(app)))
@@ -867,6 +1076,7 @@ export function createCuaWindow(mcp, target) {
           visual,
           allowEmpty,
           ribbon,
+          preferredName: ribbon ? undefined : preferredName,
           limit,
           seed,
         });
@@ -930,12 +1140,18 @@ export function createCuaWindow(mcp, target) {
         nodes: data.nodes,
         shot: data.shot,
         ribbon,
+        preferredName: ribbon ? undefined : preferredName,
         useNative,
-        controls: eligible && !ribbon ? nativeControls(data) : undefined,
+        controls:
+          eligible && !ribbon ? nativeControls(data, !!shellId) : undefined,
       };
       const nodes = data.nodes.map(
         ({ id, role, name, focused, typeable, scrollable, rect }) => {
           const node = { id, role, name, focused, typeable, scrollable };
+          if (pending.controls?.get(id)?.role === "Edit") {
+            node.typeable = true;
+            node.rect = rect.slice();
+          }
           const box = visual && boxFor(rect, bounds);
           return box ? { ...node, box } : node;
         },
@@ -1012,10 +1228,17 @@ export function createCuaWindow(mcp, target) {
       }
       const node = previous?.nodes.find((n) => n.id === action?.id);
       if (!node) throw Error(stale);
+      if (
+        shellId &&
+        action.kind === "type" &&
+        searchNames.includes(node.name.trim().toLowerCase())
+      )
+        throw Error(unsafe);
       const result = await execute(signal, previous.title, {
         action: invokeOnly ? { kind: "invokeOnly" } : instruction(node, action),
         expected: node,
         ribbon: previous.ribbon,
+        preferredName: previous.preferredName,
       });
       if (result.dispatched !== true) throw Error(unavailable);
       if (result.foregroundChanged === true) {

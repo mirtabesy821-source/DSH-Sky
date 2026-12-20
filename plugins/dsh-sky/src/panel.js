@@ -85,6 +85,12 @@ function makePlugin(
         current?.abort();
         await wake.post("revoke");
       },
+      async (id) => {
+        gesture = voiceEntry = paletteId = undefined;
+        lookup?.abort();
+        current?.abort();
+        return (await wake.post("revokeApp", {}, { data: { id } })).apps;
+      },
     );
     const wake = connectWake(
       (event) => {
@@ -119,6 +125,7 @@ function makePlugin(
       },
       globalThis,
       (value) => preferences.setConsent(value),
+      (apps) => preferences.setApps(apps),
     );
     function same(a, b) {
       return (

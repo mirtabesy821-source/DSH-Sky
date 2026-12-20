@@ -577,6 +577,56 @@ test("ordinary questions stay read-only, even when a reply contains a command", 
   assert.equal(h.questions.at(-1).text, "打开记事本");
 });
 
+test("Chrome approval and a missing link stay on the same voice job without opening the text panel", async (t) => {
+  let allowed = false;
+  const h = await fixture(t, {
+    async ask({ text, confirm }) {
+      assert.equal(text, "打开谷歌浏览器");
+      if (!allowed)
+        allowed = await confirm("记住 Chrome 的普通应用授权？", {
+          appGrant: true,
+          rememberApp: true,
+        });
+      return allowed ? "已请求启动。" : "已取消。";
+    },
+    async run({ text }) {
+      assert.equal(allowed, true);
+      if (text === "点击 GitHub")
+        throw Object.assign(Error("redacted"), {
+          code: "DSH_SKY_TARGET_MISSING",
+        });
+      assert.equal(text, "点击 Explore");
+      return "已点击 Explore。";
+    },
+  });
+  const job = await h.begin();
+  const launch = h.say(1, "打开谷歌浏览器");
+  await tick();
+  const grant = h.approval();
+  assert.equal(grant.rememberApp, true);
+  assert.match(grant.approvalId, uuid);
+  h.action("approve", grant.approvalId);
+  assert.equal((await launch).status, 200);
+  const offset = h.sent.length;
+  const missed = await h.say(2, "点击 GitHub");
+  assert.equal(missed.status, 200);
+  assert.match(missed.answer, /没有找到指定控件.*仍在听/);
+  assert.equal((await h.request("poll")).job, job);
+  assert.equal((await h.say(3, "点击 Explore")).answer, "已点击 Explore。");
+  assert.equal((await h.say(4, "打开谷歌浏览器")).status, 200);
+  assert.equal((await h.request("poll")).job, job);
+  assert.equal(
+    h.sent
+      .slice(offset)
+      .some((m) => ["error", "draft", "close", "confirm"].includes(m.value)),
+    false,
+  );
+  assert.deepEqual(
+    h.controls.map((c) => c.text),
+    ["点击 GitHub", "点击 Explore"],
+  );
+});
+
 test("a new voice edge holds the old dispatch until a replacement cancels it", async (t) => {
   const gate = Promise.withResolvers(),
     dispatched = [];

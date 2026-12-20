@@ -64,6 +64,7 @@ impl NativePermit {
 struct NativeAction {
     control: Value,
     background: bool,
+    text: Option<String>,
 }
 
 pub struct Task {
@@ -120,6 +121,13 @@ fn sensitive(label: &str) -> bool {
             "助记词",
             "password",
             "passcode",
+            "passphrase",
+            "verificationcode",
+            "recoverycode",
+            "recoverykey",
+            "seedphrase",
+            "恢复码",
+            "授权码",
             "securitycode",
             "privatekey",
             "cvv",
@@ -184,6 +192,15 @@ fn high_risk(label: &str) -> bool {
             "注销",
             "格式化",
             "下载",
+            "合并",
+            "推送",
+            "绑定",
+            "解绑",
+            "注册",
+            "登出",
+            "重置",
+            "归档",
+            "签署",
             "send",
             "submit",
             "remove",
@@ -216,6 +233,20 @@ fn high_risk(label: &str) -> bool {
             "reset",
             "post",
             "authorize",
+            "logout",
+            "signup",
+            "register",
+            "revoke",
+            "merge",
+            "commit",
+            "push",
+            "fork",
+            "archive",
+            "subscribe",
+            "connect",
+            "create",
+            "deactivate",
+            "redeem",
         ],
     )
 }
@@ -274,7 +305,217 @@ fn literal(s: &str) -> Option<&str> {
     (!value.trim().is_empty() && plain(value, 64)).then_some(value)
 }
 
-fn parse_shortcut(s: &str) -> Option<Shortcut<'_>> {
+// Bind the spoken app prefix to the already selected browser. It does not
+// select a window or grant access, and an unrelated app cannot use this path.
+fn browser_matches(app: &str, prefix: &str) -> bool {
+    let aliases: &[&str] = match app.to_ascii_lowercase().as_str() {
+        "chrome.exe" => &["Chrome", "Google Chrome", "谷歌浏览器", "谷歌 Chrome"],
+        "msedge.exe" => &["Edge", "Microsoft Edge", "微软浏览器"],
+        "firefox.exe" => &["Firefox", "火狐浏览器"],
+        "brave.exe" => &["Brave"],
+        "opera.exe" => &["Opera"],
+        "vivaldi.exe" => &["Vivaldi"],
+        _ => return false,
+    };
+    prefix.is_empty()
+        || prefix == "浏览器"
+        || prefix.eq_ignore_ascii_case(app)
+        || aliases.iter().any(|name| prefix.eq_ignore_ascii_case(name))
+}
+
+// Destination names only, never an arbitrary button or a substring match.
+// In particular "Sign in with GitHub" is not the "GitHub" destination.
+fn page_destination(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    navigation_intent(&lower).is_some()
+        || matches!(
+            lower.as_str(),
+            "github"
+                | "explore"
+                | "topics"
+                | "trending"
+                | "docs"
+                | "documentation"
+                | "issues"
+                | "pull requests"
+                | "repositories"
+                | "overview"
+                | "discussions"
+                | "wiki"
+                | "releases"
+                | "help"
+                | "about"
+                | "news"
+                | "blog"
+                | "back to list"
+                | "back to home"
+                | "back to overview"
+                | "探索"
+                | "主题"
+                | "趋势"
+                | "文档"
+                | "概览"
+                | "仓库"
+                | "讨论"
+                | "帮助"
+                | "关于"
+                | "返回列表"
+                | "返回首页"
+                | "返回目录"
+                | "返回概览"
+        )
+}
+
+fn search_field(node: &Value) -> bool {
+    node["role"] == "Edit"
+        && node["name"].as_str().is_some_and(|name| {
+            matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "搜索"
+                    | "搜索框"
+                    | "站内搜索"
+                    | "搜索内容"
+                    | "搜索仓库"
+                    | "search"
+                    | "search box"
+                    | "search field"
+                    | "search github"
+                    | "search repositories"
+            )
+        })
+}
+
+fn chromium(app: &str) -> bool {
+    app.eq_ignore_ascii_case("chrome.exe") || app.eq_ignore_ascii_case("msedge.exe")
+}
+
+fn browser_step(goal: &str) -> &str {
+    let goal = goal.strip_suffix('。').unwrap_or(goal);
+    let goal = current_sequence(goal).unwrap_or(goal);
+    let goal = goal.strip_prefix('请').unwrap_or(goal).trim_start();
+    let goal = goal.strip_prefix("帮我").unwrap_or(goal).trim_start();
+    if let Some((lead, body)) = goal.split_once(['：', ':']) {
+        if let Some(scope) = lead
+            .strip_prefix("完成")
+            .or_else(|| lead.strip_prefix("执行"))
+        {
+            if let Some(noun) = scope
+                .strip_prefix("一个")
+                .or_else(|| scope.strip_prefix("以下"))
+                .or_else(|| scope.strip_prefix("这个"))
+            {
+                if matches!(noun, "步骤" | "操作" | "任务") {
+                    return body.trim();
+                }
+            }
+        }
+    }
+    goal.trim()
+}
+
+// A native write must be the literal content of one explicit instruction.
+// Compound goals and model paraphrases cannot grant access to ValuePattern.
+fn native_search_text(goal: &str) -> Option<&str> {
+    let goal = browser_step(goal);
+    let goal = if let Some(rest) = goal.strip_prefix("在搜索框") {
+        rest.strip_prefix(['中', '里', '内'])
+            .unwrap_or(rest)
+            .trim_start()
+    } else {
+        goal
+    };
+    literal(
+        goal.strip_prefix("搜索")
+            .or_else(|| goal.strip_prefix("输入"))?,
+    )
+}
+
+// This never creates a local plan. For a model-led instruction, match the
+// complete command and every acknowledged click before accepting the next.
+fn model_destination<'a>(goal: &'a str, app: &str, history: &[String]) -> Option<&'a str> {
+    if !chromium(app) {
+        return None;
+    }
+    let body = browser_step(goal);
+    let body = body
+        .strip_prefix("按照要求")
+        .or_else(|| body.strip_prefix("按要求"))
+        .unwrap_or(body)
+        .trim_start();
+    let body = ["逐步", "逐个", "依次", "按顺序", "一步步"]
+        .iter()
+        .find_map(|word| body.strip_prefix(word))
+        .unwrap_or(body)
+        .trim_start();
+    let mut wanted = None;
+    for (i, item) in click_label(body)?.split('、').enumerate() {
+        let name = click_name(item)?;
+        if i >= MAX_STEPS / 2 || !page_destination(name) {
+            return None;
+        }
+        if let Some(done) = history.get(i) {
+            if !done.eq_ignore_ascii_case(&format!("{app} 点击 {name}")) {
+                return None;
+            }
+        } else if i == history.len() {
+            wanted = Some(name);
+        }
+    }
+    wanted
+}
+
+fn search_query(goal: &str) -> Option<&str> {
+    let goal = goal.strip_suffix('。').unwrap_or(goal);
+    let goal = goal.strip_prefix('请').unwrap_or(goal).trim_start();
+    let goal = goal.strip_prefix("帮我").unwrap_or(goal).trim_start();
+    let verb = goal.strip_prefix("在搜索框").map(|rest| {
+        rest.strip_prefix(['中', '里', '内'])
+            .unwrap_or(rest)
+            .trim_start()
+    });
+    let text = verb
+        .unwrap_or(goal)
+        .strip_prefix("搜索")
+        .or_else(|| verb?.strip_prefix("输入"))?
+        .trim();
+    // In 搜索「天气」后发送 only the quoted text belongs in the search field.
+    // The send action is still evaluated independently as a sensitive click.
+    if text.starts_with(['「', '“']) {
+        for suffix in ["然后发送", "后发送", "再发送"] {
+            if let Some(query) = text.strip_suffix(suffix).and_then(literal) {
+                return Some(query);
+            }
+        }
+    }
+    Some(literal(text).unwrap_or(text))
+}
+
+fn click_name(s: &str) -> Option<&str> {
+    let name = s.trim();
+    literal(name).or_else(|| page_destination(name).then_some(name))
+}
+
+fn click_command<'a>(s: &'a str, app: &str) -> Option<&'a str> {
+    if let Some(name) = click_label(s) {
+        return click_name(name);
+    }
+    let named = s.strip_prefix('在')?.trim_start();
+    let (prefix, name) = named
+        .split_once("点击")
+        .or_else(|| named.split_once("单击"))?;
+    let prefix = prefix.trim_end();
+    let prefix = prefix
+        .strip_suffix(['中', '里', '内'])
+        .unwrap_or(prefix)
+        .trim_end();
+    if prefix.is_empty() || !browser_matches(app, prefix) {
+        return None;
+    }
+    let name = click_name(name)?;
+    page_destination(name).then_some(name)
+}
+
+fn parse_shortcut<'a>(s: &'a str, app: &str) -> Option<Shortcut<'a>> {
     match s {
         "向下滚动" | "向下滚动一下" | "往下滚动" | "下滚" => {
             Some(Shortcut::Scroll(-1))
@@ -284,8 +525,8 @@ fn parse_shortcut(s: &str) -> Option<Shortcut<'_>> {
         }
         "下一页" | "上一页" | "返回" | "前进" | "刷新" => Some(Shortcut::Click(s)),
         _ => {
-            if let Some(name) = s.strip_prefix("点击").or_else(|| s.strip_prefix("单击")) {
-                return Some(Shortcut::Click(literal(name)?));
+            if let Some(name) = click_command(s, app) {
+                return Some(Shortcut::Click(name));
             }
             if let Some(text) = s.strip_prefix("输入").or_else(|| s.strip_prefix("填写")) {
                 return Some(Shortcut::Fill(None, literal(text)?));
@@ -510,7 +751,7 @@ fn navigation(goal: &str) -> Option<Vec<Destination>> {
         }
         route.push(Destination {
             app,
-            label: literal(label)?.to_string(),
+            label: click_name(label)?.to_string(),
             choice,
         });
     }
@@ -523,7 +764,7 @@ fn unique(nodes: &[Value], matches: impl Fn(&Value) -> bool) -> Option<usize> {
     candidates.next().is_none().then_some(index)
 }
 
-fn shortcut(goal: &str, index: usize, nodes: &[Value]) -> Option<Value> {
+fn shortcuts<'a>(goal: &'a str, app: &str) -> Option<Vec<Shortcut<'a>>> {
     let goal = goal.strip_suffix('。').unwrap_or(goal);
     let goal = goal.strip_prefix('请').unwrap_or(goal).trim();
     let goal = goal.strip_prefix("帮我").unwrap_or(goal).trim();
@@ -541,8 +782,24 @@ fn shortcut(goal: &str, index: usize, nodes: &[Value]) -> Option<Value> {
                 .unwrap_or(s)
                 .trim();
         }
-        steps.push(parse_shortcut(s)?);
+        steps.push(parse_shortcut(s, app)?);
     }
+    Some(steps)
+}
+
+fn click_matches<'a>(app: &str, name: &'a str) -> impl Fn(&Value) -> bool + 'a {
+    let fold = browser_matches(app, "") && page_destination(name);
+    move |node| {
+        node["name"] == name
+            || (fold
+                && node["name"]
+                    .as_str()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(name)))
+    }
+}
+
+fn shortcut(goal: &str, app: &str, index: usize, nodes: &[Value]) -> Option<Value> {
+    let steps = shortcuts(goal, app)?;
     if index == steps.len() {
         return Some(
             json!({"action":"done","message":format!("已投递 {} 步操作，请核对窗口中的结果。",steps.len())}),
@@ -551,7 +808,7 @@ fn shortcut(goal: &str, index: usize, nodes: &[Value]) -> Option<Value> {
     let named = |name: &str| unique(nodes, |n| n["name"] == name);
     Some(match *steps.get(index)? {
         Shortcut::Click(name) => {
-            let i = named(name)?;
+            let i = unique(nodes, click_matches(app, name))?;
             let role = nodes[i]["role"].as_str()?;
             if !matches!(
                 role,
@@ -737,8 +994,7 @@ impl Task {
     pub fn authorize_native(&mut self, req: &Value) -> Result<NativePermit, &'static str> {
         let fields = req.as_object().ok_or(INVALID)?.len();
         if req["op"] == "nativeAction" {
-            if fields != 4
-                || self.visual
+            if self.visual
                 || !self.native_action_pending()
                 || self.action_target.as_ref() != Some(&req["target"])
             {
@@ -746,7 +1002,10 @@ impl Task {
             }
             let chosen = self.native_action.take().ok_or(UNSAFE)?;
             let control = &req["control"];
-            if control.as_object().is_none_or(|map| map.len() != 4)
+            if fields != 4 + usize::from(chosen.text.is_some())
+                || req.get("text").and_then(Value::as_str) != chosen.text.as_deref()
+                || (chosen.text.is_some() && control["rect"] != chosen.control["rect"])
+                || control.as_object().is_none_or(|map| map.len() != 4)
                 || req["id"] != chosen.control["id"]
                 || ["id", "role", "name"]
                     .iter()
@@ -953,8 +1212,9 @@ impl Task {
                 self.phase = Phase::Plan;
                 return Ok(json!({"kind":"plan","input":input,"count":self.cursor}));
             }
-            let index = unique(&self.nodes, |n| {
-                n["name"] == *label
+            let same_name = click_matches(&self.app, label);
+            let index = unique(&self.nodes, move |n| {
+                same_name(n)
                     && matches!(
                         n["role"].as_str(),
                         Some(
@@ -973,7 +1233,24 @@ impl Task {
         // Once the planner is consulted, its decisions may no longer align
         // with the local index. Never replay or resume the shortcut in that case.
         if fast && !self.model_used {
-            if let Some(step) = shortcut(&self.goal, self.history.len(), &self.nodes) {
+            if chromium(&self.app) && self.action_target.is_some() {
+                if let Some(text) = native_search_text(&self.goal) {
+                    if !self.history.is_empty() {
+                        return self.validate(
+                            &json!({"action":"done","message":"已填写搜索词，请核对结果。"}),
+                        );
+                    }
+                    if let Some(index) = unique(&self.nodes, search_field) {
+                        if self.nodes[index]["typeable"] == true
+                            && self.nodes[index]["focused"] == true
+                        {
+                            return self
+                                .validate(&json!({"action":"type","node":index,"text":text}));
+                        }
+                    }
+                }
+            }
+            if let Some(step) = shortcut(&self.goal, &self.app, self.history.len(), &self.nodes) {
                 return self.validate(&step);
             }
         }
@@ -985,6 +1262,26 @@ impl Task {
         self.phase = Phase::Plan;
         Ok(json!({"kind":"plan","input":input,"count":self.history.len()}))
     }
+    fn requested_destination(&self) -> Option<&str> {
+        if !browser_matches(&self.app, "") {
+            return None;
+        }
+        let name = if let Some(step) = self.route.get(self.cursor) {
+            if step.choice != Choice::Literal {
+                return None;
+            }
+            step.label.as_str()
+        } else if let Some(name) = model_destination(&self.goal, &self.app, &self.history) {
+            name
+        } else {
+            match *shortcuts(&self.goal, &self.app)?.get(self.history.len())? {
+                Shortcut::Click(name) => name,
+                _ => return None,
+            }
+        };
+        Some(name)
+    }
+
     // A semantic match is a veto check only. A model must still select the
     // correct index before we can dispatch anything.
     fn navigation_target(&self) -> Option<usize> {
@@ -1125,7 +1422,7 @@ impl Task {
                 if name.is_empty() || name.chars().count() > 48 {
                     return Err(UNSAFE);
                 }
-                let nav = matches!(
+                let mut nav = matches!(
                     role.as_str(),
                     "tabitem"
                         | "tab"
@@ -1170,6 +1467,16 @@ impl Task {
                         | "zoomin"
                         | "zoomout"
                 );
+                if let Some(wanted) = self.requested_destination() {
+                    let matches = click_matches(&self.app, wanted);
+                    if !matches(target) {
+                        return Err("未找到指定的导航目标，未点击。");
+                    }
+                    nav = ((page_destination(wanted)
+                        && matches!(role.as_str(), "hyperlink" | "button"))
+                        || search_field(target))
+                        && unique(&self.nodes, matches) == Some(index);
+                }
                 if self
                     .route
                     .get(self.cursor)
@@ -1208,7 +1515,36 @@ impl Task {
                     return Err(UNSAFE);
                 }
                 action["text"] = json!(text);
+                // Only an eligible browser search field carries physical bounds.
+                // Bind its identity and exact text before returning the action.
+                if target.get("rect").is_some()
+                    || (self.action_target.is_some() && chromium(&self.app) && search_field(target))
+                {
+                    if self.visual
+                        || self.action_target.is_none()
+                        || !chromium(&self.app)
+                        || risky
+                        || unique(&self.nodes, search_field) != Some(index)
+                        || target["rect"]
+                            .as_array()
+                            .is_none_or(|r| r.len() != 4 || r.iter().any(|n| n.as_i64().is_none()))
+                        || native_search_text(&self.goal) != Some(text)
+                    {
+                        return Err(UNSAFE);
+                    }
+                    self.native_action = Some(NativeAction {
+                        control: target.clone(),
+                        background: false,
+                        text: Some(text.to_owned()),
+                    });
+                }
+                // A search request cannot silently populate a message editor
+                // or the address bar, even when the model quotes the user.
+                let uncertain_search = search_query(&self.goal).is_some_and(|query| {
+                    query != text || unique(&self.nodes, search_field) != Some(index)
+                });
                 if risky
+                    || uncertain_search
                     || name.is_empty()
                     || !self.goal.contains(text)
                     || contains(
@@ -1250,6 +1586,7 @@ impl Task {
         {
             self.native_action = Some(NativeAction {
                 control: target.clone(),
+                text: None,
                 background: target["role"] == "Button"
                     && prompt.is_none()
                     && self
@@ -1296,6 +1633,123 @@ mod tests {
             req["id"] = json!(id);
         }
         req
+    }
+
+    #[test]
+    fn native_search_binds_the_request_text_window_and_observed_field_once() {
+        let node = json!({"id":"q", "name":"Search GitHub", "role":"Edit",
+            "focused":true, "typeable":true, "rect":[41,55,200,24]});
+        let control = json!({"id":"q","role":"Edit","name":"Search GitHub","rect":[41,55,200,24]});
+        let mut target = native_view()["nativeTarget"].clone();
+        target["app"] = json!("chrome.exe");
+        target["path"] = json!("C:\\Browser\\chrome.exe");
+        let view = json!({"op":"seen","app":"chrome.exe","nativeTarget":target,"nodes":[node]});
+        let req =
+            json!({"op":"nativeAction","target":target,"control":control,"id":"q","text":"rust"});
+        for (goal, fast) in [
+            ("搜索「rust」", false),
+            ("在搜索框输入rust", true),
+            ("输入「rust」", true),
+            ("在当前窗口，请完成一个步骤：在搜索框中搜索 rust", false),
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            let mut obs = view.clone();
+            obs["fast"] = json!(fast);
+            let mut reply = task.step(obs).unwrap();
+            if !fast {
+                assert_eq!(reply["kind"], "plan");
+                assert!(!reply["input"].as_str().unwrap().contains("41,55"));
+                reply = task.step(json!({"op":"propose","reply":r#"{"action":"type","node":0,"text":"rust"}"#})).unwrap();
+            }
+            assert_eq!(reply["nativeAction"], true, "{goal}");
+            let permit = task.authorize_native(&req).unwrap();
+            assert!(permit.selecting && !permit.background && !permit.ribbon);
+            assert!(task.authorize_native(&req).is_err());
+        }
+        for mutation in [
+            "missing", "mismatch", "role", "rect", "name", "target", "extra",
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":"输入「rust」"}))
+                .unwrap();
+            task.step(view.clone()).unwrap();
+            task.step(
+                json!({"op":"propose","reply":r#"{"action":"type","node":0,"text":"rust"}"#}),
+            )
+            .unwrap();
+            let mut invalid = req.clone();
+            match mutation {
+                "missing" => {
+                    invalid.as_object_mut().unwrap().remove("text");
+                }
+                "mismatch" => invalid["text"] = json!("Rust"),
+                "role" => invalid["control"]["role"] = json!("Button"),
+                "rect" => invalid["control"]["rect"][2] = json!(201),
+                "name" => invalid["control"]["name"] = json!("Search"),
+                "target" => invalid["target"]["pid"] = json!(1235),
+                _ => invalid["extra"] = json!(true),
+            }
+            assert!(task.authorize_native(&invalid).is_err(), "{mutation}");
+        }
+        for case in [
+            "passive",
+            "wrong text",
+            "duplicate",
+            "not focused",
+            "not typeable",
+            "other app",
+            "no binding",
+            "no rect",
+            "address",
+            "password",
+            "edge",
+        ] {
+            let mut task = Task::new();
+            let mut obs = view.clone();
+            let mut goal = "搜索「rust」";
+            match case {
+                "passive" => goal = "看看搜索框和 rust",
+                "wrong text" => goal = "输入「rustacean」",
+                "duplicate" => {
+                    obs["nodes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"id":"b","role":"Edit","name":"搜索"}));
+                }
+                "not focused" => obs["nodes"][0]["focused"] = json!(false),
+                "not typeable" => obs["nodes"][0]["typeable"] = json!(false),
+                "other app" | "edge" => {
+                    obs["app"] = json!(if case == "edge" {
+                        "msedge.exe"
+                    } else {
+                        "firefox.exe"
+                    });
+                    obs["nativeTarget"]["app"] = obs["app"].clone();
+                }
+                "no binding" => {
+                    obs.as_object_mut().unwrap().remove("nativeTarget");
+                }
+                "no rect" => {
+                    obs["nodes"][0].as_object_mut().unwrap().remove("rect");
+                }
+                "address" => obs["nodes"][0]["name"] = json!("Search or type URL"),
+                "password" => obs["nodes"][0]["name"] = json!("Password"),
+                _ => unreachable!(),
+            }
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            let answer = task.step(obs).and_then(|_| {
+                task.step(
+                    json!({"op":"propose","reply":r#"{"action":"type","node":0,"text":"rust"}"#}),
+                )
+            });
+            if case == "edge" {
+                assert_eq!(answer.unwrap()["nativeAction"], true);
+            } else {
+                assert!(answer.is_err(), "{case}");
+                assert!(!task.native_action_pending());
+            }
+        }
     }
 
     #[test]
@@ -1801,6 +2255,326 @@ mod tests {
         let done=t.step(json!({"op":"seen","fast":true,"app":"A.exe","nodes":[{"id":"end","role":"Button","name":"Home"}]})).unwrap();
         assert_eq!(done["kind"], "done");
         assert!(done["message"].as_str().unwrap().contains("3"));
+    }
+
+    #[test]
+    fn model_browser_steps_bind_each_exact_destination_to_the_completed_prefix() {
+        let proposal = json!({"op":"propose","reply":r#"{"action":"click","node":0}"#});
+        let page = |name: &str| {
+            json!({"op":"seen","fast":true,"app":"chrome.exe","nodes":[
+                {"id":"link","name":name,"role":"Hyperlink"}
+            ]})
+        };
+        for (goal, labels) in [
+            (
+                "在当前窗口，按照要求逐步点击 GitHub、Explore、Topics。",
+                vec!["GitHub", "Explore", "Topics"],
+            ),
+            ("在当前窗口，请完成一个步骤：点击 GitHub", vec!["GitHub"]),
+            ("请执行以下操作：单击 Docs", vec!["Docs"]),
+            (
+                "在本窗口依次点击 Issues、Pull requests",
+                vec!["Issues", "Pull Requests"],
+            ),
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            for label in labels {
+                assert_eq!(task.step(page(label)).unwrap()["kind"], "plan");
+                assert_eq!(
+                    task.step(proposal.clone()).unwrap()["kind"],
+                    "execute",
+                    "{goal}"
+                );
+                task.step(json!({"op":"acted"})).unwrap();
+            }
+        }
+        for goal in [
+            "看看页面",
+            "不要点击 GitHub",
+            "在当前窗口，点击 GitHub、删除",
+            "在当前窗口，单击 GitHub 后确认",
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            task.step(page("GitHub")).unwrap();
+            assert_eq!(
+                task.step(proposal.clone()).unwrap()["kind"],
+                "confirm",
+                "{goal}"
+            );
+        }
+        let mut task = Task::new();
+        task.step(json!({"op":"start","goal":"逐步点击 GitHub、Explore、Topics"}))
+            .unwrap();
+        task.step(page("Explore")).unwrap();
+        assert!(task.step(proposal).is_err());
+    }
+
+    #[test]
+    fn browser_returns_require_an_exact_unique_navigation_name() {
+        let click = json!({"op":"propose","reply":r#"{"action":"click","node":0}"#});
+        for (label, name, expected) in [
+            ("返回列表", "返回列表", "execute"),
+            ("返回首页", "返回首页", "execute"),
+            ("Back to list", "Back to List", "execute"),
+            ("Back to home", "Back to Home", "execute"),
+            ("返回目录", "返回目录", "execute"),
+            ("Back to overview", "Back to overview", "execute"),
+            ("返回列表并提交", "返回列表并提交", "confirm"),
+            (
+                "Back to home and delete",
+                "Back to home and delete",
+                "confirm",
+            ),
+        ] {
+            let mut task = Task::new();
+            let goal = format!("在当前窗口，请完成一个步骤：点击「{label}」");
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            let reply = task
+                .step(json!({"op":"seen","fast":true,"app":"chrome.exe","nodes":[
+                    {"id":"a","role":"Button","name":name}
+                ]}))
+                .unwrap();
+            assert_eq!(reply["kind"], "plan");
+            assert_eq!(
+                task.step(click.clone()).unwrap()["kind"],
+                expected,
+                "{name}"
+            );
+        }
+        for duplicate in [true, false] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":"在当前窗口，请完成一个步骤：点击「返回列表」"}))
+                .unwrap();
+            let candidates = if duplicate {
+                json!([{"id":"a","role":"Button","name":"返回列表"},{"id":"b","role":"Hyperlink","name":"返回列表"}])
+            } else {
+                json!([{"id":"a","role":"Button","name":"返回列表并付款"}])
+            };
+            task.step(json!({"op":"seen","app":"msedge.exe","nodes":candidates}))
+                .unwrap();
+            let proposal = task.step(click.clone());
+            if duplicate {
+                assert_eq!(proposal.unwrap()["kind"], "confirm");
+            } else {
+                assert!(proposal.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn browser_navigation_matches_the_spoken_target_on_each_fresh_page() {
+        for (app, goal, name, role) in [
+            ("chrome.exe", "点击 GitHub", "GitHub", "Hyperlink"),
+            ("CHROME.EXE", "在 Chrome 中点击github。", "GitHub", "Button"),
+            (
+                "msedge.exe",
+                "点击 Pull requests",
+                "Pull Requests",
+                "Hyperlink",
+            ),
+            ("firefox.exe", "请单击「Topics」", "topics", "Hyperlink"),
+            ("chrome.exe", "点击 Trending", "Trending", "Button"),
+            ("chrome.exe", "点击 DOCS", "Docs", "Hyperlink"),
+            ("chrome.exe", "点击 issues", "Issues", "Hyperlink"),
+            (
+                "chrome.exe",
+                "点击 Repositories",
+                "Repositories",
+                "Hyperlink",
+            ),
+        ] {
+            let mut t = Task::new();
+            t.step(json!({"op":"start","goal":goal})).unwrap();
+            let seen = json!({"op":"seen","app":app,"fast":true,"nodes":[
+                {"id":"b","name":name,"role":role}
+            ]});
+            let step = t.step(seen.clone()).unwrap();
+            assert_eq!(step["kind"], "execute", "{goal}");
+            assert_eq!(step["action"], json!({"kind":"click","id":"b"}));
+            t.step(json!({"op":"acted"})).unwrap();
+            assert_eq!(t.step(seen).unwrap()["kind"], "done");
+        }
+        let mut t = Task::new();
+        t.step(json!({"op":"start","goal":"点击 github，然后点击 Explore，再点击 Topics"}))
+            .unwrap();
+        for (id, name) in [
+            ("site", "GitHub"),
+            ("explore", "Explore"),
+            ("topic", "Topics"),
+        ] {
+            let step = t
+                .step(json!({"op":"seen","app":"chrome.exe","fast":true,"nodes":[
+                    {"id":id,"role":"Hyperlink","name":name}
+                ]}))
+                .unwrap();
+            assert_eq!(step["action"], json!({"kind":"click","id":id}));
+            t.step(json!({"op":"acted"})).unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_clicks_never_silently_substitute_targets_or_approve_unknown_buttons() {
+        let click = json!({"op":"propose","reply":r#"{"action":"click","node":0}"#});
+        for (app, goal, name) in [
+            ("chrome.exe", "点击Connect", "Connect"),
+            ("chrome.exe", "点击支付", "支付"),
+            ("chrome.exe", "点击「Authorize GitHub」", "Authorize GitHub"),
+            ("chrome.exe", "点击「Download GitHub」", "Download GitHub"),
+            ("Demo.exe", "点击GitHub", "GitHub"),
+            ("chrome.exe", "看看页面", "GitHub"),
+            ("chrome.exe", "在 Edge 中点击 GitHub", "GitHub"),
+        ] {
+            let mut t = Task::new();
+            t.step(json!({"op":"start","goal":goal})).unwrap();
+            let mut result = t
+                .step(json!({"op":"seen","app":app,"fast":true,"nodes":[
+                    {"id":"b","role":"Button","name":name}
+                ]}))
+                .unwrap();
+            if result["kind"] == "plan" {
+                result = t.step(click.clone()).unwrap();
+            }
+            assert_eq!(result["kind"], "confirm", "{goal}");
+        }
+        let mut t = Task::new();
+        t.step(json!({"op":"start","goal":"点击 GitHub"})).unwrap();
+        let seen = json!({"op":"seen","app":"chrome.exe","fast":true,"nodes":[
+            {"id":"a","role":"Button","name":"GitHub"},
+            {"id":"b","role":"Hyperlink","name":"GITHUB"}
+        ]});
+        assert_eq!(t.step(seen).unwrap()["kind"], "plan");
+        assert_eq!(t.step(click.clone()).unwrap()["kind"], "confirm");
+        let mut t = Task::new();
+        t.step(json!({"op":"start","goal":"点击 GitHub"})).unwrap();
+        let other = json!({"op":"seen","app":"chrome.exe","fast":true,"nodes":[
+            {"id":"other","role":"Button","name":"首页"}
+        ]});
+        assert_eq!(t.step(other).unwrap()["kind"], "plan");
+        assert!(t.step(click).is_err());
+    }
+
+    #[test]
+    fn browser_search_only_fills_a_unique_matching_field_with_the_requested_query() {
+        let search = |name: &str, query: &str, duplicate: bool, writable: bool| {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":"在搜索框中搜索 Rust"}))
+                .unwrap();
+            let mut fields = vec![
+                json!({"id":"a","role":"Edit","name":name,"typeable":writable,"focused":true}),
+            ];
+            if duplicate {
+                fields.push(json!({"id":"b","role":"Edit","name":"Search"}));
+            }
+            task.step(json!({"op":"seen","app":"chrome.exe","nodes":fields}))
+                .unwrap();
+            let proposal = json!({"action":"type","node":0,"text":query});
+            task.step(json!({"op":"propose","reply":proposal.to_string()}))
+        };
+        for name in ["搜索框", "Search", "Search GitHub"] {
+            let result = search(name, "Rust", false, true).unwrap();
+            assert_eq!(
+                result["action"],
+                json!({"kind":"type","id":"a","text":"Rust"})
+            );
+        }
+        for name in ["地址栏", "Search or type URL", "消息", "提交", "Log out"] {
+            assert_eq!(
+                search(name, "Rust", false, true).unwrap()["kind"],
+                "confirm",
+                "{name}"
+            );
+        }
+        assert_eq!(
+            search("Search", "Rust", true, true).unwrap()["kind"],
+            "confirm"
+        );
+        assert_eq!(
+            search("搜索框", "Rus", false, true).unwrap()["kind"],
+            "confirm"
+        );
+        assert!(search("搜索框", "Rust", false, false).is_err());
+        assert!(search("密码", "Rust", false, true).is_err());
+    }
+
+    #[test]
+    fn quoted_search_can_be_filled_but_sending_still_requires_review() {
+        let goal = "搜索「天气」后发送";
+        let seen = |label: &str| {
+            json!({"op":"seen","app":"Example.exe","nodes":[
+                {"id":"q","role":"Edit","name":label,"focused":true,"typeable":true},
+                {"id":"send","role":"Button","name":"发送"}
+            ]})
+        };
+        for (name, text) in [("搜索", "天气"), ("消息", "天气"), ("搜索", "天")] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            task.step(seen(name)).unwrap();
+            let input = json!({"action":"type","node":0,"text":text});
+            let step = task
+                .step(json!({"op":"propose","reply":input.to_string()}))
+                .unwrap();
+            if name != "搜索" || text != "天气" {
+                assert_eq!(step["kind"], "confirm");
+                continue;
+            }
+            assert_eq!(step["kind"], "execute");
+            task.step(json!({"op":"acted"})).unwrap();
+            task.step(seen(name)).unwrap();
+            let send = json!({"action":"click","node":1});
+            let review = task
+                .step(json!({"op":"propose","reply":send.to_string()}))
+                .unwrap();
+            assert_eq!(review["kind"], "confirm");
+            assert!(review["prompt"].as_str().unwrap().contains("发送"));
+        }
+        assert_eq!(search_query("搜索“天气”然后发送。"), Some("天气"));
+        assert_eq!(search_query("搜索「天气」再发送"), Some("天气"));
+        for goal in [
+            "搜索「天气」后发送给我",
+            "搜索「天气”后发送",
+            "搜索天气后发送",
+        ] {
+            assert_ne!(search_query(goal), Some("天气"));
+        }
+    }
+
+    #[test]
+    fn destructive_navigation_labels_and_credentials_never_inherit_a_safe_role() {
+        for name in [
+            "Merge pull request",
+            "Fork",
+            "Log out",
+            "Sign up",
+            "合并请求",
+            "绑定账号",
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":format!("点击「{name}」")}))
+                .unwrap();
+            let step = task
+                .step(json!({"op":"seen","app":"chrome.exe","fast":true,"nodes":[
+                    {"id":"b","role":"ListItem","name":name}
+                ]}))
+                .unwrap();
+            assert_eq!(step["kind"], "confirm", "{name}");
+        }
+        for name in [
+            "Verification code",
+            "Passphrase",
+            "Recovery code",
+            "恢复密钥",
+        ] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":format!("点击「{name}」")}))
+                .unwrap();
+            assert!(task
+                .step(json!({"op":"seen","app":"chrome.exe","fast":true,"nodes":[
+                    {"id":"b","role":"Edit","name":name}
+                ]}))
+                .is_err());
+        }
     }
 
     #[test]

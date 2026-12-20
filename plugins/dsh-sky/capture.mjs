@@ -28,9 +28,71 @@ export function windowsLibraries(anchor) {
   return { koffi, systemDirectory: buffer.toString("utf16le", 0, 2 * count) };
 }
 
+// Windows CUA groups Chrome windows by their explicit Shell AppUserModelID.
+// Read only the chosen HWND. Do not infer an ID from its caption or profile path.
+function bindWindowIdentity(koffi, systemDirectory) {
+  const shell = koffi.load(path.join(systemDirectory, "shell32.dll"));
+  const ole = koffi.load(path.join(systemDirectory, "ole32.dll"));
+  const getStore = shell.func(
+    "int32_t __stdcall SHGetPropertyStoreForWindow(uintptr_t, const void *, _Out_ void **)",
+  );
+  const clear = ole.func("int32_t __stdcall PropVariantClear(_Inout_ void *)");
+  const initialize = ole.func(
+    "int32_t __stdcall CoInitializeEx(void *, uint32_t)",
+  );
+  const end = ole.func("void __stdcall CoUninitialize()");
+  const release = koffi.proto("__stdcall", null, "uint32_t", ["void *"]);
+  const getValue = koffi.proto("__stdcall", null, "int32_t", [
+    "void *",
+    "const void *",
+    koffi.out(koffi.pointer("void")),
+  ]);
+  // IID_IPropertyStore and PKEY_AppUserModel_ID (property 5), Win32 byte order.
+  const iid = Buffer.from("eb8e6d88f28c46448d02cdba1dbdcf99", "hex");
+  const key = Buffer.from("55284c9f799f394ba8d0e1d42de1d5f305000000", "hex");
+  return (hwnd) => {
+    const init = initialize(null, 2);
+    // RPC_E_CHANGED_MODE means this thread already has a different apartment.
+    if (init < 0 && init >>> 0 !== 0x80010106) throw Error(browserIdentity);
+    try {
+      const out = [null];
+      if (getStore(hwnd, iid, out) < 0 || !out[0]) throw Error(browserIdentity);
+      const store = out[0],
+        vtable = koffi.decode(store, "void *");
+      // IPropertyStore::GetValue is slot 5 and IUnknown::Release slot 2.
+      const method = (slot) => koffi.decode(vtable, slot * 8, "void *");
+      const value = Buffer.alloc(24); // Win64 PROPVARIANT
+      try {
+        if (koffi.call(method(5), getValue, store, key, value) !== 0)
+          throw Error(browserIdentity);
+        // Only a successful VT_EMPTY read permits path-based discovery.
+        // An unreadable or malformed property is not evidence of absence.
+        const type = value.readUInt16LE(0);
+        if (type === 0) return undefined;
+        if (type !== 31) throw Error(browserIdentity);
+        const id = koffi.decode(value, 8, "str16"); // VT_LPWSTR
+        if (typeof id !== "string") throw Error(browserIdentity);
+        return id;
+      } finally {
+        try {
+          if (clear(value) < 0) throw Error(browserIdentity);
+        } finally {
+          koffi.call(method(2), release, store);
+        }
+      }
+    } finally {
+      if (init >= 0) end();
+    }
+  };
+}
+
 function bind(anchor) {
   const { koffi, systemDirectory } = windowsLibraries(anchor);
   const win = {};
+  win.appUserModelId = (hwnd) => {
+    win.appUserModelId = bindWindowIdentity(koffi, systemDirectory);
+    return win.appUserModelId(hwnd);
+  };
   function library(name, declarations) {
     const lib = koffi.load(path.join(systemDirectory, name + ".dll"));
     for (const declaration of declarations) {
@@ -131,6 +193,8 @@ function bind(anchor) {
 }
 
 const changed = "目标窗口发生变化，请重新选择。";
+const browserIdentity =
+  "无法核实浏览器窗口的应用标识，请重新选择普通浏览器窗口。";
 const unavailable = "请切换到一个可共享的普通应用窗口后重试。";
 const failed = "无法获取此窗口的画面，请换一个窗口。";
 const locked = "桌面已锁定或不可用，请解锁后重试。";
@@ -290,6 +354,25 @@ function candidate(win, hwnd) {
     return;
   }
 }
+function bindBrowser(win, target) {
+  const chrome = /^chrome\.exe$/i.test(target.app);
+  if (!chrome && !/^msedge\.exe$/i.test(target.app)) return target;
+  const appUserModelId = win.appUserModelId(target.hwnd);
+  const valid = chrome
+    ? /^Chrome(?:[. _-][a-z0-9._ -]+)?$/i
+    : /^MSEdge(?:[. _-][a-z0-9._ -]+)?$/i;
+  if (
+    appUserModelId !== undefined &&
+    (!readable(appUserModelId, 128) ||
+      appUserModelId !== appUserModelId.trim() ||
+      !valid.test(appUserModelId))
+  )
+    throw Error(browserIdentity);
+  // Reading the Shell property can cross a process boundary. Confirm the
+  // original handle, owner, image, title and bounds again before binding.
+  if (!matches(target, candidate(win, target.hwnd))) throw Error(changed);
+  return { ...target, appUserModelId };
+}
 function locateWindow(win, selector) {
   if (!win.inputActive()) throw Error(locked);
   if (selector.kind === "manual") return selector;
@@ -314,13 +397,15 @@ function locateWindow(win, selector) {
     matches.push(item);
     if (matches.length > 1) break;
   }
+  const target =
+    matches.length === 1 ? bindBrowser(win, matches[0]) : undefined;
   if (!win.inputActive()) throw Error(locked);
   if (BigInt(win.GetForegroundWindow()) !== foreground) throw Error(changed);
-  if (matches.length === 1)
+  if (target)
     return {
       kind: "found",
-      target: matches[0],
-      foreground: matches[0].hwnd === foreground,
+      target,
+      foreground: target.hwnd === foreground,
     };
   return {
     kind: "manual",
@@ -333,7 +418,13 @@ function locateWindow(win, selector) {
 // bind a returning application to its original Win32 process and window.
 export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
   return {
-    current: () => physical(win, () => foreground(win, undefined, true)),
+    current: () =>
+      physical(win, () => {
+        const front = bindBrowser(win, foreground(win, undefined, true));
+        if (BigInt(win.GetForegroundWindow()) !== front.hwnd)
+          throw Error(changed);
+        return front;
+      }),
     locate: (goal, name) =>
       physical(win, () => locateWindow(win, windowSelector(goal, name))),
     inspect(target, point) {
@@ -360,12 +451,18 @@ export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
           if (!hit || BigInt(win.GetAncestor(hit, 2)) !== live.hwnd)
             throw Error("后台按钮被遮挡，已停止。");
         }
-        return live;
+        const bound = bindBrowser(win, live);
+        if (bound.appUserModelId !== target.appUserModelId)
+          throw Error(changed);
+        return bound;
       });
     },
     activate(target) {
       if (!win.inputActive()) throw Error(locked);
-      const current = physical(win, () => candidate(win, target.hwnd));
+      const current = physical(win, () => {
+        const live = candidate(win, target.hwnd);
+        return live && bindBrowser(win, live);
+      });
       if (!current || !matches(current, target)) throw Error(changed);
       if (BigInt(win.GetForegroundWindow()) === target.hwnd) return true;
       return !!win.SetForegroundWindow(target.hwnd);

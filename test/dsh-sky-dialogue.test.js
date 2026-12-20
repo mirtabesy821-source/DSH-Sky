@@ -123,3 +123,106 @@ test("stop during a held action clears all queued work", async (t) => {
   await Promise.all([first, second]);
   assert.ok(calls.every((c) => !c.sent));
 });
+
+test("a failed window read retires that action but accepts the next spoken correction", async (t) => {
+  const { calls, gate, speak } = fixture(t);
+  const first = speak("点击 GitHub");
+  await flush();
+  gate.reject(
+    Object.assign(Error("私有窗口标题"), {
+      code: "DSH_SKY_WINDOW_UNAVAILABLE",
+    }),
+  );
+  const answer = (await first).answer;
+  assert.match(answer, /窗口.*仍在听/);
+  assert.doesNotMatch(answer, /私有窗口标题/);
+  assert.ok(calls[0].signal.aborted);
+  assert.match((await speak("继续")).answer, /没有待继续/);
+  assert.equal(calls.length, 1);
+  assert.equal((await speak("改为点击下一页")).answer, "点击下一页");
+  assert.deepEqual(
+    calls.map((call) => !!call.sent),
+    [false, true],
+  );
+  assert.ok((await speak("停止")).ended);
+});
+
+test("only the latest queued turn reports the failure and no queued action or search survives", async (t) => {
+  const { calls, gate, speak } = fixture(t);
+  const first = speak("点击下一页");
+  await flush();
+  const middle = speak("然后向下滚动");
+  const last = speak("接着搜索旧目标");
+  gate.reject(Error("目标控件缺失或重名，已停止跨应用操作。"));
+  const replies = await Promise.all([first, middle, last]);
+  assert.deepEqual(replies.slice(0, 2), [
+    { superseded: true },
+    { superseded: true },
+  ]);
+  assert.match(replies[2].answer, /目标.*取消.*仍在听/);
+  assert.match((await speak("换成其他目标")).answer, /完整操作/);
+  assert.equal(calls.length, 1);
+  assert.equal((await speak("点击搜索")).answer, "点击搜索");
+  assert.equal(calls.length, 2);
+});
+
+test("ambiguous and missing targets report a safe hint without replay", async (t) => {
+  for (const [code, hint] of [
+    ["DSH_SKY_TARGET_AMBIGUOUS", /找到多个同名控件，请说明位置.*仍在听/],
+    ["DSH_SKY_TARGET_MISSING", /没有找到指定控件，请换个名称.*仍在听/],
+  ]) {
+    const { calls, gate, speak } = fixture(t);
+    const action = speak("点击 GitHub");
+    await flush();
+    gate.reject(Object.assign(Error("private data"), { code }));
+    const { answer } = await action;
+    assert.match(answer, hint);
+    assert.doesNotMatch(answer, /private data/);
+    assert.equal((await speak("点击搜索")).answer, "点击搜索");
+    assert.equal(calls.length, 2);
+  }
+});
+
+test("ordinary control and launch failures end only their task", async (t) => {
+  for (const [goal, message, hint] of [
+    [
+      "打开 Chrome",
+      "Windows 未能打开Google Chrome，请检查应用安装状态。",
+      /打开.*仍在听/,
+    ],
+    ["点击下一页", "此窗口没有可安全使用的辅助功能控件。", /控件.*仍在听/],
+    ["在微信里搜索张三", "无法确定目标应用，已停止。", /应用.*仍在听/],
+    ["点击下一页", "窗口尺寸不支持，请调整后重试。", /窗口.*仍在听/],
+    ["输入「rust」", "搜索框已有内容，未覆盖。", /未覆盖.*仍在听/],
+  ]) {
+    const { gate, speak } = fixture(t);
+    const reply = speak(goal);
+    await flush();
+    gate.reject(Error(message));
+    assert.match((await reply).answer, hint);
+    assert.equal((await speak("点击首页")).answer, "点击首页");
+  }
+});
+
+test("cancellation, takeover, identity, permissions and unknown faults are never treated as a missed target", async (t) => {
+  for (const [goal, error] of [
+    ["点击下一页", new DOMException("已取消", "AbortError")],
+    ["点击下一页", Error("检测到新的键鼠输入，任务已停止。")],
+    ["点击下一页", Error("窗口或控件已变化，本次操作已停止。")],
+    ["点击下一页", Error("未能安全读取所选应用的窗口，请重新选择。")],
+    ["点击下一页", Error("无法核实窗口操作，请人工检查，未重试。")],
+    ["打开 Chrome", Error("Harness 已拒绝此应用的访问，未执行操作。")],
+    [
+      "打开 Chrome",
+      Error("无法唯一确认Google Chrome的安装位置和发布者，未启动。"),
+    ],
+    ["点击下一页", Error("无法确定目标应用，已停止。private diagnostic")],
+    ["什么是浏览器？", Error("无法确定目标应用，已停止。")],
+  ]) {
+    const { gate, speak } = fixture(t);
+    const action = speak(goal);
+    await flush();
+    gate.reject(error);
+    await assert.rejects(action);
+  }
+});

@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 import { createVoiceConsent, voiceIdentity } from "./voice-consent.mjs";
+import { createAppGrants } from "./app-grants.mjs";
 import { createVision } from "./vision.mjs";
 import { runControl, createVoiceGrants } from "./control.mjs";
 import { createDialogue } from "./dialogue.mjs";
@@ -85,7 +86,15 @@ function diagnostic(error) {
       : "未完成操作，请检查 Harness 服务和默认模型。";
 }
 
-export function createWake(worker, engine, vision, control, prepare, consent) {
+export function createWake(
+  worker,
+  engine,
+  vision,
+  control,
+  prepare,
+  consent,
+  appGrants,
+) {
   let state = worker ? "starting" : "unsupported",
     closed = false,
     desk,
@@ -243,6 +252,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
       offerVisual = false,
       appGrant = false,
       voiceGrant = false,
+      rememberApp = false,
       avoidY,
       onboarding = false,
     } = {},
@@ -255,7 +265,8 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
     )
       return Promise.resolve(false);
     return new Promise((resolve) => {
-      const approvalId = task.mode === "unified" ? randomUUID() : undefined;
+      const approvalId =
+        task.mode === "unified" || rememberApp ? randomUUID() : undefined;
       // Only a click in the worker can complete a confirmation. The web route
       // never accepts an approval, a program path or a click coordinate.
       const timer = setTimeout(
@@ -277,6 +288,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
         ...(approvalId ? { approvalId } : {}),
         ...(onboarding ? { onboarding: true } : {}),
         ...(approvalId && appGrant && voiceGrant ? { voiceGrant: true } : {}),
+        ...(appGrant && rememberApp ? { rememberApp: true } : {}),
         ...(offerVisual ? { offerVisual: true } : {}),
         ...(appGrant ? { appGrant: true } : {}),
         ...(Number.isSafeInteger(avoidY) ? { avoidY } : {}),
@@ -323,7 +335,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
         screen,
         readOnly: realtime,
         signal,
-        confirm: (prompt) => confirm(task, prompt),
+        confirm: (prompt, options) => confirm(task, prompt, options),
         onText: (delta) => {
           if (task !== job || task.busy !== op || signal.aborted) return;
           preview += delta;
@@ -691,7 +703,17 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
         return reply(403);
       if (closed) return reply(503);
       if (req.method === "GET") {
-        const snapshot = () => ({ ...event, consent: saved });
+        function snapshot(value = event) {
+          const data = { ...value, consent: saved };
+          if (appGrants) {
+            try {
+              data.apps = appGrants.list();
+            } catch {
+              data.apps = null;
+            }
+          }
+          return data;
+        }
         const since = req.headers["x-dsh-sky-since"] ?? "";
         if (typeof since !== "string" || since.length > 40) return reply(400);
         // A freshly connected renderer can never replay a microphone start.
@@ -700,7 +722,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
             200,
             since
               ? snapshot()
-              : { cursor: event.cursor, action: "none", consent: saved },
+              : snapshot({ cursor: event.cursor, action: "none" }),
           );
         if (polls.size >= 3) return reply(429);
         renew();
@@ -719,6 +741,32 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
       }
       if (req.method !== "POST") return reply(405);
       const method = req.headers["x-dsh-sky-method"];
+      if (method === "revokeApp" && appGrants) {
+        try {
+          const data = await readRequest(req, 128);
+          if (
+            Object.keys(data).length !== 1 ||
+            typeof data.id !== "string" ||
+            !/^[a-f0-9]{64}$/.test(data.id)
+          )
+            return reply(400);
+          if (
+            closed ||
+            peer.signal.aborted ||
+            !appGrants.list().some((a) => a.id === data.id)
+          )
+            return reply(409);
+          try {
+            appGrants.revoke(data.id);
+          } finally {
+            if (desk) close();
+            else notify("none");
+          }
+          return reply(200, { apps: appGrants.list() });
+        } catch (error) {
+          return reply(422, { message: diagnostic(error) });
+        }
+      }
       if (method === "revoke") {
         try {
           forgetVoice();
@@ -993,7 +1041,9 @@ export function installWake(ctx) {
         workerData: { anchor: process.argv[1] },
         env: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
       });
+      const appGrants = createAppGrants(scope);
       const engine = createEngine(scope, {
+        appGrants,
         resolveModel,
         parseLaunch,
         launch,
@@ -1011,9 +1061,10 @@ export function installWake(ctx) {
         worker,
         engine,
         vision,
-        (options) => runControl(scope, options),
+        (options) => runControl(scope, { ...options, appGrants }),
         prepareCuaMcp,
         createVoiceConsent(scope),
+        appGrants,
       );
       const unregister = [];
       function dispose() {

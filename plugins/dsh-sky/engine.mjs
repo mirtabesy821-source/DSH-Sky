@@ -12,7 +12,7 @@ export function clickIndex(text) {
 }
 export function createEngine(
   scope,
-  { parseLaunch, launch, resolveModel, infer },
+  { parseLaunch, launch, resolveModel, infer, appGrants },
 ) {
   let history = [],
     route,
@@ -60,6 +60,15 @@ export function createEngine(
       const intent = parseLaunch(text);
       if (intent) {
         if (screen) return "请先结束窗口共享，再打开其他应用。";
+        if (appGrants)
+          return launch(scope, intent, signal, undefined, {
+            appGrants,
+            confirm: async (prompt, options) => {
+              const approved = await confirm(prompt, options);
+              check();
+              return approved;
+            },
+          });
         const ok = await confirm(
           "仅打开" + intent.label + "，不输入内容。允许本次操作吗？",
         );

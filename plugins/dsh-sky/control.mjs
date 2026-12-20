@@ -14,6 +14,7 @@ const blocked =
 function sameWindow(a, b) {
   return [
     "app",
+    "appUserModelId",
     "hwnd",
     "pid",
     "tid",
@@ -62,26 +63,35 @@ function validGoal(text) {
 const visualGoal =
   /如果|假如|否则|若|根据|取决于|判断|是否|颜色|色的|图标|截图|屏幕|画面|图表|图形|坐标|位置|形状|视觉|看图|\b(?:if|unless|visual|screen|screenshot|icon|color|chart)\b/i;
 function singleTarget(text) {
+  // Keep explicit step prefixes in sync with Rust browser_step. A named
+  // browser control is re-read through MCP immediately before dispatch.
   const goal = text
     .trim()
+    .replace(/^(?:在\s*)?(?:当前窗口|本窗口|这个窗口)\s*[,，：:]\s*/, "")
     .replace(/^(?:请\s*)?(?:帮我\s*)?先?/, "")
+    .replace(
+      /^(?:完成|执行)(?:一个|以下|这个)(?:步骤|操作|任务)\s*[:：]\s*/,
+      "",
+    )
     .replace(/。$/, "");
   if (/^(下一页|上一页|返回|前进|刷新)$/.test(goal)) return goal;
   const click =
-    /^(?:在?(?:当前窗口|本窗口|这个窗口)[中里内]?\s*)?(?:点击|单击)\s*(?:「([^「」]{1,64})」|“([^“”]{1,64})”|([\p{L}\p{N}]{1,64}))$/u.exec(
+    /^(?:(?:在\s*)?(?:当前窗口|本窗口|这个窗口|谷歌浏览器|浏览器|(?:google\s*)?chrome|edge)\s*[中里内]?\s*)?(?:点击|单击)\s*(?:「([^「」]{1,64})」|“([^“”]{1,64})”|([\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}))$/iu.exec(
       goal,
     );
   return click?.[1] ?? click?.[2] ?? click?.[3];
 }
-function uniqueTarget(nodes, name) {
-  const matches = nodes.filter((n) => n.name === name);
-  return (
-    matches.length === 1 &&
-    /^(Button|TabItem|ListItem|TreeItem|Edit|ComboBox|MenuItem|Hyperlink)$/.test(
-      matches[0].role,
-    )
-  );
+function targetCount(nodes, name) {
+  const key = name.normalize("NFKC").trim().toLowerCase();
+  return nodes.filter(
+    (n) =>
+      n.name?.normalize("NFKC").trim().toLowerCase() === key &&
+      /^(Button|SplitButton|Hyperlink|Edit|MenuItem|TabItem|ComboBox|RadioButton|CheckBox|ListItem|TreeItem|Slider|ScrollBar|Spinner|DataItem)$/i.test(
+        n.role,
+      ),
+  ).length;
 }
+const chromium = /^(?:chrome|msedge)\.exe$/i;
 const office = /^(?:WINWORD|EXCEL|POWERPNT)\.EXE$/i;
 const tabName =
   /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
@@ -229,6 +239,7 @@ export async function runControl(
     caption,
     onTiming,
     prepared,
+    appGrants,
     voiceGrants,
     beforeAction,
     isHeld,
@@ -269,7 +280,8 @@ export async function runControl(
     reviewing = false;
   const apps = [];
   const needsImage = visualGoal.test(text);
-  const single = !needsImage && singleTarget(text);
+  let single = !needsImage && singleTarget(text);
+  const namedClick = !!single;
   let stepStart = 0,
     approvalMs = 0,
     modelMs = 0,
@@ -347,6 +359,8 @@ export async function runControl(
     pinned();
     await checkTarget(scope, current.target.app);
     pinned();
+    if (current.identity && !appGrants.allows(current.identity))
+      throw Error("应用授权已撤销或程序已更改。");
     if (foregroundGuard) {
       await checkTarget(scope, foregroundGuard.app);
       pinned();
@@ -443,7 +457,15 @@ export async function runControl(
       return false;
     const label = current.target.app;
     if (label.length > 32) return false;
-    const session = voice && completeTarget(current.target);
+    const identity = appGrants?.identify(current.target.path);
+    if (identity && appGrants.allows(identity)) {
+      current.identity = identity;
+      await verify({ armTarget: !!(current.ribbonGrant && foregroundGuard) });
+      current.granted = true;
+      current.remembered = true;
+      return true;
+    }
+    const session = !appGrants && voice && completeTarget(current.target);
     const saved = session && windows.get(label);
     const nav = saved && !needsImage && voiceNavigation(text, label, ordered);
     if (
@@ -461,16 +483,19 @@ export async function runControl(
     }
     const who = appName === label ? label : appName + " / " + label;
     const offerVisual = model.vision === true && !foregroundGuard;
-    const suffix = session
-      ? "允许本条任务。仅控件可在本次语音会话复用此窗口的普通导航，可用原生 UIA、后台导航或置前并核对通知头。任务和控件名可发给 DeepSeek，可能计费。" +
-        (offerVisual ? "画面仅限本条，截图可能上传和缓存。" : "")
-      : (foregroundGuard
-          ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
-          : ordered
-            ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
-            : "仅本任务允许按需启动、连续操作。") +
-        "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
-        (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
+    const suffix = identity
+      ? "记住此应用所有窗口的启动、读取控件、导航和搜索权限，设置中可撤销。任务和控件名可发给 DeepSeek 并计费。敏感操作另行确认。" +
+        (offerVisual ? "画面仅本次，可上传和缓存。" : "")
+      : session
+        ? "允许本条任务。仅控件可在本次语音会话复用此窗口的普通导航，可用原生 UIA、后台导航或置前并核对通知头。任务和控件名可发给 DeepSeek，可能计费。" +
+          (offerVisual ? "画面仅限本条，截图可能上传和缓存。" : "")
+        : (foregroundGuard
+            ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
+            : ordered
+              ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
+              : "仅本任务允许按需启动、连续操作。") +
+          "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
+          (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
     const header = "授权「" + who + "」";
     const room = 165 - header.length - suffix.length - 7;
     if (room < 14) return false;
@@ -486,9 +511,21 @@ export async function runControl(
         compact(text, room - title.length) +
         "？" +
         suffix,
-      { appGrant: true, offerVisual, ...(session ? { voiceGrant: true } : {}) },
+      {
+        appGrant: true,
+        offerVisual,
+        ...(identity
+          ? { rememberApp: true }
+          : session
+            ? { voiceGrant: true }
+            : {}),
+      },
     );
     if (!accepted) return false;
+    if (identity) {
+      appGrants.remember(identity);
+      current.identity = identity;
+    }
     current.granted = true;
     current.visualGrant = accepted === "visual";
     if (session) {
@@ -723,7 +760,7 @@ export async function runControl(
       !needsImage &&
       office.test(current.target.app) &&
       ribbonSequence(text, ordered);
-    const controlsFirst = !needsImage && (ordered || ribbon || single);
+    const controlsFirst = !needsImage && (ordered || ribbon || namedClick);
     const read = async (visual) => {
       caption(
         visual
@@ -732,6 +769,7 @@ export async function runControl(
       );
       const screen = await current.view.observe(signal, title, {
         visual,
+        ...(single ? { preferredName: single } : {}),
         allowEmpty:
           !visual &&
           (current.visualGrant || (!current.granted && model.vision === true)),
@@ -765,12 +803,40 @@ export async function runControl(
     // A receipt only says that a click was dispatched. A later observation
     // of the same window can contradict it. Never replay such a click.
     if (ribbon) verifyTab(screen, title);
+    const matches = single ? targetCount(screen.nodes, single) : undefined;
+    // A literal browser click must not turn into an unrelated choice or
+    // an unsolicited request for a screenshot on an already granted app.
+    if (single && chromium.test(current.target.app) && /点击|单击/.test(text)) {
+      if (matches > 1)
+        throw Object.assign(Error("存在多个同名控件，请说出更具体的目标。"), {
+          code: "DSH_SKY_TARGET_AMBIGUOUS",
+        });
+      if (!matches && !current.visualGrant)
+        throw Object.assign(Error("没有找到指定的控件，请换个名称。"), {
+          code: "DSH_SKY_TARGET_MISSING",
+        });
+    }
+    if (
+      current.remembered &&
+      !current.visualGrant &&
+      !foregroundGuard &&
+      model.vision === true &&
+      (needsImage || !screen.nodes.length || (single && matches !== 1))
+    ) {
+      if (
+        !(await review(
+          "仅本次将「" +
+            compact(current.target.app, 32) +
+            "」的窗口画面发给 DeepSeek 辅助定位？可能缓存和计费。",
+        ))
+      )
+        throw Error("已取消本次画面访问。");
+      current.visualGrant = true;
+    }
     if (
       !current.visual &&
       current.visualGrant &&
-      (!controlsFirst ||
-        !screen.nodes.length ||
-        (single && !uniqueTarget(screen.nodes, single)))
+      (!controlsFirst || !screen.nodes.length || (single && matches !== 1))
     ) {
       current.visual = true;
       screen = await read(true);
@@ -928,10 +994,21 @@ export async function runControl(
                 ? {
                     nativeAction(control) {
                       if (control.id !== id) throw Error(changed);
+                      const search = next.action.kind === "type";
+                      if (
+                        search &&
+                        (foregroundGuard ||
+                          !chromium.test(current.target.app) ||
+                          control.role !== "Edit" ||
+                          typeof next.action.text !== "string" ||
+                          !next.action.text)
+                      )
+                        throw Error(changed);
                       return dispatchNative({
                         op: "nativeAction",
                         control,
                         id,
+                        ...(search ? { text: next.action.text } : {}),
                       });
                     },
                   }
@@ -970,7 +1047,14 @@ export async function runControl(
           // An action can change the document title. The next observation
           // must still come from the same native and MCP window.
           current.observedTitle = undefined;
-          const settle = next.action.kind === "type" ? 65 : 100;
+          // Browser navigation replaces the source page, including the
+          // requested link. Don't try to locate it again on the destination.
+          single = undefined;
+          const settle = chromium.test(current.target.app)
+            ? 300
+            : next.action.kind === "type"
+              ? 65
+              : 100;
           next = await request({ op: "acted" });
           // Changing applications already includes a foreground-settle wait.
           // Stay guarded through both the outgoing and incoming window checks.

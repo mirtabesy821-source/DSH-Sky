@@ -3,7 +3,7 @@
 use crate::task::Reply;
 use serde_json::{json, Value};
 use windows::{
-    core::PWSTR,
+    core::{BSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT},
         System::{
@@ -27,7 +27,7 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
             WindowsAndMessaging::{
-                GetAncestor, GetClassNameW, GetWindowRect, GetWindowTextW,
+                GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
             },
         },
@@ -38,6 +38,7 @@ const WINDOW: &str = "原生窗口绑定变化，已停止。";
 const ELEMENT: &str = "原生控件身份或可用状态变化，已停止。";
 const POSITION: &str = "原生控件位置变化或被遮挡，已停止。";
 const PATTERN: &str = "无法确认原生控件操作能力，已停止。";
+const OCCUPIED: &str = "搜索框已有内容，未覆盖。";
 pub(super) const DISPATCH: &str = "原生操作结果不明，请核对窗口，未重试。";
 type Checked<T> = Result<T, &'static str>;
 
@@ -259,7 +260,11 @@ impl Probe {
             Ok(Self { owner, ui, cache })
         }
     }
-    fn resolve(&self, node: &Value, button: bool) -> Checked<(IUIAutomationElement, POINT)> {
+    fn resolve(
+        &self,
+        node: &Value,
+        kind: UIA_CONTROLTYPE_ID,
+    ) -> Checked<(IUIAutomationElement, POINT)> {
         let r = &node["rect"];
         let area = rect([&r[0], &r[1], &r[2], &r[3]])?;
         let pt = center(self.owner.area, area)?;
@@ -269,11 +274,6 @@ impl Probe {
                 .ui
                 .ElementFromPointBuildCache(pt, &self.cache)
                 .map_err(|_| ELEMENT)?;
-            let kind = if button {
-                UIA_ButtonControlTypeId
-            } else {
-                UIA_TabItemControlTypeId
-            };
             if el.CachedProcessId().map_err(|_| ELEMENT)? as u32 != self.owner.pid
                 || el.CachedControlType().map_err(|_| ELEMENT)? != kind
                 || !el.CachedIsEnabled().map_err(|_| ELEMENT)?.as_bool()
@@ -292,10 +292,32 @@ impl Probe {
             Ok((el, pt))
         }
     }
+    fn search_field(&self, t: &Value, node: &Value) -> Checked<(IUIAutomationValuePattern, bool)> {
+        self.owner.check(t)?;
+        let (el, pt) = self.resolve(node, UIA_EditControlTypeId)?;
+        unsafe {
+            if GetForegroundWindow() != self.owner.hwnd
+                || !el.CurrentHasKeyboardFocus().map_err(|_| ELEMENT)?.as_bool()
+            {
+                return Err(ELEMENT);
+            }
+            let pattern: IUIAutomationValuePattern = el
+                .GetCurrentPatternAs(UIA_ValuePatternId)
+                .map_err(|_| PATTERN)?;
+            if pattern.CurrentIsReadOnly().map_err(|_| PATTERN)?.as_bool() {
+                return Err(PATTERN);
+            }
+            self.owner.hit(pt)?;
+            // Discard the transient BSTR immediately. The bridge only receives
+            // a fixed refusal and never sees the existing field value.
+            let empty = pattern.CurrentValue().map_err(|_| PATTERN)?.is_empty();
+            Ok((pattern, empty))
+        }
+    }
     fn read(&self, t: &Value, tabs: &[Value]) -> Reply {
         let (mut selected, mut focused) = ("", "");
         for tab in tabs {
-            let (el, _) = self.resolve(tab, false)?;
+            let (el, _) = self.resolve(tab, UIA_TabItemControlTypeId)?;
             let name = tab["name"].as_str().ok_or(ELEMENT)?;
             unsafe {
                 let pat: IUIAutomationSelectionItemPattern = el
@@ -345,6 +367,24 @@ pub fn focus(t: &Value, begin: impl FnOnce() -> Checked<()>) -> Checked<(u32, u3
     }
 }
 
+// Resolve again for the final check and only use the second pattern. The
+// monitor makes its last takeover and deadline check after both UIA reads.
+fn write_search<T>(
+    mut resolve: impl FnMut() -> Checked<(T, bool)>,
+    permit: &mut dyn FnMut() -> Checked<()>,
+    send: impl FnOnce(T) -> Checked<()>,
+) -> Checked<()> {
+    if !resolve()?.1 {
+        return Err(OCCUPIED);
+    }
+    let (field, empty) = resolve()?;
+    if !empty {
+        return Err(OCCUPIED);
+    }
+    permit()?;
+    send(field)
+}
+
 pub fn perform(req: &Value, permit: &mut dyn FnMut() -> Checked<()>) -> Reply {
     let _worker = Apartment::enter()?;
     let t = &req["target"];
@@ -366,12 +406,28 @@ pub fn perform(req: &Value, permit: &mut dyn FnMut() -> Checked<()>) -> Reply {
             match req["control"]["role"].as_str() {
                 Some("Button") => true,
                 Some("TabItem") => false,
+                Some("Edit") => {
+                    let text = BSTR::from(req["text"].as_str().ok_or(ELEMENT)?);
+                    write_search(
+                        || probe.search_field(t, &req["control"]),
+                        permit,
+                        |field| unsafe { field.SetValue(&text).map_err(|_| DISPATCH) },
+                    )?;
+                    return Ok(json!({"kind":"selected","dispatched":true}));
+                }
                 _ => return Err(PATTERN),
             },
         ),
         _ => return Err(ELEMENT),
     };
-    let (el, pt) = probe.resolve(node, button)?;
+    let (el, pt) = probe.resolve(
+        node,
+        if button {
+            UIA_ButtonControlTypeId
+        } else {
+            UIA_TabItemControlTypeId
+        },
+    )?;
     // Only the monitor can issue this one-use grant after checking foreground,
     // user activity, deadline and pipe liveness while the provider was busy.
     let mut release = || {
@@ -400,6 +456,72 @@ pub fn perform(req: &Value, permit: &mut dyn FnMut() -> Checked<()>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_requires_two_empty_reads_and_one_live_permit_without_replay() {
+        for (first, second, granted, result) in [
+            (true, true, true, Ok(())),
+            (false, true, true, Err(OCCUPIED)),
+            (true, false, true, Err(OCCUPIED)),
+            (true, true, false, Err(WINDOW)),
+        ] {
+            let (mut reads, mut grants, mut writes) = (0, 0, 0);
+            let actual = write_search(
+                || {
+                    reads += 1;
+                    Ok((reads, if reads == 1 { first } else { second }))
+                },
+                &mut || {
+                    grants += 1;
+                    if granted {
+                        Ok(())
+                    } else {
+                        Err(WINDOW)
+                    }
+                },
+                |field| {
+                    assert_eq!(field, 2);
+                    writes += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(actual, result);
+            assert_eq!(reads, if first { 2 } else { 1 });
+            assert_eq!(grants, i32::from(first && second));
+            assert_eq!(writes, i32::from(result.is_ok()));
+        }
+    }
+    #[test]
+    fn search_stops_when_rebinding_or_dispatch_is_uncertain() {
+        let mut reads = 0;
+        assert_eq!(
+            write_search(
+                || {
+                    reads += 1;
+                    if reads == 1 {
+                        Ok(((), true))
+                    } else {
+                        Err(ELEMENT)
+                    }
+                },
+                &mut || panic!("no permit"),
+                |_| panic!("no write")
+            ),
+            Err(ELEMENT)
+        );
+        let mut writes = 0;
+        assert_eq!(
+            write_search(
+                || Ok(((), true)),
+                &mut || Ok(()),
+                |_| {
+                    writes += 1;
+                    Err(DISPATCH)
+                }
+            ),
+            Err(DISPATCH)
+        );
+        assert_eq!(writes, 1);
+    }
     #[test]
     fn physical_rectangles_are_checked_even_on_negative_monitors() {
         let box_at = |r: Value| rect([&r[0], &r[1], &r[2], &r[3]]);

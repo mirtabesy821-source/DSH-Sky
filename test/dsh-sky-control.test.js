@@ -403,6 +403,204 @@ function harness(t) {
   f.run = () => runControl(scope, f.options, f.deps);
   return f;
 }
+test(
+  "app grants survive voice restarts and title changes but never approve a sensitive click",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    const appGrants = {
+      approved: null,
+      identify: (path) => ({ path }),
+      allows: (identity) => identity.path === appGrants.approved,
+      remember: (identity) => {
+        appGrants.approved = identity.path;
+      },
+    };
+    f.options.appGrants = appGrants;
+    await f.run();
+    assert.equal(f.reviews.length, 1);
+    assert.match(f.reviews[0], /记住/);
+    f.options.voiceGrants.clear();
+    f.options.voiceGrants = createVoiceGrants();
+    f.selected = { ...f.selected, title: "Another page", hwnd: 888n };
+    await f.run();
+    f.options.text = "输入「天气」";
+    await f.run();
+    assert.equal(f.reviews.length, 1);
+    f.options.text = "点击发送";
+    await f.run();
+    assert.equal(f.reviews.length, 2);
+    assert.match(f.reviews[1], /发送/);
+    f.options.text = "点击搜索";
+    appGrants.approved = null;
+    f.allow = false;
+    await assert.rejects(f.run(), /拒绝/);
+    assert.equal(f.reviews.length, 3);
+  },
+);
+
+test(
+  "Chrome waits for navigation and never requests the departed page as an image",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    f.selected = {
+      ...f.selected,
+      app: "chrome.exe",
+      path: "C:\\Apps\\chrome.exe",
+    };
+    f.options.text = "在 Chrome 中点击 github。";
+    f.options.appGrants = {
+      identify: (path) => ({ path }),
+      allows: () => true,
+    };
+    f.vision = true;
+    const waits = [],
+      wanted = [];
+    f.deps.delay = async (ms) => {
+      waits.push(ms);
+    };
+    const open = f.deps.window;
+    f.deps.window = (client, target) => {
+      const window = open(client, target);
+      return {
+        ...window,
+        async observe(...args) {
+          const result = await window.observe(...args);
+          wanted.push(args[2].preferredName);
+          if (!f.execute.length)
+            result.nodes.push({
+              id: "site",
+              name: "GitHub",
+              role: "Hyperlink",
+            });
+          return result;
+        },
+      };
+    };
+    await f.run();
+    assert.deepEqual(wanted, ["github", undefined]);
+    assert.deepEqual(waits, [300]);
+    assert.deepEqual(f.reviews, []);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.execute[0].id, "site");
+  },
+);
+test(
+  "a named Chrome step with a task prefix rechecks the requested control in MCP",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    f.selected = {
+      ...f.selected,
+      app: "chrome.exe",
+      path: "C:\\Apps\\chrome.exe",
+    };
+    f.options.text = "在当前窗口，请执行以下操作：点击「返回列表」。";
+    f.options.appGrants = {
+      identify: (path) => ({ path }),
+      allows: () => true,
+    };
+    f.outputs.push({ action: "click", node: 2 }, done);
+    const open = f.deps.window;
+    const wanted = [];
+    f.deps.window = (client, target) => {
+      const view = open(client, target);
+      return {
+        ...view,
+        async observe(...args) {
+          const result = await view.observe(...args);
+          wanted.push(args[2].preferredName);
+          if (!f.execute.length)
+            result.nodes.push({ id: "back", name: "返回列表", role: "Button" });
+          return result;
+        },
+      };
+    };
+    await f.run();
+    assert.deepEqual(wanted, ["返回列表", undefined]);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.execute[0].id, "back");
+    assert.deepEqual(f.reviews, []);
+  },
+);
+test(
+  "missing or duplicate Chrome links stop only this command before image access or dispatch",
+  windows,
+  async (t) => {
+    for (const duplicate of [false, true]) {
+      const f = voiceWindow(t);
+      f.selected = {
+        ...f.selected,
+        app: "chrome.exe",
+        path: "C:\\Apps\\chrome.exe",
+      };
+      f.options.text = "点击 GitHub";
+      f.options.appGrants = {
+        identify: (path) => ({ path }),
+        allows: () => true,
+      };
+      f.vision = true;
+      const open = f.deps.window;
+      f.deps.window = (client, target) => {
+        const window = open(client, target);
+        return {
+          ...window,
+          async observe(...args) {
+            const result = await window.observe(...args);
+            if (duplicate)
+              result.nodes.push(
+                { id: "a", name: "GitHub", role: "Hyperlink" },
+                { id: "b", name: "GITHUB", role: "Button" },
+              );
+            return result;
+          },
+        };
+      };
+      await assert.rejects(f.run(), {
+        code: duplicate ? "DSH_SKY_TARGET_AMBIGUOUS" : "DSH_SKY_TARGET_MISSING",
+      });
+      assert.deepEqual(f.reviews, []);
+      assert.equal(f.captures, undefined);
+      assert.deepEqual(f.execute, []);
+      assert.equal(f.submissions, undefined);
+    }
+  },
+);
+test(
+  "saved access never grants pixels and a revoked executable cannot dispatch",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    let active = true;
+    f.options.appGrants = {
+      identify: (path) => ({ path }),
+      allows: () => active,
+    };
+    f.vision = true;
+    f.options.text = "读取窗口的图标颜色";
+    f.allow = false;
+    await assert.rejects(f.run(), /取消本次画面/);
+    assert.equal(f.reviews.length, 1);
+    assert.match(f.reviews[0], /仅本次.*画面/);
+    assert.equal(f.captures, undefined);
+    f.options.text = "点击搜索";
+    const open = f.deps.window;
+    f.deps.window = (client, target) => {
+      const window = open(client, target);
+      return {
+        ...window,
+        async observe(...args) {
+          const result = await window.observe(...args);
+          active = false;
+          return result;
+        },
+      };
+    };
+    await assert.rejects(f.run(), /授权已撤销/);
+    assert.deepEqual(f.execute, []);
+  },
+);
 function voiceWindow(t) {
   const f = harness(t);
   f.selected = { ...example, dpi: 96, klass: "ExampleWindow" };
@@ -1156,6 +1354,75 @@ test(
 const click = { action: "click", node: 1 },
   type = { action: "type", node: 0, text: "天气" },
   done = { action: "done", message: "请核对结果" };
+test(
+  "Chrome sends only a verified search control and the requested text to one native write",
+  windows,
+  async (t) => {
+    for (const revoke of [true, false]) {
+      const f = voiceWindow(t);
+      f.selected = {
+        ...f.selected,
+        app: "chrome.exe",
+        path: "C:\\Apps\\chrome.exe",
+      };
+      f.options.text = "输入「rust」";
+      let active = true;
+      f.options.appGrants = {
+        identify: (path) => ({ path }),
+        allows: () => active,
+      };
+      const writes = [];
+      const backend = f.deps.backend,
+        open = f.deps.window;
+      f.deps.backend = (opts) => {
+        const rust = backend(opts);
+        return {
+          ...rust,
+          async request(data) {
+            if (data.op !== "nativeAction") return rust.request(data);
+            writes.push(data);
+            return { kind: "selected", dispatched: true };
+          },
+        };
+      };
+      const search = {
+        id: "q",
+        name: "搜索",
+        role: "Edit",
+        rect: [41, 55, 20, 20],
+      };
+      f.deps.window = (client, target) => {
+        const view = open(client, target);
+        return {
+          ...view,
+          async observe(...args) {
+            const result = await view.observe(...args);
+            result.nodes[0].rect = search.rect;
+            return result;
+          },
+          nativeCenter: () => ({ x: 51, y: 65 }),
+          async act(a, signal, opts) {
+            assert.equal(a.kind, "type");
+            assert.equal(opts.invokeOnly, false);
+            await client.beforeRun();
+            active = !revoke;
+            return opts.nativeAction(search);
+          },
+        };
+      };
+      if (revoke) await assert.rejects(f.run(), /授权已撤销/);
+      else {
+        await f.run();
+        assert.deepEqual(writes[0].control, search);
+        assert.equal(writes[0].target.path, f.selected.path);
+        assert.equal(writes[0].text, "rust");
+      }
+      assert.equal(writes.length, revoke ? 0 : 1);
+      assert.deepEqual(f.execute, []);
+      assert.deepEqual(f.reviews, []);
+    }
+  },
+);
 test(
   "a non-Office model click rechecks the grant after MCP and requires its normal review",
   windows,

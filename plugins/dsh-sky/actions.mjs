@@ -397,9 +397,9 @@ async function selectFile(host, entry, signal) {
     return path;
 }
 
-// The caller owns the one-shot local consent dialog. A submitted JSON object
-// cannot substitute for the frozen intent produced in this host process.
-export async function launch(scope, intent, signal, host) {
+// The desktop checks the installed program before offering to remember it.
+// A submitted JSON object cannot substitute for a local launch intent.
+export async function launch(scope, intent, signal, host, access) {
   if (!pending.delete(intent)) throw Error("请重新输入并确认打开应用的指令。");
   signal.throwIfAborted();
   const entry = catalog.find((app) => app.id === intent.id);
@@ -417,8 +417,24 @@ export async function launch(scope, intent, signal, host) {
   signal.throwIfAborted();
   if (!file)
     throw Error("无法唯一确认" + entry.label + "的安装位置和发布者，未启动。");
+  const identity = access?.appGrants.identify(file);
+  if (identity && !access.appGrants.allows(identity)) {
+    const approved = await access.confirm(
+      "打开「" +
+        entry.label +
+        "」并记住此应用的普通操作？允许后续启动、读取控件、导航和搜索，适用于此程序的所有窗口，可在设置撤销。任务和控件名可能发送给 DeepSeek 并计费。敏感操作和截图另行确认。",
+      { appGrant: true, rememberApp: true },
+    );
+    signal.throwIfAborted();
+    if (approved !== true) return "已取消打开" + entry.label + "。";
+    await checkTarget(scope, win32.basename(file));
+    signal.throwIfAborted();
+    access.appGrants.remember(identity);
+  }
   await checkTarget(scope, win32.basename(file));
   signal.throwIfAborted();
+  if (identity && !access.appGrants.allows(identity))
+    throw Error("应用授权已撤销或程序已更改。");
   try {
     await host.dispatch(file);
   } catch {

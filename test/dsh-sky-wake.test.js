@@ -4,7 +4,7 @@ const { EventEmitter } = require("node:events");
 const { createWake, isDesktop } = require("../plugins/dsh-sky/wake.mjs");
 const { connectWake } = require("../plugins/dsh-sky/src/wake.js");
 
-function fixture(ask = async ({ text }) => text, control, prepare) {
+function fixture(ask = async ({ text }) => text, control, prepare, appGrants) {
   const worker = new EventEmitter();
   const sent = [];
   let cleared = 0;
@@ -26,6 +26,8 @@ function fixture(ask = async ({ text }) => text, control, prepare) {
     },
     control,
     prepare,
+    undefined,
+    appGrants,
   );
   function fetch(
     path,
@@ -77,6 +79,55 @@ function fixture(ask = async ({ text }) => text, control, prepare) {
   };
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+test("only the owner can revoke a remembered app and the web bridge can never enroll it", async (t) => {
+  const id = "d".repeat(64);
+  const apps = [{ id, app: "chrome.exe" }];
+  const grants = {
+    list: () => apps,
+    revoke(key) {
+      assert.equal(key, id);
+      apps.pop();
+    },
+  };
+  const f = fixture(undefined, undefined, undefined, grants);
+  t.after(() => f.host.dispose());
+  f.emit("ready");
+  const snapshots = [];
+  const channel = connectWake(
+    () => {},
+    f.browser,
+    undefined,
+    (list) => snapshots.push(list),
+  );
+  t.after(() => channel.dispose());
+  await flush();
+  assert.deepEqual(snapshots.at(-1), apps);
+  await assert.rejects(channel.post("rememberApp", {}, { data: { id } }));
+  await assert.rejects(
+    channel.post("revokeApp", {}, { data: { id, extra: true } }),
+  );
+  const guest = await f.fetch(
+    f.host.route.path,
+    {
+      method: "POST",
+      headers: {
+        "x-dsh-sky-method": "revokeApp",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id }),
+    },
+    "visitor",
+  );
+  assert.equal(guest.status, 403);
+  assert.equal(apps.length, 1);
+  f.emit("wake");
+  await flush();
+  const response = await channel.post("revokeApp", {}, { data: { id } });
+  assert.deepEqual(response.apps, []);
+  assert.equal(f.sent.at(-1).value, "close");
+  assert.equal(apps.length, 0);
+});
+
 test("never install global shortcuts for a CLI, test or another app", () => {
   const p = {
     platform: "win32",

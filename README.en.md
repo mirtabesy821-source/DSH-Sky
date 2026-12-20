@@ -4,7 +4,7 @@
 
 **Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.6` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.11.0-beta.1` · [MIT](LICENSE)
 
 > **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges on the white consent card. Select **允许并开始** (Allow and start). Speak when the bar shows “Listening”. Each time you open continuous voice control, the microphone starts immediately if the provider and language still match your saved consent.
 
@@ -12,7 +12,7 @@ Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.6` �
 
 The five bars on the left track microphone volume and settle when it’s quiet. Background noise can move them too, so movement alone cannot confirm transcription. The animation uses only a local volume reading from 0 to 31. [Watch the demo with a synthetic signal](docs/media/dsh-sky-voice-level.gif)
 
-**Click the active voice bar or its stop button to enter standby.** This ends the task, turns off the microphone, stops sharing and clears the session’s app and window permissions. Select **Click to start** or press the shortcut to reopen the current default mode. Select **×** to dismiss the bar.
+**Click the active voice bar or its stop button to enter standby.** This ends the task, turns off the microphone, stops sharing and clears temporary permissions. Saved app grants remain in place. Select **Click to start** or press the shortcut to reopen the current default mode. Select **×** to dismiss the bar.
 
 ## Try one continuous session
 
@@ -24,7 +24,7 @@ Open a long test document with a visible search button and no private content. T
 | `请框出搜索按钮` · Highlight the search button | The model receives your question and selected keyframes and tries to mark the button. |
 | `点击标注` · Click the highlight | For multiple highlights, specify one, such as `点击第一个标注` (click the first). A click requires separate approval and a fresh screen check. |
 | `向下滚动` · Scroll down | Sharing ends before the plugin requests control of the window. The microphone stays on. |
-| `停止` · Stop | After transcription, the session ends, the bar closes and the plugin clears the session’s app and window permissions. |
+| `停止` · Stop | After transcription, the session ends, the bar closes and the plugin clears temporary permissions. |
 
 **Prefer typing?** In **Settings → DSH-Sky → 默认入口** (Default mode), choose **文字问答** (Text Q&A). [See the other modes](#other-entry-points)
 
@@ -43,6 +43,8 @@ Open a long test document with a visible search button and no private content. T
 
 **If transcription fails, the microphone stays on.** The bar shows the reason and interrupted tasks stay paused. For temporary errors such as timeouts or rate limits, the plugin makes up to two more attempts with the same recognizer. Each cloud attempt may incur a charge. Speaking again or stopping cancels pending retries. Retrying transcription never repeats a model prompt or desktop action.
 
+**Try Chrome navigation.** Say `打开 Chrome` (open Chrome) and review the first app prompt. On a page with a link or button named GitHub, say `点击 GitHub` (click GitHub). A unique match that qualifies as ordinary navigation can proceed directly. If the window is temporarily unreadable or a named control is missing or ambiguous, voice control ends the task, clears queued instructions and keeps listening. Check the page and give a fresh command.
+
 | Intent | Say or press | Result |
 | --- | --- | --- |
 | Append a step | `然后向下滚动` · Then scroll down | Let the current task continue and queue the scroll after it. |
@@ -53,7 +55,9 @@ Open a long test document with a visible search button and no private content. T
 | Stop and stay in standby | Click the active voice bar or its stop button | End the session immediately and leave the start control visible. Actions already sent cannot be undone. |
 | Stop and dismiss | Press **Ctrl + Alt + J** during a session | Close the bar immediately. Locking the PC, putting it to sleep or revoking voice consent also closes the bar. Listening never resumes automatically. |
 
-**Permissions and limits**　Check each app’s window on first use. When explicitly offered, controls-only consent may carry over for eligible navigation such as paging and scrolling in that same window. This excludes typing, images and sensitive actions. A session lasts up to **10 minutes or 120 speech segments**. Each task allows **2 minutes and 16 steps**, each share **2 minutes and 8 turns**. [Full command guide in Chinese](plugins/dsh-sky/README.md#语音操控)
+**App access**　Choosing **记住** saves a local grant for supported launches, reading controls, navigation and search. The grant covers all windows and browser profiles using that executable. The plugin checks the target window again after navigation or relaunch. A different executable path or file fingerprint requires fresh consent. Revoke a grant in **Settings → DSH-Sky → 已授权应用** (Authorized apps) to end the current session. Harness denials still apply. Screenshot access is task-specific. Sensitive actions and coordinate clicks need individual approval.
+
+**Limits**　A session lasts up to **10 minutes or 120 speech segments**. Each task allows **2 minutes and 16 steps**, each share **2 minutes and 8 turns**. [Full command guide in Chinese](plugins/dsh-sky/README.md#语音操控)
 
 **Privacy and cost**　Choose local SenseVoice or [DeepSeek cloud transcription](https://api-docs.deepseek.com/guides/asr/). Cloud transcription uploads audio segments that may include bystanders. Controls-only mode skips screenshots. Model requests may still contain the task, app name and control labels. Images need separate consent and may remain in the Harness attachment cache. Transcription and model calls may incur charges. [Permissions and data flow](SECURITY.md#dsh-sky-native-plugin)
 
@@ -63,14 +67,14 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 
 | Mode | How to use it |
 | --- | --- |
-| 文字问答 · Text Q&A | Type a question and press Enter or click **发送** (Send). The plugin matches explicit app launch requests locally and asks for confirmation each time. |
+| 文字问答 · Text Q&A | Type a question and press Enter or click **发送** (Send). The plugin matches explicit app launch requests locally and checks the app’s identity against your saved approval. |
 | 单次语音输入 · Single voice input | Click **语音输入** and speak once. By default, you can edit the transcript before submitting it. |
 | 连续问答 · Continuous Q&A | Click **连续问答** and ask one question at a time. Recording pauses while the model generates a reply. |
 | 边看边聊 · Window Q&A | Approve a shared window, request a highlight and say `点击标注`. A single click requires your approval and a fresh position check. |
 | 实时音视频 · Live audio and video | Enable **跨应用继续听**. Click to start, switch to the target within four seconds and review window and microphone access. Interruptions are supported. This mode only answers questions and annotates the window. |
 | 单次电脑操作 · Single computer task | Enter a task and click **操作** (Run). With speech enabled and the field empty, the button starts one spoken task. Speaking again interrupts it. |
 
-**Try switching apps.** In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Set the default mode to **单次电脑操作**, open the bar, paste the line below and click **操作**. Check each app and window. Choose **仅控件** (controls only) when offered, or **仅允许本次任务** (allow for this task) when the dialog only offers task consent. The sequence selects Excel Data, Word View and Excel Review.
+**Try switching apps.** In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Set the default mode to **单次电脑操作**, open the bar, paste the line below and click **操作**. Check each app and window. On first use you can choose **记住 · 仅控件** (remember the app, controls only). The sequence selects Excel Data, Word View and Excel Review.
 
 ```text
 在 EXCEL.EXE 点击表示数据的选项卡，然后在 WINWORD.EXE 点击表示视图的选项卡，然后在 EXCEL.EXE 点击表示审阅的选项卡
@@ -115,7 +119,7 @@ Intervals measure the time between successive action receipts. The UI may still 
 
 ## Architecture
 
-**Harness manages permissions, DeepSeek chooses actions and Rust verifies targets and progress.** The plugin calls the host’s model service directly. JavaScript manages the shortcut, bar, model requests and cancellation. Each control task gets a dedicated Rust process that exchanges JSON with the plugin over standard input and output. The plugin connects to Harness’s built-in computer use server (CUA MCP), respects the existing deny list and closes the connection after each task. Session navigation consent stays in memory only.
+**Harness manages permissions, DeepSeek chooses actions and Rust verifies targets and progress.** The plugin calls the host’s model service directly. JavaScript manages the shortcut, bar, model requests and cancellation. Each control task gets a dedicated Rust process that exchanges JSON with the plugin over standard input and output. The plugin connects to Harness’s built-in computer use server (CUA MCP), respects the existing deny list and closes the connection after each task. The desktop profile stores [app grants](plugins/dsh-sky/app-grants.mjs) separately on this device.
 
 ```mermaid
 flowchart TD
@@ -126,7 +130,7 @@ flowchart TD
     D -->|No| F["DeepSeek selects one action"]
     E --> G["Check window, target, risk and user input"]
     F --> G
-    G -->|Eligible buttons and tabs| H["Rust · Windows UI Automation"]
+    G -->|Eligible buttons, tabs and search fields| H["Rust · Windows UI Automation"]
     G -->|Typing, scrolling, visual actions| I["DSH · CUA MCP"]
     H --> J["Check the action receipt"]
     I --> J
@@ -135,7 +139,7 @@ flowchart TD
 ```
 
 - **Pause first, then interpret the new utterance.** Speech detection holds further actions. Once DSH returns a transcript, the plugin distinguishes questions, screen sharing, additions and replacements locally. Replacement waits for the old task to shut down. Only user transcripts supply action intent. [Speech capture](plugins/dsh-sky/src/unified-audio.js) · [Dialogue scheduler](plugins/dsh-sky/dialogue.mjs)
-- **Pick the executor by control capability.** In controls-only mode, native `Invoke` or `Select` can handle uniquely identified buttons or tabs in any authorized app that exposes the right pattern. Chinese Word, Excel and PowerPoint can refresh just the bound ribbon tabs after a full initial read. Every dispatch still checks window and control identity. [Controller](plugins/dsh-sky/control.mjs) · [UIA implementation](plugins/dsh-sky/backend/src/uia.rs)
+- **Pick the executor by control capability.** In controls-only mode, native `Invoke` or `Select` can handle uniquely identified buttons or tabs in any authorized app that exposes the right pattern. In Chrome and Edge, native text entry checks twice that the unique, focused search field is empty before writing. Chinese Word, Excel and PowerPoint can refresh just the bound ribbon tabs after a full initial read. Every dispatch still checks window and control identity. [Controller](plugins/dsh-sky/control.mjs) · [UIA implementation](plugins/dsh-sky/backend/src/uia.rs)
 - **Track progress locally.** Rust parses up to eight ordered navigation requests and advances on receipts. The model chooses one step at a time. Office navigation also checks the selected tab on a return visit or at the end. For ordinary clicks a receipt only confirms dispatch. An ambiguous result stops the task without replaying a click. [Task state](plugins/dsh-sky/backend/src/task.rs) · [Window adapter](plugins/dsh-sky/cua-window.mjs)
 - **Process speech and images separately.** In live mode, Rust compiled to WebAssembly detects speech and screen changes locally. A transcribed question triggers submission of up to three keyframes. Readback starts sentence by sentence. Speaking can interrupt generation and playback. Brief pop-ups can escape sampling. [Media module](plugins/dsh-sky/media.rs) · [Voice interaction](plugins/dsh-sky/src/realtime.js)
 
@@ -154,7 +158,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 This compares documented behavior from [OpenAI’s Skydive guide](https://learn.chatgpt.com/docs/features/skydive) and [technical overview](https://openai.com/index/meet-skydive/). We have no head-to-head timing test on the same hardware.
 
-| Experience | DSH-Sky 0.10.0-beta.6 | OpenAI Skydive |
+| Experience | DSH-Sky 0.11.0-beta.1 | OpenAI Skydive |
 | --- | --- | --- |
 | Access | Background plugin for DeepSeek Harness on Windows x64 | ChatGPT desktop app on macOS and Windows |
 | Screen | Controls-only tasks skip screenshots. Visual actions use an on-demand window image. Live Q&A takes up to three frames per turn. | Continuous desktop video, including while actions are running |
