@@ -4,7 +4,7 @@
 
 **在 DeepSeek Harness 里说出任务，执行到一半也能改主意。** DSH-Sky 是 Windows 后台插件。你可以在同一次语音会话里提问、共享一个窗口、让它标出按钮，再接着操作应用。Harness 可以保持最小化，插件不会读取聊天记录或往聊天窗口发消息。
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · 插件 `0.10.0-beta.2` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · 插件 `0.10.0-beta.3` · [MIT](LICENSE)
 
 > **按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> 或点击 Harness 输入栏的波形按钮。** 首次使用时，核对转写方式、收音范围和费用提示，点「允许并开始」。看到语音栏显示正在听，就能连续发指令。以后主动唤起会直接开麦。点语音栏任意位置或再按快捷键即可停止。
 
@@ -147,7 +147,7 @@ flowchart TD
 
 对照 [OpenAI 的 Skydive 使用指南](https://learn.chatgpt.com/docs/features/skydive)和[技术介绍](https://openai.com/index/meet-skydive/)。下表比较公开能力，双方未在同一台设备上做计时对测。
 
-| 场景 | DSH-Sky 0.10.0-beta.2 | OpenAI Skydive |
+| 场景 | DSH-Sky 0.10.0-beta.3 | OpenAI Skydive |
 | --- | --- | --- |
 | 入口 | Windows x64 的 DeepSeek Harness 后台插件 | macOS 和 Windows 的 ChatGPT 桌面版 |
 | 画面 | 仅控件可全程不截图。视觉操作按需取目标窗口截图，实时问答每轮最多 3 帧 | 持续接收桌面视频，动作进行中仍能观察画面 |

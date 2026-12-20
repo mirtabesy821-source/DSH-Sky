@@ -1,4 +1,4 @@
-# DSH-Sky for DeepSeek Harness 0.10.0-beta.2
+# DSH-Sky for DeepSeek Harness 0.10.0-beta.3
 
 按 **Ctrl + Alt + J** 或点 Harness 输入栏的波形按钮，首次确认后直接进入连续语音操控。点语音栏任意位置或再按快捷键立即停止。Windows 桌面版 Harness 可以最小化。启动 Harness 不会开麦，插件也不会创建或修改聊天记录。
 

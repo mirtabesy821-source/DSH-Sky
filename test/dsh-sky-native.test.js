@@ -208,8 +208,14 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
     assert.ok(!bar.drawn.at(-1).includes("Ctrl+Alt+J"));
     assert.ok(bar.text.includes(bar.drawn.at(-1)));
     const center = Math.floor(bar.height / 2) * bar.width;
-    assert.equal(bar.pixels[center + bar.width - 21] & 0xffffff, 0x151a26);
-    assert.equal(bar.pixels[center + bar.width - 30] & 0xffffff, 0xf6f8ff);
+    assert.equal(bar.pixels[center + 8], 0xffffffff);
+    assert.equal(bar.pixels[Math.floor(bar.width / 2)], 0xffccd2dc);
+    assert.equal(bar.pixels[center + bar.width - 21], 0xffffffff);
+    assert.equal(bar.pixels[center + bar.width - 30], 0xff151a26);
+    assert.equal(
+      bar.pixels[center + 18],
+      /shar|seeing/i.test(value) ? 0xff007d68 : 0xff3063ee,
+    );
     assert.match(bar.text, /DSH-Sky.*Ctrl\+Alt\+J/);
     labels.add(bar.text);
     assert.deepEqual(events.at(-1), { type: "shown", value });

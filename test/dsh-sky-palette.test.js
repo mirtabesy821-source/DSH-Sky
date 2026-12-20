@@ -153,7 +153,12 @@ test("a compact one-line answer expands up to six rows and all 4000 characters c
 test("a short caption is only as wide as the listening bar", () => {
   const h = harness();
   const pill = { width: 164, height: 42, pixels: new Uint32Array(164 * 42) };
-  assert.equal(withCaption(h.win, 1, pill, "已暂停后续操作").width, 164);
+  const caption = withCaption(h.win, 1, pill, "已暂停后续操作");
+  assert.equal(caption.width, 164);
+  assert.equal(
+    caption.pixels[(caption.height - 6) * caption.width + 82],
+    0xffffffff,
+  );
   assert.strictEqual(withCaption(h.win, 1, pill, ""), pill);
 });
 

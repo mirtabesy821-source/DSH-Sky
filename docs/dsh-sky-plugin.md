@@ -1,4 +1,4 @@
-# 开发与验证 DSH-Sky 0.10.0-beta.2
+# 开发与验证 DSH-Sky 0.10.0-beta.3
 
 Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
@@ -11,7 +11,7 @@ Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保
 node scripts/build-dsh-sky.js
 node scripts/test-dsh-sky.js
 ./scripts/package-dsh-sky.ps1
-$file = './dist/DSH-Sky-Harness-0.10.0-beta.2.zip'
+$file = './dist/DSH-Sky-Harness-0.10.0-beta.3.zip'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) {
   throw 'Checksum mismatch'

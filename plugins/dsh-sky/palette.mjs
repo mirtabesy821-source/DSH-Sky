@@ -103,7 +103,25 @@ const ink = 0xf6f8ff,
   quiet = 0xb7c0d2,
   well = 0x303748,
   night = 0x151a26;
-function card(win, scale, height, paint, size = width, corner = 18) {
+const dialog = { background: night, border: 0x42495a };
+const capsule = {
+  background: 0xffffff,
+  border: 0xccd2dc,
+  muted: 0x566175,
+  fill: 0xeef1f6,
+  warning: 0x924500,
+  voice: 0x3063ee,
+  sharing: 0x007d68,
+};
+function card(
+  win,
+  scale,
+  height,
+  paint,
+  size = width,
+  corner = 18,
+  frame = dialog,
+) {
   const px = (n) => Math.round(n * scale);
   const w = px(size),
     h = px(height);
@@ -158,8 +176,8 @@ function card(win, scale, height, paint, size = width, corner = 18) {
       center,
     });
   }
-  rounded(0, 0, size, height, corner, 0x42495a);
-  rounded(1, 1, size - 2, height - 2, corner - 1, night);
+  rounded(0, 0, size, height, corner, frame.border);
+  rounded(1, 1, size - 2, height - 2, corner - 1, frame.background);
   paint(rounded, label);
   glyphs(win, image, labels, px);
   return image;
@@ -181,13 +199,14 @@ export function statusImage(win, scale, label, zh, sharing) {
     scale,
     42,
     (rounded, draw) => {
-      wave(rounded, 17, 21, sharing ? 0x78e1c0 : 0x92caff);
-      draw(label, 44, 0, w - 87, 42, ink, 14, false, true);
-      rounded(w - 36, 6, 30, 30, 15, ink);
-      rounded(w - 26, 16, 10, 10, 2.5, night);
+      wave(rounded, 17, 21, sharing ? capsule.sharing : capsule.voice);
+      draw(label, 44, 0, w - 87, 42, night, 14, false, true);
+      rounded(w - 36, 6, 30, 30, 15, night);
+      rounded(w - 26, 16, 10, 10, 2.5, capsule.background);
     },
     w,
     21,
+    capsule,
   );
 }
 const entries = {
@@ -285,10 +304,12 @@ export function withCaption(win, scale, pill, text) {
     18 + 22 * lines.length,
     (_, label) => {
       lines.forEach((line, i) =>
-        label(line, 16, 9 + 22 * i, size - 32, 22, ink, 14, false, true),
+        label(line, 16, 9 + 22 * i, size - 32, 22, night, 14, false, true),
       );
     },
     size,
+    18,
+    capsule,
   );
   const offset = pill.height + Math.round(5 * scale);
   const height = offset + below.height;
@@ -314,46 +335,47 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
     scale,
     height,
     (rounded, label) => {
-      label("×", size - 44, 9, 34, 34, quiet, 21, false, true);
+      label("×", size - 44, 9, 34, 34, capsule.muted, 21, false, true);
       if (mode === "loading") {
-        wave(rounded, 17, 26);
-        label("准备中", 52, 9, 74, 34, ink);
+        wave(rounded, 17, 26, capsule.voice);
+        label("准备中", 52, 9, 74, 34, night);
         return;
       }
       if (!editable(mode)) {
-        wave(rounded, 17, 26);
+        wave(rounded, 17, 26, capsule.voice);
         label(
           voiceLabels[voice],
           51,
           9,
           148,
           34,
-          voice === "cloud" ? 0xffd198 : quiet,
+          voice === "cloud" ? capsule.warning : capsule.muted,
           13,
         );
-        rounded(201, 9, 99, 34, 17, voice === "off" ? well : ink);
+        rounded(201, 9, 99, 34, 17, voice === "off" ? capsule.fill : night);
         label(
           entries[mode][1],
           201,
           9,
           99,
           34,
-          voice === "off" ? quiet : night,
+          voice === "off" ? capsule.muted : capsule.background,
           14,
           true,
           true,
         );
         return;
       }
-      rounded(9, 8, 327, 36, 12, 0xffffff);
-      rounded(345, 9, 67, 34, 17, ink);
+      rounded(8, 7, 329, 38, 13, capsule.border);
+      rounded(9, 8, 327, 36, 12, capsule.background);
+      rounded(345, 9, 67, 34, 17, night);
       label(
         mode === "control" ? "操作" : "发送",
         345,
         9,
         67,
         34,
-        night,
+        capsule.background,
         14,
         true,
         true,
@@ -362,21 +384,35 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
       const { index, pages, lines, rows, footer } = reading;
       lines.slice(index * rows, (index + 1) * rows).forEach((line, i) => {
         if (line)
-          label(line, 19, 60 + i * 22, 426, 22, isError ? 0xffca88 : ink);
+          label(
+            line,
+            19,
+            60 + i * 22,
+            426,
+            22,
+            isError ? capsule.warning : night,
+          );
       });
       if (pages > 1) {
         for (const [x, name, enabled] of [
           [19, "上一页", index > 0],
           [357, "下一页", index + 1 < pages],
         ]) {
-          rounded(x, footer, 88, 28, 9, enabled ? well : night);
+          rounded(
+            x,
+            footer,
+            88,
+            28,
+            9,
+            enabled ? capsule.fill : capsule.background,
+          );
           label(
             name,
             x,
             footer,
             88,
             28,
-            enabled ? ink : quiet,
+            enabled ? night : capsule.muted,
             13,
             false,
             true,
@@ -388,7 +424,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
           footer,
           240,
           28,
-          quiet,
+          capsule.muted,
           13,
           false,
           true,
@@ -397,6 +433,7 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
     },
     size,
     reading ? 18 : 23,
+    capsule,
   );
 }
 
