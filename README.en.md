@@ -1,41 +1,54 @@
 # <img src="plugins/dsh-sky/icon.svg" width="36" alt=""> DSH-Sky
 
-[简体中文](README.md) · **English**　|　[Quick start](#quick-start) · [Voice control](#voice-control) · [Benchmarks](#cross-app-benchmarks) · [Architecture](#architecture) · [Skydive comparison](#comparison-with-skydive) · [Contributing](#contributing)
+[简体中文](README.md) · **English**　|　[Quick start](#quick-start) · [Voice control](#voice-control) · [Validation and benchmarks](#validation-and-benchmarks) · [Architecture](#architecture) · [Skydive comparison](#comparison-with-skydive) · [Contributing](#contributing)
 
-**Ask questions, share a window and control Windows apps in one DeepSeek Harness voice session.** Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> to open a small desktop bar. Choose 语音操控 (voice control) to add a step or change targets mid-task. Ask to share a window and confirm it to get visual guidance. Harness can stay minimized. The plugin neither reads chat history nor posts to your conversations.
+**Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
 Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.1` · [MIT](LICENSE)
 
-[![Timing replay of seven tab selections alternating between Excel and Word, including final verification at 9.497 seconds](docs/media/dsh-sky-replay.gif)](docs/media/dsh-sky-replay.mp4)
+> **Already installed?** Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> to open the bar. Leave its input field empty and select **语音操控** (Voice control). Check the transcription provider and cost notice, confirm and wait for **语音操控 · 正在听** (Listening). Press the shortcut again to stop immediately.
 
-[Download MP4](docs/media/dsh-sky-replay.mp4) · [Step timings (CSV)](docs/benchmarks/dsh-sky/office.csv) · [Method and calculations](docs/benchmarks/dsh-sky/README.md#english)
+## Try one continuous session
 
-This animation follows the first run of the final **0.9.0-beta.4** build from submission to verification in **9.497 seconds**. It uses measured event times and holds the final frame for about 2.5 seconds. No desktop footage was recorded. DeepSeek Flash chose the tab at every step.
+Open a long test document with a visible search button and no private content. The bar and voice commands below use Chinese. Say one line at a time and review the target window when prompted.
+
+| Say | What happens |
+| --- | --- |
+| `共享窗口` · Share a window | Switch to the target within four seconds. Sampling starts after you confirm. |
+| `请框出搜索按钮` · Highlight the search button | The model receives your question and selected keyframes and tries to mark the button. |
+| `点击标注` · Click the highlight | For multiple highlights, specify one, such as `点击第一个标注` (click the first). A click requires separate approval and a fresh screen check. |
+| `向下滚动` · Scroll down | Sharing ends before the plugin requests control of the window. The microphone stays on. |
+| `停止` · Stop | Once transcribed, the command ends the session and clears its permissions. |
+
+**For ongoing commands, choose 语音操控.** With the field empty, 电脑操作 (Computer control) takes one spoken task and treats further speech as an interruption. 实时音视频 (Live audio and video) only answers questions and annotates the screen.
 
 ## Quick start
 
-1. Configure a DeepSeek account model or an official DeepSeek API model in [DeepSeek Harness Desktop](https://www.deepseek.com/harness/en/). Extract the repository ZIP or use a local checkout. This build is in private testing.
-2. In **Plugins**, install a third-party plugin from the absolute path to [`plugins/dsh-sky`](plugins/dsh-sky). Check that it contains `package.json`, `cordis.patch.yml` and `dsh-sky.exe`. Keep the directory in place. Harness links to it. The bundled binary runs without a Rust installation.
-3. Enable **DSH-Sky**. Enable the built-in computer use plugin for actions and voice input for speech. Restart if prompted. Open **Settings → DSH-Sky** to configure readback and interruptions. The microphone starts off.
-4. Press **Ctrl + Alt + J**, type `打开记事本` (open Notepad), press Enter and cancel the confirmation to try the local flow. For one-off actions inside an app, type a task and select **电脑操作** (computer control). Press the shortcut again to stop. Actions already sent cannot be undone.
+1. Configure a DeepSeek account model or an official DeepSeek API model in [DeepSeek Harness Desktop](https://www.deepseek.com/harness/en/). Window sharing requires a model that accepts images. This build is in private testing.
+2. Extract the repository ZIP or use a local checkout. In **Plugins**, install a third-party plugin from the absolute path to [`plugins/dsh-sky`](plugins/dsh-sky). Look for `package.json`, `cordis.patch.yml` and `dsh-sky.exe`. Harness links to this directory, so keep it in place. The bundled binary runs without a Rust installation.
+3. Enable **DSH-Sky**, **语音输入** (Voice input) and **自动电脑操作** (Computer use). Restart if prompted. Use a microphone with echo cancellation. Headphones help prevent feedback.
+4. In **Settings → DSH-Sky**, leave **跨应用继续听** (Keep listening across apps) enabled. For spoken replies, enable **朗读回复** and install a local Chinese voice. Press **Ctrl + Alt + J** to open the bar and choose **语音操控**. By default, opening the bar leaves the microphone off.
+
+If the shortcut starts a regular conversation, turn off **快捷键开启连续对话** or use the waveform button in the Harness input area to open the bar. [Installation and troubleshooting in Chinese](plugins/dsh-sky/README.md#安装)
 
 ## Voice control
 
-Leave 跨应用继续听 (keep listening across apps) enabled in **Settings → DSH-Sky**. It is enabled by default. Use a microphone with echo cancellation and enable 朗读回复 for optional local readback. Open the bar with an empty field. Once the recognizer appears, click **语音操控** at the top, review the provider and cost notice, and confirm. Wait for the listening indicator.
+**Wait for the first command to start before adding another.** Speech detection pauses further actions and interrupts readback. The plugin interprets your next instruction after transcription. Speaking again while the previous segment is still being transcribed can replace it. Speaking during an action confirmation dismisses that prompt.
 
-- **Append or replace**　Say `在微信里搜索张三` (search for Zhang San in WeChat). Once the task starts, say `然后向下滚动` (then scroll down) to queue another step, or `换成李四` (change to Li Si) to replace the search term. For other changes, give the full new command. Completed actions remain in effect.
-- **Interrupt**　Speech onset holds further actions and interrupts readback. Say `暂停` to pause, `继续` to resume, or `取消` to cancel the task and keep listening. The task timer keeps running while paused. Speaking during a confirmation dismisses that prompt.
-- **Look at a window**　Say `共享窗口` (share a window) or `看看屏幕` (look at the screen), then confirm one window. Ask for a highlight. Saying `点击标注` (click the highlight) requires separate approval. Say `结束共享` (stop sharing) or give a new computer command to end sharing first.
+| Intent | Say or press | Result |
+| --- | --- | --- |
+| Append a step | `然后向下滚动` · Then scroll down | Let the current task continue and queue the scroll after it. |
+| Replace a search term | During `在微信里搜索张三` (search for Zhang San in WeChat), say `换成李四` (change to Li Si) | Drop pending steps and search for Li Si. For other changes, give the full new instruction. |
+| Pause and resume | `暂停` → `继续` | Hold pending actions while the task timer keeps running. |
+| Cancel work | `取消` or `停止任务` | Clear the task and queue. Listening and any active share continue. |
+| Stop sharing | `结束共享` | Release the window and keep listening. |
+| End immediately | **Ctrl + Alt + J** or click the status bar | End the session without waiting for transcription. Actions already sent cannot be undone. |
 
-A session lasts up to **10 minutes or 120 speech segments**. Each control task still allows 2 minutes and 16 steps. Speaking again during transcription can replace the previous segment. Say `停止` to end the session or press **Ctrl + Alt + J** for an immediate stop. Cloud transcription uploads speech segments, including possible bystander speech. Controls-only consent can carry over for eligible navigation in the same window within the session. It never carries over to images, typing or sensitive actions. [Command guide in Chinese](plugins/dsh-sky/README.md#语音操控)
+**Permissions and limits**　Check each app’s window on first use. When explicitly offered, controls-only consent may carry over for eligible navigation such as paging and scrolling in that same window. This excludes typing, images and sensitive actions. A session lasts up to **10 minutes or 120 speech segments**. Each task allows **2 minutes and 16 steps**, each share **2 minutes and 8 turns**. [Full command guide in Chinese](plugins/dsh-sky/README.md#语音操控)
+
+**Privacy and cost**　Choose local SenseVoice or [DeepSeek cloud transcription](https://api-docs.deepseek.com/guides/asr/). Cloud transcription uploads audio segments that may include bystanders. Controls-only mode skips screenshots. Model requests may still contain the task, app name and control labels. Images need separate consent and may remain in the Harness attachment cache. Transcription and model calls may incur charges. [Permissions and data flow](SECURITY.md#dsh-sky-native-plugin)
 
 ## Other entry points
-
-**Try switching apps.** The bar and ordered navigation commands currently use Chinese. In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Paste the line below, select **电脑操作**, then check each app and window. Choose **仅控件** (controls only) when offered, or **仅允许本次任务** (allow for this task) when the dialog only offers task consent. The sequence selects Excel Data, Word View and Excel Review.
-
-```text
-在 EXCEL.EXE 点击表示数据的选项卡，然后在 WINWORD.EXE 点击表示视图的选项卡，然后在 EXCEL.EXE 点击表示审阅的选项卡
-```
 
 | Goal | Entry point | What to expect |
 | --- | --- | --- |
@@ -44,11 +57,29 @@ A session lasts up to **10 minutes or 120 speech segments**. Each control task s
 | Find a button and click it | 边看边聊 · Window Q&A | Ask it to highlight the search button, then say `点击标注`. A single click requires your approval and a fresh check of the window. |
 | Ask questions and interrupt a reply | 实时音视频 · Live audio and video | Enable 跨应用继续听 (keep listening across apps) in settings. Switch to the target within four seconds and review window and microphone access. Answers and annotations only, up to 2 minutes or 8 turns. |
 
-**Privacy and cost**　Controls-only mode skips screenshots. Model requests include the task, app name and control labels, which can contain private text. Visual access needs a model that accepts images and separate consent. Harness may cache images locally. Choose local SenseVoice or [DeepSeek cloud transcription](https://api-docs.deepseek.com/guides/asr/), which uploads recordings. Transcription and model calls may incur charges. [Full guide in Chinese](plugins/dsh-sky/README.md) · [Permissions and data flow](SECURITY.md#dsh-sky-native-plugin)
+**Try switching apps.** In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Paste the line below, select **电脑操作**, then check each app and window. Choose **仅控件** (controls only) when offered, or **仅允许本次任务** (allow for this task) when the dialog only offers task consent. The sequence selects Excel Data, Word View and Excel Review.
 
-## Cross-app benchmarks
+```text
+在 EXCEL.EXE 点击表示数据的选项卡，然后在 WINWORD.EXE 点击表示视图的选项卡，然后在 EXCEL.EXE 点击表示审阅的选项卡
+```
 
-These controls-only measurements come from **0.9.0-beta.4**. End-to-end latency with a human speaker in the new voice mode remains unmeasured.
+## Validation and benchmarks
+
+### Voice control in 0.10.0-beta.1
+
+[This build](https://github.com/mirtabesy821-source/DSH-Sky/commit/6dbe36c377514b65e30c4f11f4cbe3d8def7d222) passed **385 offline plugin tests**. The plugin entry point and settings page were also checked in Harness Desktop on Windows. Tests drove the Rust speech detector with synthetic audio and simulated transcription, model responses and app windows. End-to-end latency from a human voice command to a visible UI change remains unmeasured.
+
+[Speech and interruptions](test/dsh-sky-unified-audio.test.js) · [Append, replace and pause](test/dsh-sky-dialogue.test.js) · [Sharing, consent and stale requests](test/dsh-sky-unified-host.test.js)
+
+### Cross-app benchmarks
+
+**0.9.0-beta.4 · Controls-only navigation**　This timing replay covers the previous build’s Excel and Word test. DeepSeek Flash chose the tab at every step. The microphone was off.
+
+[![Timing replay of seven tab selections alternating between Excel and Word, including final verification at 9.497 seconds](docs/media/dsh-sky-replay.gif)](docs/media/dsh-sky-replay.mp4)
+
+[Download MP4](docs/media/dsh-sky-replay.mp4) · [Step timings (CSV)](docs/benchmarks/dsh-sky/office.csv) · [Method and calculations](docs/benchmarks/dsh-sky/README.md#english)
+
+The first run took **9.497 seconds** from submission to final verification. The animation uses recorded event times and holds the last frame for about 2.5 seconds. No desktop footage was recorded.
 
 **All 28 selections across four runs were verified. Of the 24 cross-app intervals, 18 took 0.5–1 second.** On one Windows PC, two preapproved Office windows were already open with offline test documents. DeepSeek Flash chose from eight real controls at each step with reasoning off. The test covered one fixed seven-tab route with no screenshots or microphone input.
 
@@ -81,7 +112,7 @@ flowchart TD
     H --> J["Check the action receipt"]
     I --> J
     J -->|More steps| C
-    J -->|Done or uncertain| K["Stop"]
+    J -->|Done or uncertain| K["End this task"]
 ```
 
 - **Pause first, then interpret the new utterance.** Speech detection holds further actions. Once DSH returns a transcript, the plugin distinguishes questions, screen sharing, additions and replacements locally. Replacement waits for the old task to shut down. Only user transcripts supply action intent. [Speech capture](plugins/dsh-sky/src/unified-audio.js) · [Dialogue scheduler](plugins/dsh-sky/dialogue.mjs)
@@ -95,7 +126,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 | Question | Design trade-off |
 | --- | --- |
-| Why wait if the model is fast? | Of the 810 ms average for steps 3–7, decisions took 297 ms, observation 166 ms, validation and dispatch 274 ms, and other checks, switching and logging 73 ms. The first Word observation alone averaged 816 ms. Preconnecting saves some setup time, but the initial read still has to happen. |
+| Why wait if the model is fast? | Steps 3–7 averaged 810 ms in the beta.4 Office test. Decisions took 297 ms, observation 166 ms, validation and dispatch 274 ms, and other checks, switching and logging 73 ms. The first Word observation alone averaged 816 ms. Preconnecting saves some setup time, but the initial read still has to happen. |
 | What if the model declares success early? | Eligible ordered navigation permits one extra decision only before dispatch, with a unique target and an unchanged fresh observation. That call may cost extra. An explicit stop or uncertain dispatch ends the task. |
 | Did Windows change focus or did the user take over? | Focusing an Office window can advance the last-input timestamp. During handoff the plugin briefly checks device headers without reading key values or cursor coordinates. Physical input, extra events or unrelated windows stop the task. Identical software-generated signals may still be misclassified. [Handoff logic](plugins/dsh-sky/backend/src/handoff.rs) |
 | Can it act halfway through a spoken command? | This integration transcribes speech in segments and sends text and images per request. Voice control keeps listening during execution. Speech detection can pause the next action, but adding or replacing a task requires the transcript. |
