@@ -113,7 +113,10 @@ function makePlugin(
       const prefs = preferences.getSnapshot();
       const mode =
         prefs.mode === "unified" && !prefs.background ? "blocked" : prefs.mode;
-      if (mode === "unified" && (event.hotkey === true || intent))
+      if (
+        mode === "unified" &&
+        (event.hotkey === true || event.restart === true || intent)
+      )
         voiceEntry = paletteId;
       try {
         await wake.post("ready", event, {

@@ -174,6 +174,8 @@ test("a failed message pump disables the worker and releases the hotkey", (t) =>
 test("a fixed non-activating status bar can stop a task and hides on idle", (t) => {
   const { events, bar, post, deliver } = desktop(t);
   assert.equal(bar.visible, false);
+  const id = "359be57a-7470-42ef-89dc-64cd16b99957";
+  post({ type: "palette", id, value: "open", mode: "loading" });
   const labels = new Set();
   for (const value of [
     "choosing",
@@ -222,7 +224,7 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
   }
   assert.equal(labels.size, 12);
   deliver([0x201, 0, 7]);
-  assert.deepEqual(events.at(-1), { type: "wake" });
+  assert.deepEqual(events.at(-1), { type: "action", action: "stop", id });
   post({ type: "status", value: "idle" });
   assert.equal(bar.visible, false);
   deliver([0x201, 0, 7]);
@@ -363,7 +365,7 @@ test("realtime captions preserve the window and microphone warning, click stop a
   assert.ok(bar.drawn.at(-1).endsWith("结尾"));
   assert.ok(Math.abs(bar.x + bar.width / 2 - 600) <= 0.5);
   deliver([0x201, 0, 7]);
-  assert.deepEqual(events.at(-1), { type: "wake" });
+  assert.deepEqual(events.at(-1), { type: "action", action: "stop", id });
   post({ type: "status", value: "idle" });
   palette("close");
   assert.equal(bar.visible, false);
@@ -399,7 +401,7 @@ test("continuous voice keeps its microphone and stop indicator while a stale pro
     assert.ok(bar.drawn.includes("继续听取指令"));
   }
   deliver([0x201, 0, 7]);
-  assert.deepEqual(events.at(-1), { type: "wake" });
+  assert.deepEqual(events.at(-1), { type: "action", action: "stop", id });
   post({ type: "dispose" });
 });
 
@@ -415,7 +417,7 @@ test("on a narrow 300% DPI desktop, a control caption fits without disabling sto
   assert.ok(bar.drawn.includes("请切到目标应用"));
   assert.ok(bar.x >= 0 && bar.x + bar.width <= 1200);
   deliver([0x201, 0, 7]);
-  assert.deepEqual(events.at(-1), { type: "wake" });
+  assert.deepEqual(events.at(-1), { type: "action", action: "stop", id });
   post({ type: "dispose" });
 });
 
@@ -447,7 +449,7 @@ test("the hotkey toggles just the native palette, and captions share the single 
   assert.equal(bar.height, short);
   assert.equal(bar.windows.size, 1);
   deliver([0x201, 0, 7]);
-  assert.deepEqual(events.at(-1), { type: "action", action: "close", id });
+  assert.deepEqual(events.at(-1), { type: "action", action: "stop", id });
   post({ type: "status", value: "idle" });
   palette("reply", "已取消");
   assert.equal(bar.windows.size, 0);
@@ -458,5 +460,83 @@ test("the hotkey toggles just the native palette, and captions share the single 
   assert.deepEqual(events.at(-1), { type: "suspend" });
   palette("reply", "已经过期");
   assert.equal(bar.windows.size, 0);
+  post({ type: "dispose" });
+});
+
+test("a status stop wins over a pending approval and a simultaneous hotkey, then standby requires a new click", (t) => {
+  const { events, bar, post, deliver } = desktop(t, {
+    GetCurrentInputMessageSource(src) {
+      src[0] = 2;
+      src[1] = 1;
+      return 1;
+    },
+  });
+  const id = "359be57a-7470-42ef-89dc-64cd16b99957";
+  const next = "b7736cbc-a743-49ae-809b-1cc5ec9160cc";
+  post({ type: "palette", id, value: "open", mode: "loading" });
+  post({ type: "status", value: "unified" });
+  post({
+    type: "palette",
+    id,
+    value: "confirm",
+    text: "确认本次操作？",
+    approvalId: next,
+  });
+  const [dialog] = bar.windows.keys();
+  const point = (x, y) => (y << 16) | x;
+  deliver(
+    [0x201, 0, dialog, point(300, 82)],
+    [0x202, 0, dialog, point(300, 82)],
+    [0x201, 0, 7],
+    [0x312, 1],
+  );
+  assert.deepEqual(events.at(-1), { type: "action", id, action: "stop" });
+  post({ type: "status", value: "idle" });
+  post({ type: "palette", id, value: "close" });
+  post({
+    type: "palette",
+    id: next,
+    value: "open",
+    mode: "standby",
+    voice: "off",
+  });
+  assert.equal(bar.visible, false);
+  assert.equal(bar.windows.size, 1);
+  const [target] = bar.windows.keys();
+  const count = events.length;
+  deliver([0x202, 0, target, point(65, 21)], [0x201, 0, 7]);
+  assert.equal(events.length, count);
+  deliver([0x201, 0, target, point(65, 21)], [0x202, 0, target, point(65, 21)]);
+  assert.equal(events.length, count + 1);
+  assert.deepEqual(events.at(-1), {
+    type: "action",
+    id: next,
+    action: "restart",
+  });
+  assert.equal(bar.windows.size, 0);
+  post({ type: "dispose" });
+});
+
+test("standby never survives lock or sleep, including with a queued restart", (t) => {
+  const { events, bar, post, deliver } = desktop(t, {
+    GetCurrentInputMessageSource(src) {
+      src[0] = 2;
+      src[1] = 1;
+      return 1;
+    },
+  });
+  const id = "359be57a-7470-42ef-89dc-64cd16b99957";
+  for (const suspend of [
+    [0x2b1, 7, 7],
+    [0x218, 4, 7],
+  ]) {
+    post({ type: "palette", id, value: "open", mode: "standby" });
+    const [target] = bar.windows.keys();
+    const xy = (21 << 16) | 80;
+    deliver([0x201, 0, target, xy], [0x202, 0, target, xy], suspend);
+    assert.deepEqual(events.at(-1), { type: "suspend" });
+    assert.equal(bar.windows.size, 0);
+  }
+  assert.ok(!events.some((e) => e.action === "restart"));
   post({ type: "dispose" });
 });

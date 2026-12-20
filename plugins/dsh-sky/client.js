@@ -1061,7 +1061,7 @@ const defaults = {
 const modes = {
   unified: [
     "连续语音操控",
-    "首次授权后，主动唤起即开麦。可随时插话、追加指令或更换目标。",
+    "首次授权后，主动唤起即开麦。点语音栏停止任务并关麦。待机时点「点击开始」重新唤起，点 × 收起。",
   ],
   text: ["文字问答", "输入问题后提交，在浮窗查看回复。"],
   mic: ["单次语音输入", "点「语音输入」说一句话。默认先检查转写，再提交问题。"],
@@ -2625,7 +2625,10 @@ function makePlugin(
       const prefs = preferences.getSnapshot();
       const mode =
         prefs.mode === "unified" && !prefs.background ? "blocked" : prefs.mode;
-      if (mode === "unified" && (event.hotkey === true || intent))
+      if (
+        mode === "unified" &&
+        (event.hotkey === true || event.restart === true || intent)
+      )
         voiceEntry = paletteId;
       try {
         await wake.post("ready", event, {

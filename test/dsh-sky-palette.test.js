@@ -717,3 +717,128 @@ test("the confirmation stays below the microphone indicator on a small high-DPI 
   h.click((l + r) >> 1, (t + b) >> 1);
   assert.deepEqual(h.actions, [{ type: "action", action: "approve", id }]);
 });
+
+test("white permission cards keep disclosure text and each decision legible", () => {
+  const dark = 0xff151a26,
+    white = 0xffffffff,
+    pale = 0xffeef1f6,
+    warning = 0xff924500;
+  for (const prompt of [
+    firstUse,
+    { ...firstUse, voice: "local" },
+    { text: "确认单击标注位置？", avoidY: 450 },
+    { text: "授权「示例」本次使用？", appGrant: true },
+    { text: "授权「示例」本次使用？", appGrant: true, offerVisual: true },
+  ]) {
+    let layer, stride;
+    const centers = new Map();
+    const h = harness({
+      // One opaque glyph sample per label also catches white-on-white text.
+      GetDIBits(dc, bitmap, start, rows, mask, header) {
+        const width = header.readInt32LE(4);
+        for (const {
+          label,
+          rect: [l, t, r, b],
+        } of h.drawn) {
+          const index = ((t + b) >> 1) * width + ((l + r) >> 1);
+          centers.set(label, index);
+          mask[4 * index] = 255;
+        }
+        return rows;
+      },
+      CreateBitmap(width, height, planes, depth, pixels) {
+        if (pixels instanceof Uint32Array) {
+          layer = pixels;
+          stride = width;
+        }
+        return 4;
+      },
+    });
+    h.update("open", { mode: "loading" });
+    h.drawn.length = 0;
+    h.update("confirm", prompt);
+    assert.equal(layer[90], 0xffccd2dc);
+    assert.equal(layer[4 * stride + 90], white);
+    assert.ok(layer.includes(0xff3063ee));
+    function check(label, fg, bg) {
+      const index = centers.get(label);
+      assert.equal(layer[index], fg, label);
+      assert.equal(layer[index + 3], bg, label);
+    }
+    if (prompt.onboarding) {
+      check(
+        h.drawn.find(({ label }) => label.includes("计费")).label,
+        warning,
+        white,
+      );
+      check("暂不开启", dark, pale);
+      check("允许并开始", white, dark);
+    } else {
+      check(prompt.text, dark, white);
+      check("取消", white, dark);
+      if (prompt.offerVisual) {
+        check("仅控件", dark, pale);
+        check("控件＋画面", warning, pale);
+      } else
+        check(
+          prompt.appGrant ? "仅允许本次任务" : "仅允许这一次",
+          warning,
+          pale,
+        );
+    }
+    h.panel.dispose();
+  }
+});
+
+test("standby has one non-activating surface, a guarded restart area and a separate dismiss target", () => {
+  for (const dpi of [96, 120, 144, 192])
+    for (const action of ["close", "restart"]) {
+      const h = harness({ GetDpiForWindow: () => dpi });
+      const px = (n) => Math.round((n * dpi) / 96);
+      h.update("open", { mode: "standby", voice: "off" });
+      assert.equal(h.windows.size, 1);
+      const [[hwnd, bar]] = h.windows;
+      assert.ok(bar.style & 0x08000000);
+      assert.equal(bar.height, px(42));
+      assert.match(bar.text, /点击开始|Click to start/);
+      assert.ok(h.labels.includes("×"));
+      h.update("reply", { text: "旧回答" });
+      assert.ok(!h.labels.includes("旧回答"));
+      assert.equal(h.panel.dismiss(), false);
+      const left = px(64),
+        right = bar.width - px(21),
+        y = px(21);
+      h.message(hwnd, 0x201, 1, left, y);
+      h.message(hwnd, 0x202, 0, right, y);
+      h.message(hwnd, 0x201, 1, left, y);
+      h.panel.reposition();
+      h.message(hwnd, 0x202, 0, left, y);
+      h.click(bar.width - px(41), y);
+      assert.deepEqual(h.actions, []);
+      h.click(action === "close" ? right : left, y);
+      assert.deepEqual(h.actions, [{ type: "action", id, action }]);
+      assert.equal(h.windows.size, 0);
+    }
+});
+
+test("synthetic, uncertain or incomplete presses cannot start from standby", () => {
+  for (const edge of [0, 1, 2]) {
+    let calls = 0;
+    const h = harness({
+      GetCurrentInputMessageSource(src) {
+        if (!edge) return 0;
+        src[0] = 2;
+        src[1] = ++calls === edge ? 2 : 1;
+        return 1;
+      },
+    });
+    h.update("open", { mode: "standby", voice: "off" });
+    const [hwnd] = h.windows.keys();
+    h.message(hwnd, 0x202, 0, 68, 21);
+    calls = 0;
+    h.click(68, 21);
+    assert.deepEqual(h.actions, []);
+    assert.equal(h.windows.size, 1);
+    h.panel.dispose();
+  }
+});

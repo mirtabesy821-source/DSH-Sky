@@ -373,6 +373,83 @@ test("an RPC failure, empty transcript or late result is never retried or expose
   }
 });
 
+test("stopping aborts the open audio stream before standby and a new gesture starts a fresh stream", async (t) => {
+  const { runUnified } = require("../plugins/dsh-sky/src/unified");
+  const {
+    createUnifiedAudio,
+  } = require("../plugins/dsh-sky/src/unified-audio");
+  const f = fixture(),
+    streams = [],
+    events = [];
+  let receive;
+  const plugin = makePlugin(
+    {},
+    {
+      createSpeech,
+      runUnified,
+      createMedia: () => ({ close: () => events.push("media closed") }),
+      unifiedAudio: createUnifiedAudio({
+        async openStreamAudio({ signal }) {
+          assert.equal(events.at(-1), "status");
+          assert.ok(streams.every((s) => s.aborted));
+          streams.push(signal);
+          signal.addEventListener("abort", () => events.push("track stopped"), {
+            once: true,
+          });
+          return {
+            close() {
+              events.push("stream closed");
+            },
+          };
+        },
+      }),
+      installPreferences: () => ({
+        resetQuick() {},
+        getSnapshot: () => ({ mode: "unified", background: true }),
+        subscribe: () => () => {},
+      }),
+      connectWake: (fn) => {
+        receive = fn;
+        return {
+          dispose() {},
+          async post(method) {
+            events.push(method);
+          },
+        };
+      },
+    },
+  );
+  plugin.apply({
+    ...f.ctx,
+    effect: (fn) => t.after(fn()),
+    slots: { inject() {} },
+  });
+  for (const [index, source] of ["hotkey", "restart"].entries()) {
+    const id = "palette" + index,
+      job = "job" + index;
+    receive({ action: "open", id, [source]: true });
+    await flush();
+    assert.equal(events.at(-1), "ready");
+    assert.equal(streams.length, index);
+    receive({ action: "unified", id, job });
+    await flush();
+    assert.equal(streams.length, index + 1);
+    assert.equal(streams[index].aborted, false);
+    receive({ action: "stop" });
+    assert.equal(streams[index].aborted, true);
+    receive({ action: "unified", id, job });
+    await flush();
+    assert.deepEqual(events.slice(-4), [
+      "track stopped",
+      "stream closed",
+      "media closed",
+      "stop",
+    ]);
+    assert.equal(streams.length, index + 1);
+  }
+  assert.deepEqual(f.uploads, []);
+});
+
 test("a synthetic mic recording defaults to a draft, and only explicit direct mode calls the independent assistant", async (t) => {
   for (const mode of ["draft", "direct", "live"]) {
     const f = fixture(),

@@ -99,11 +99,7 @@ function glyphs(win, image, labels, px) {
   }
 }
 
-const ink = 0xf6f8ff,
-  quiet = 0xb7c0d2,
-  well = 0x303748,
-  night = 0x151a26;
-const dialog = { background: night, border: 0x42495a };
+const night = 0x151a26;
 const capsule = {
   background: 0xffffff,
   border: 0xccd2dc,
@@ -113,15 +109,7 @@ const capsule = {
   voice: 0x3063ee,
   sharing: 0x007d68,
 };
-function card(
-  win,
-  scale,
-  height,
-  paint,
-  size = width,
-  corner = 18,
-  frame = dialog,
-) {
+function card(win, scale, height, paint, size = width, corner = 18) {
   const px = (n) => Math.round(n * scale);
   const w = px(size),
     h = px(height);
@@ -162,7 +150,7 @@ function card(
     y,
     a,
     b,
-    color = 0xffffff,
+    color = night,
     size = 14,
     bold = false,
     center = false,
@@ -176,14 +164,14 @@ function card(
       center,
     });
   }
-  rounded(0, 0, size, height, corner, frame.border);
-  rounded(1, 1, size - 2, height - 2, corner - 1, frame.background);
+  rounded(0, 0, size, height, corner, capsule.border);
+  rounded(1, 1, size - 2, height - 2, corner - 1, capsule.background);
   paint(rounded, label);
   glyphs(win, image, labels, px);
   return image;
 }
 
-function wave(rounded, x, y, color = 0x92caff) {
+function wave(rounded, x, y, color = capsule.voice) {
   for (const [i, h] of [7, 14, 21, 12, 6].entries())
     rounded(x + 5 * i, y - h / 2, 3, h, 1.5, color);
 }
@@ -206,7 +194,26 @@ export function statusImage(win, scale, label, zh, sharing) {
     },
     w,
     21,
-    capsule,
+  );
+}
+const standbyZh = Intl.DateTimeFormat()
+  .resolvedOptions()
+  .locale.startsWith("zh");
+const standbyWidth = standbyZh ? 164 : 187;
+const startLabel = standbyZh ? "点击开始" : "Click to start";
+function standbyImage(win, scale) {
+  return card(
+    win,
+    scale,
+    42,
+    (rounded, label) => {
+      rounded(10, 7, 28, 28, 14, 0xeaf0ff);
+      label("▶", 11, 6, 28, 30, capsule.voice, 13, false, true);
+      label(startLabel, 41, 0, standbyWidth - 84, 42, night, 14, false, true);
+      label("×", standbyWidth - 38, 4, 34, 34, capsule.muted, 21, false, true);
+    },
+    standbyWidth,
+    21,
   );
 }
 const entries = {
@@ -308,8 +315,6 @@ export function withCaption(win, scale, pill, text) {
       );
     },
     size,
-    18,
-    capsule,
   );
   const offset = pill.height + Math.round(5 * scale);
   const height = offset + below.height;
@@ -337,12 +342,12 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
     (rounded, label) => {
       label("×", size - 44, 9, 34, 34, capsule.muted, 21, false, true);
       if (mode === "loading") {
-        wave(rounded, 17, 26, capsule.voice);
-        label("准备中", 52, 9, 74, 34, night);
+        wave(rounded, 17, 26);
+        label("准备中", 52, 9, 74, 34);
         return;
       }
       if (!editable(mode)) {
-        wave(rounded, 17, 26, capsule.voice);
+        wave(rounded, 17, 26);
         label(
           voiceLabels[voice],
           51,
@@ -433,7 +438,6 @@ function paletteImage(win, scale, voice, reading, isError, mode) {
     },
     size,
     reading ? 18 : 23,
-    capsule,
   );
 }
 
@@ -445,7 +449,7 @@ function onboardingImage(win, scale, cloud) {
     onboardingTop + 52,
     (rounded, label) => {
       wave(rounded, 21, 29);
-      label("允许 DSH-Sky 持续收音？", 55, 12, 308, 34, ink, 17, true);
+      label("允许 DSH-Sky 持续收音？", 55, 12, 308, 34, night, 17, true);
       const rows = [
         cloud
           ? "录音上传至 DeepSeek，转写和模型可能计费。"
@@ -455,12 +459,29 @@ function onboardingImage(win, scale, cloud) {
         "以后主动唤起即开麦，可在设置中撤销。",
       ];
       rows.forEach((line, i) =>
-        label(line, 21, 48 + i * 23, 340, 23, i === 0 ? ink : quiet, 14),
+        label(
+          line,
+          21,
+          48 + i * 23,
+          340,
+          23,
+          i === 0 ? capsule.warning : night,
+        ),
       );
-      rounded(17, onboardingTop, 160, 36, 18, well);
-      label("暂不开启", 17, onboardingTop, 160, 36, ink, 14, false, true);
-      rounded(187, onboardingTop, 176, 36, 18, ink);
-      label("允许并开始", 187, onboardingTop, 176, 36, night, 14, true, true);
+      rounded(17, onboardingTop, 160, 36, 18, capsule.fill);
+      label("暂不开启", 17, onboardingTop, 160, 36, night, 14, false, true);
+      rounded(187, onboardingTop, 176, 36, 18, night);
+      label(
+        "允许并开始",
+        187,
+        onboardingTop,
+        176,
+        36,
+        capsule.background,
+        14,
+        true,
+        true,
+      );
     },
     380,
     21,
@@ -471,21 +492,22 @@ const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
 function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
   const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
-    label("确认操作", 19, 6, 280, 27, ink, 14, true);
-    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, quiet, 13, false, true);
+    wave(rounded, 19, 20);
+    label("确认操作", 52, 6, 247, 27, night, 14, true);
+    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, capsule.muted, 13, false, true);
     lines.forEach((line, i) => label(line, 19, 34 + i * 23, 426, 25));
     if (offerVisual) {
-      rounded(14, y, 104, 35, 10, ink);
-      label("取消", 14, y, 104, 35, night, 14, true, true);
-      rounded(127, y, 148, 35, 10, well);
-      label("仅控件", 127, y, 148, 35, 0xffffff, 14, true, true);
-      rounded(284, y, 166, 35, 10, well);
-      label("控件＋画面", 284, y, 166, 35, 0xffd5a0, 14, true, true);
+      rounded(14, y, 104, 35, 10, night);
+      label("取消", 14, y, 104, 35, capsule.background, 14, true, true);
+      rounded(127, y, 148, 35, 10, capsule.fill);
+      label("仅控件", 127, y, 148, 35, night, 14, true, true);
+      rounded(284, y, 166, 35, 10, capsule.fill);
+      label("控件＋画面", 284, y, 166, 35, capsule.warning, 14, true, true);
       return;
     }
-    rounded(14, y, 212, 35, 11, ink);
-    label("取消", 14, y, 212, 35, night, 14, true, true);
-    rounded(236, y, 214, 35, 11, well);
+    rounded(14, y, 212, 35, 11, night);
+    label("取消", 14, y, 212, 35, capsule.background, 14, true, true);
+    rounded(236, y, 214, 35, 11, capsule.fill);
     label(
       voiceGrant
         ? "仅本次会话"
@@ -496,7 +518,7 @@ function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
       y,
       214,
       35,
-      0xffd5a0,
+      capsule.warning,
       14,
       true,
       true,
@@ -538,7 +560,7 @@ export function createPalette(win, post) {
     surface ||= win.CreateWindowExW(
       layerStyle,
       "STATIC",
-      "DSH-Sky",
+      mode === "standby" ? "DSH-Sky · " + startLabel : "DSH-Sky",
       0x80000100,
       0,
       0,
@@ -593,11 +615,14 @@ export function createPalette(win, post) {
       } else reading = undefined;
     }
     const px = (n) => Math.round(n * scale);
-    const image = onboarding
-      ? onboardingImage(win, scale, voice === "cloud")
-      : confirm
-        ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
-        : paletteImage(win, scale, voice, reading, isError, mode);
+    const image =
+      mode === "standby"
+        ? standbyImage(win, scale)
+        : onboarding
+          ? onboardingImage(win, scale, voice === "cloud")
+          : confirm
+            ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
+            : paletteImage(win, scale, voice, reading, isError, mode);
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
     );
@@ -684,8 +709,13 @@ export function createPalette(win, post) {
       id = message.id;
       mode = "text";
       voice = "off";
+      if (message.mode === "standby") {
+        mode = "standby";
+        return render();
+      }
     } else if (message.id !== id) return;
     if (message.value === "close") return dispose();
+    if (mode === "standby") return;
     if (message.value === "cancelConfirm") {
       // Barge-in retires this prompt, not the palette or the live stop bar.
       if (confirm) hide();
@@ -809,7 +839,7 @@ export function createPalette(win, post) {
       });
       return;
     }
-    if (action === "close") {
+    if (action === "close" || (mode === "standby" && action === "restart")) {
       const event = { type: "action", id, action };
       dispose();
       post(event);
@@ -875,6 +905,12 @@ export function createPalette(win, post) {
     post({ type: "action", id, action, ...(text ? { text } : {}) });
   }
   function hit(x, y) {
+    if (mode === "standby") {
+      if (y < 4 || y >= 38) return;
+      if (x >= 5 && x < standbyWidth - 43) return "restart";
+      if (x >= standbyWidth - 38 && x < standbyWidth - 4) return "close";
+      return;
+    }
     if (onboarding) {
       if (y < onboardingTop || y >= onboardingTop + 36) return;
       if (x >= 17 && x < 177) return "decline";
@@ -944,6 +980,7 @@ export function createPalette(win, post) {
         action === "approve" ||
         action === "approveVisual" ||
         action === "control" ||
+        action === "restart" ||
         (action && entries[mode]?.[0] === action)
       ) {
         // Query the origin of this particular queued pointer event. Reject
@@ -972,10 +1009,12 @@ export function createPalette(win, post) {
     win.DispatchMessageW(msg);
     return true;
   }
-  function dismiss() {
-    if (!surface) return false;
-    // The global stop also ends a live microphone loop during confirmation.
-    const event = { type: "action", id, action: "close" };
+  function dismiss(action = "close") {
+    // The status layer owns pointer stops while the editor itself is hidden.
+    // A standby hotkey goes back to the host as a fresh wake instead.
+    if (!id || mode === "standby" || (!surface && action !== "stop"))
+      return false;
+    const event = { type: "action", id, action };
     dispose();
     post(event);
     return true;

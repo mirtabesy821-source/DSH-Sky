@@ -141,26 +141,39 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
     engine.clear();
     notify(action);
   }
+  function standby() {
+    // Retire the entire session first. This fresh ID owns only the start
+    // and dismiss targets, with no speech lookup, capture or CUA warm-up.
+    close();
+    desk = { id: randomUUID(), voice: "off", mode: "standby" };
+    palette("open", "", { mode: "standby" });
+  }
   function fail(reason) {
     if (closed) return;
     close("suspend");
     state = reason === "conflict" ? "conflict" : "unsupported";
     notify("suspend");
   }
-  function open(hotkey, intent) {
+  function open(source, intent) {
     if (state !== "ready") return false;
-    if (desk) close();
+    if (desk?.mode === "standby") palette("close");
+    else if (desk) close();
     touch();
     desk = {
       id: randomUUID(),
       voice: "off",
       mode: "loading",
-      hotkey,
+      source,
       intent,
       opened: Date.now(),
     };
     palette("open", "", { mode: "loading" });
-    notify("open", { id: desk.id, hotkey, intent });
+    notify("open", {
+      id: desk.id,
+      hotkey: source === "hotkey",
+      restart: source === "standby",
+      intent,
+    });
     // A slow or disconnected renderer must never start a delayed recording.
     handshake = setTimeout(() => {
       if (desk?.mode !== "loading" || job) return;
@@ -545,10 +558,16 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
     if (state !== "ready") return;
     if (msg.type === "shown") return pending?.(true, msg.value);
     if (msg.type === "suspend") return close("suspend");
-    if (msg.type === "wake") return desk ? close() : open(true);
+    if (msg.type === "wake")
+      return desk && desk.mode !== "standby" ? close() : open("hotkey");
     if (msg.type !== "action" || !desk || msg.id !== desk.id) return;
     const action = msg.action;
-    if (action === "close" || action === "stop") return close();
+    if (action === "close") return close();
+    if (desk.mode === "standby") {
+      if (action === "restart") open("standby");
+      return;
+    }
+    if (action === "stop") return standby();
     if (
       ["approve", "decline", "approveVisual"].includes(action) &&
       approval?.id !== msg.approvalId
@@ -646,7 +665,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
             ))
         )
           return reply(400);
-        open(false, intent);
+        open("toolbar", intent);
         return reply(200);
       }
       if (!desk || req.headers["x-dsh-sky-id"] !== desk.id) return reply(409);
@@ -686,7 +705,7 @@ export function createWake(worker, engine, vision, control, prepare, consent) {
           );
         if (mode === "unified") {
           if (
-            (!desk.hotkey &&
+            (desk.source === "toolbar" &&
               (!desk.intent ||
                 desk.intent !== req.headers["x-dsh-sky-intent"])) ||
             Date.now() - desk.opened > 8000

@@ -37,6 +37,7 @@ async function fixture(
   } = {},
 ) {
   const worker = new EventEmitter();
+  const clear = t.mock.fn();
   const sent = [],
     controls = [],
     questions = [],
@@ -50,7 +51,7 @@ async function fixture(
         questions.push(options);
         return ask ? ask(options) : "模型回答中包含点击下一页。";
       },
-      clear() {},
+      clear,
     },
     {
       status(label) {
@@ -123,15 +124,23 @@ async function fixture(
     shown(state);
     return response;
   }
-  async function open({ toolbar = false, intent } = {}) {
+  async function open({ toolbar = false, intent, restartFrom } = {}) {
     job = undefined;
     if (toolbar) {
       assert.equal((await request("open", null, { intent })).status, 200);
+    } else if (restartFrom) {
+      emit("action", { action: "restart", id: restartFrom });
     } else emit("wake");
     const event = await request("poll");
     assert.equal(event.action, "open");
-    assert.equal(event.hotkey, !toolbar);
-    assert.equal(event.intent, intent);
+    if (restartFrom) {
+      assert.equal(event.restart, true);
+      assert.notEqual(event.id, id);
+      assert.notEqual(event.id, restartFrom);
+    } else {
+      assert.equal(event.hotkey, !toolbar);
+      assert.equal(event.intent, intent);
+    }
     assert.match(event.id, uuid);
     id = event.id;
     return id;
@@ -173,6 +182,8 @@ async function fixture(
   }
   return {
     host,
+    emit,
+    clear,
     sent,
     controls,
     questions,
@@ -647,6 +658,161 @@ async function share(h) {
   assert.equal(h.questions.at(-1).readOnly, true);
   assert.equal(h.questions.at(-1).seq, 1);
 }
+async function standby(h) {
+  const active = await h.request("poll");
+  const cleared = h.clear.mock.callCount();
+  const waiting = h.request("poll", null, { since: active.cursor });
+  h.action("stop");
+  const event = await waiting;
+  assert.equal(event.action, "stop");
+  assert.equal(event.job, undefined);
+  assert.equal(h.host.describe(active.job), null);
+  assert.ok(h.clear.mock.callCount() > cleared);
+  assert.equal(h.visible.at(-1), "idle");
+  const capsule = h.sent.findLast((m) => m.type === "palette");
+  assert.equal(capsule.value, "open");
+  assert.equal(capsule.mode, "standby");
+  assert.equal(capsule.voice, "off");
+  assert.match(capsule.id, uuid);
+  assert.notEqual(capsule.id, active.id);
+  return capsule.id;
+}
+
+test("the native stop button leaves a silent, untimed capsule with no window access", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = await fixture(t);
+  const job = await h.begin();
+  await share(h);
+  assert.ok(h.host.active(job));
+  const id = await standby(h);
+  assert.equal(h.host.active(job), false);
+  assert.equal((await h.request("voiceView", frame(2))).status, 409);
+  assert.equal((await h.request("ready", null, { id })).status, 409);
+  assert.notEqual((await h.request("restart", null, { id })).status, 200);
+  h.action("restart"); // Previous session ID.
+  for (const action of ["unified", "mic", "control", "send"])
+    h.emit("action", { action, id });
+  t.mock.timers.tick(20 * 60 * 1000);
+  assert.equal((await h.request("poll")).action, "stop");
+
+  await h.open({ restartFrom: id });
+  assert.equal((await h.request("poll")).job, undefined);
+  await h.ready();
+  assert.equal(h.approval(), undefined);
+  const next = await h.session();
+  assert.notEqual(next, job);
+  assert.equal((await h.edge(1)).status, 409);
+  assert.equal((await h.status("unified")).status, 200);
+  assert.equal((await h.status("unifiedSharing")).status, 409);
+  assert.ok((await h.request("voiceView", frame(1))).status >= 400);
+  assert.equal(h.questions.length, 1);
+});
+
+test("the shortcut and a fresh toolbar gesture can still wake from standby", async (t) => {
+  const h = await fixture(t);
+  await h.begin();
+  for (const toolbar of [false, true]) {
+    const id = await standby(h);
+    const intent = toolbar ? randomUUID() : undefined;
+    const next = await h.open({ toolbar, intent });
+    assert.notEqual(next, id);
+    await h.ready({ intent });
+    assert.equal(h.approval(), undefined);
+    await h.session();
+    assert.equal((await h.status("unified")).status, 200);
+  }
+  await standby(h);
+  await h.open({ toolbar: true, intent: randomUUID() });
+  await h.ready({ intent: randomUUID() });
+  assert.equal((await h.request("poll")).job, undefined);
+  assert.equal(h.sent.at(-1).value, "error");
+});
+
+test("a native stop cancels pending control and old approvals cannot transfer on restart", async (t) => {
+  const decisions = [];
+  const h = await fixture(t, {
+    async run({ confirm, signal }) {
+      const ok = await confirm("是否授权窗口？", {
+        appGrant: true,
+        voiceGrant: true,
+      });
+      decisions.push(ok);
+      signal.throwIfAborted();
+      return "已处理。";
+    },
+  });
+  await h.begin();
+  const pending = h.say(1, "点击下一页");
+  await tick();
+  const old = h.approval();
+  assert.equal(old.appGrant, true);
+  const id = await standby(h);
+  assert.notEqual((await pending).status, 200);
+  assert.equal(h.controls[0].signal.aborted, true);
+  assert.deepEqual(decisions, [false]);
+
+  await h.open({ restartFrom: id });
+  await h.ready();
+  await h.session();
+  assert.equal((await h.status("unified")).status, 200);
+  const next = h.say(1, "点击下一页");
+  await tick();
+  const prompt = h.approval();
+  assert.equal(prompt.appGrant, true);
+  assert.notEqual(h.controls[1].voiceGrants, h.controls[0].voiceGrants);
+  h.action("approve", old.approvalId);
+  h.emit("action", { action: "approve", id, approvalId: prompt.approvalId });
+  await tick();
+  assert.deepEqual(decisions, [false]);
+  h.action("approve", prompt.approvalId);
+  assert.equal((await next).status, 200);
+  assert.deepEqual(decisions, [false, true]);
+});
+
+test("a standby restart asks again when the selected voice service changes", async (t) => {
+  const h = await fixture(t);
+  await h.begin();
+  const old = h.approval();
+  await h.open({ restartFrom: await standby(h) });
+  await h.ready({ voice: "cloud", provider: "deepseek-asr" });
+  const prompt = h.approval();
+  assert.equal(prompt.onboarding, true);
+  assert.equal(prompt.voice, "cloud");
+  h.action("approve", old.approvalId);
+  await tick();
+  assert.equal((await h.request("poll")).job, undefined);
+  await h.start();
+  assert.equal((await h.request("poll")).consent, "cloud");
+});
+
+test("dismiss, lock and revoke remove the standby capsule and retire its restart button", async (t) => {
+  for (const kind of ["close", "suspend", "revoke"]) {
+    const h = await fixture(t);
+    await h.begin();
+    const id = await standby(h);
+    if (kind === "close") h.emit("action", { action: "close", id });
+    else if (kind === "suspend") h.emit("suspend");
+    else assert.equal((await h.request("revoke")).status, 200);
+    const last = h.sent.findLast((m) => m.type === "palette");
+    assert.equal(last.id, id);
+    assert.equal(last.value, "close");
+    h.emit("action", { action: "restart", id });
+    const event = await h.request("poll");
+    assert.notEqual(event.action, "open");
+    assert.equal(event.job, undefined);
+    assert.equal(event.consent, kind === "revoke" ? "off" : "local");
+  }
+});
+
+test("the global shortcut still closes an active voice session without leaving a capsule", async (t) => {
+  const h = await fixture(t);
+  const job = await h.begin();
+  h.emit("wake");
+  assert.equal(h.host.describe(job), null);
+  assert.equal((await h.request("poll")).action, "stop");
+  assert.equal(h.sent.findLast((m) => m.type === "palette").value, "close");
+});
+
 test("a shared question needs an approved view, control needs release and a new dispatch", async (t) => {
   const h = await fixture(t);
   const job = await h.begin();

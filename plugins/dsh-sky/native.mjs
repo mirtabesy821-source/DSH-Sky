@@ -209,6 +209,7 @@ export function startNative(port, win) {
       let suspend = now - last > 2000;
       last = now;
       let wake = false;
+      let stop = false;
       let reposition = false;
       for (let i = 0; i < 64 && win.PeekMessageW(msg, 0, 0, 0, 1); i++) {
         const target = msg.readBigUInt64LE(0);
@@ -229,11 +230,11 @@ export function startNative(port, win) {
           else if (type === 0x218 && id === 4)
             suspend = true; // PBT_APMSUSPEND
           else if (type === 0x201 && active)
-            wake = true; // WM_LBUTTONDOWN
+            stop = true; // WM_LBUTTONDOWN ends this session, never starts one.
           else if (type === 0x02e0 || type === 0x7e || type === 0x1a)
             reposition = true; // DPI, display or work area
           else win.DispatchMessageW(msg);
-        } else if (!suspend && !wake) palette.message(msg);
+        } else if (!suspend && !wake && !stop) palette.message(msg);
       }
       if (suspend) {
         if (!show(win, hwnd, "idle")) return dispose("unsupported");
@@ -249,7 +250,11 @@ export function startNative(port, win) {
           (reposition && !show(win, hwnd, active, caption)))
       )
         return dispose("unsupported");
-      if (wake && !palette.dismiss()) action = { type: "wake" };
+      if (stop) {
+        // A click wins over a pending approval or a hotkey in the same batch.
+        action = undefined;
+        palette.dismiss("stop");
+      } else if (wake && !palette.dismiss()) action = { type: "wake" };
       if (action) {
         port.postMessage(action);
         action = undefined;

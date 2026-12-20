@@ -4,11 +4,13 @@
 
 **Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.3` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.10.0-beta.4` · [MIT](LICENSE)
 
-> **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges. Select **允许并开始** (Allow and start). Speak when the bar shows that it’s listening. Future activations start the microphone directly. Click anywhere on the voice bar or press the shortcut again to stop.
+> **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges on the white consent card. Select **允许并开始** (Allow and start). Speak when the bar shows “Listening”. Each time you open continuous voice control, the microphone starts immediately if the provider and language still match your saved consent.
 
-<img src="docs/media/dsh-sky-listening-en.png" alt="Compact listening bar with waveform, current microphone status and stop button" width="234">
+<img src="docs/media/dsh-sky-listening-en.png" alt="Compact listening bar with waveform, current microphone status and stop button" width="234"> &nbsp; <img src="docs/media/dsh-sky-standby-en.png" alt="White standby bar with the microphone off, a start control and a close button" width="234">
+
+**Click the active voice bar or its stop button to enter standby.** This ends the task, turns off the microphone, stops sharing and clears the session’s app and window permissions. Select **Click to start** or press the shortcut to reopen the current default mode. Select **×** to dismiss the bar.
 
 ## Try one continuous session
 
@@ -20,7 +22,7 @@ Open a long test document with a visible search button and no private content. T
 | `请框出搜索按钮` · Highlight the search button | The model receives your question and selected keyframes and tries to mark the button. |
 | `点击标注` · Click the highlight | For multiple highlights, specify one, such as `点击第一个标注` (click the first). A click requires separate approval and a fresh screen check. |
 | `向下滚动` · Scroll down | Sharing ends before the plugin requests control of the window. The microphone stays on. |
-| `停止` · Stop | After transcription, end the session and clear its window and task permissions. The next activation can still start the microphone. |
+| `停止` · Stop | After transcription, the session ends, the bar closes and the plugin clears the session’s app and window permissions. |
 
 **Prefer typing?** In **Settings → DSH-Sky → 默认入口** (Default mode), choose **文字问答** (Text Q&A). [See the other modes](#other-entry-points)
 
@@ -44,7 +46,8 @@ Open a long test document with a visible search button and no private content. T
 | Pause and resume | `暂停` → `继续` | Hold pending actions while the task timer keeps running. |
 | Cancel work | `取消` or `停止任务` | Clear the task and queue. Listening and any active share continue. |
 | Stop sharing | `结束共享` | Release the window and keep listening. |
-| End immediately | **Ctrl + Alt + J** or click the status bar | End the session without waiting for transcription. Actions already sent cannot be undone. |
+| Stop and stay in standby | Click the active voice bar or its stop button | End the session immediately and leave the start control visible. Actions already sent cannot be undone. |
+| Stop and dismiss | Press **Ctrl + Alt + J** during a session | Close the bar immediately. Locking the PC, putting it to sleep or revoking voice consent also closes the bar. Listening never resumes automatically. |
 
 **Permissions and limits**　Check each app’s window on first use. When explicitly offered, controls-only consent may carry over for eligible navigation such as paging and scrolling in that same window. This excludes typing, images and sensitive actions. A session lasts up to **10 minutes or 120 speech segments**. Each task allows **2 minutes and 16 steps**, each share **2 minutes and 8 turns**. [Full command guide in Chinese](plugins/dsh-sky/README.md#语音操控)
 
@@ -85,7 +88,7 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 
 ### Cross-app benchmarks
 
-**0.9.0-beta.4 · Controls-only navigation**　This timing replay covers the previous build’s Excel and Word test. DeepSeek Flash chose the tab at every step. The microphone was off.
+**0.9.0-beta.4 · Controls-only navigation**　This timing replay covers the Excel and Word test on that version. DeepSeek Flash chose the tab at every step. The microphone was off.
 
 [![Timing replay of seven tab selections alternating between Excel and Word, including final verification at 9.497 seconds](docs/media/dsh-sky-replay.gif)](docs/media/dsh-sky-replay.mp4)
 
@@ -95,14 +98,14 @@ The first run took **9.497 seconds** from submission to final verification. The 
 
 **All 28 selections across four runs were verified. Of the 24 cross-app intervals, 18 took 0.5–1 second.** On one Windows PC, two preapproved Office windows were already open with offline test documents. DeepSeek Flash chose from eight real controls at each step with reasoning off. The test covered one fixed seven-tab route with no screenshots or microphone input.
 
-| beta.4 timing | Samples | Mean | Within 0.5–1 s |
+| 0.9.0-beta.4 timing | Samples | Mean | Within 0.5–1 s |
 | --- | ---: | ---: | ---: |
 | Submit task → first Excel receipt | 4 | 3.709 s | 0/4 |
 | First switch from Excel to Word | 4 | 1.612 s | 0/4 |
 | Both windows already observed, steps 3–7 | 20 | 0.810 s | 18/20 |
 | **All cross-app intervals, steps 2–7** | **24** | **0.944 s** | **18/24** |
 
-The median cross-app interval was **0.807 s**, P95 **1.598 s** and the slowest **2.037 s**. Two runs of beta.3 averaged 1.733 s on the same route. Opening the second app’s control tree still takes time. Subsecond switching remains inconsistent.
+The median cross-app interval was **0.807 s**, P95 **1.598 s** and the slowest **2.037 s**. Two runs of 0.9.0-beta.3 averaged 1.733 s on the same route. Opening the second app’s control tree still takes time. Subsecond switching remains inconsistent.
 
 Intervals measure the time between successive action receipts. The UI may still be rendering. App launch, human approval time and about 1.522 s of MCP warm-up per run are excluded. Six earlier development runs stopped at step two. [See the test record](docs/benchmarks/dsh-sky/README.md#english). These timings do not predict performance on visual tasks, document editing or other apps.
 
@@ -138,7 +141,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 | Question | Design trade-off |
 | --- | --- |
-| Why wait if the model is fast? | Steps 3–7 averaged 810 ms in the beta.4 Office test. Decisions took 297 ms, observation 166 ms, validation and dispatch 274 ms, and other checks, switching and logging 73 ms. The first Word observation alone averaged 816 ms. Preconnecting saves some setup time, but the initial read still has to happen. |
+| Why wait if the model is fast? | Steps 3–7 averaged 810 ms in the 0.9.0-beta.4 Office test. Decisions took 297 ms, observation 166 ms, validation and dispatch 274 ms, and other checks, switching and logging 73 ms. The first Word observation alone averaged 816 ms. Preconnecting saves some setup time, but the initial read still has to happen. |
 | What if the model declares success early? | Eligible ordered navigation permits one extra decision only before dispatch, with a unique target and an unchanged fresh observation. That call may cost extra. An explicit stop or uncertain dispatch ends the task. |
 | Did Windows change focus or did the user take over? | Focusing an Office window can advance the last-input timestamp. During handoff the plugin briefly checks device headers without reading key values or cursor coordinates. Physical input, extra events or unrelated windows stop the task. Identical software-generated signals may still be misclassified. [Handoff logic](plugins/dsh-sky/backend/src/handoff.rs) |
 | Can it act halfway through a spoken command? | This integration transcribes speech in segments and sends text and images per request. Voice control keeps listening during execution. Speech detection can pause the next action, but adding or replacing a task requires the transcript. |
@@ -147,7 +150,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 This compares documented behavior from [OpenAI’s Skydive guide](https://learn.chatgpt.com/docs/features/skydive) and [technical overview](https://openai.com/index/meet-skydive/). We have no head-to-head timing test on the same hardware.
 
-| Experience | DSH-Sky 0.10.0-beta.3 | OpenAI Skydive |
+| Experience | DSH-Sky 0.10.0-beta.4 | OpenAI Skydive |
 | --- | --- | --- |
 | Access | Background plugin for DeepSeek Harness on Windows x64 | ChatGPT desktop app on macOS and Windows |
 | Screen | Controls-only tasks skip screenshots. Visual actions use an on-demand window image. Live Q&A takes up to three frames per turn. | Continuous desktop video, including while actions are running |
