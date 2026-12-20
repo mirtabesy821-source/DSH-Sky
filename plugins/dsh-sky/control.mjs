@@ -65,10 +65,18 @@ function validGoal(text) {
 // parser does not turn an open-ended task into exact control-name matching.
 const explicitControl = /^(?:电脑操作|执行操作|操作电脑)[，,：:\s]*/u;
 function controlGoal(text, general = false) {
-  const forced = general === true || explicitControl.test(text);
-  const task = forced ? text.replace(explicitControl, "").trim() : text;
-  if (forced && !task) throw Error("请说明要执行的电脑操作。");
-  const goal = forced ? "电脑操作：" + task : task;
+  const explicit = general === true || explicitControl.test(text);
+  const task = explicit ? text.replace(explicitControl, "").trim() : text;
+  if (explicit && !task) throw Error("请说明要执行的电脑操作。");
+  let forced = explicit || needsVisualRoute(task);
+  let goal = forced ? "电脑操作：" + task : task;
+  // An automatic route choice must never reject a task that fit before the
+  // marker made the backend's 500-character goal limit. Fall back to the
+  // original goal when only the marker would overflow it.
+  if (!validGoal(goal) && !explicit) {
+    forced = false;
+    goal = task;
+  }
   if (!validGoal(goal))
     throw Error("任务过长，无法按画面规划；请缩短到 495 个字符以内。");
   return { text: task, goal, forced };
@@ -142,6 +150,45 @@ function completeTarget(target) {
 }
 const navigationLabel =
   /^(?:下一页|上一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新|next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoomin|zoomout)$/i;
+// Keep the ordered route for the navigation vocabulary it was built and
+// benchmarked for. Other named cross-app targets use the visual planner by
+// default instead of failing on an exact UIA name.
+function fastNavigationTarget(label, officeContext) {
+  const raw = label.replace(/^[「“"']|[」”"']$/gu, "").trim();
+  if (navigationLabel.test(raw)) return true;
+  const phrase = /^表示(.+)的(按钮|选项卡)$/u.exec(raw);
+  if (!phrase) return false;
+  const name = phrase[1].trim();
+  return phrase[2] === "按钮"
+    ? navigationLabel.test(name)
+    : officeContext && tabName.test(name);
+}
+function needsVisualRoute(text) {
+  const goal = text
+    .trim()
+    .replace(/^(?:请\s*)?(?:帮我\s*)?先?/, "")
+    .replace(/。$/, "")
+    .trim();
+  const appScope =
+    /(?:^|[，,；;])\s*(?:切到|切换到|切换至|回到|返回)\s*[^，,；;]{1,48}/u.test(
+      goal,
+    ) ||
+    /(?:^|[，,；;])\s*在\s*(?!当前窗口|本窗口|这个窗口)[^，,；;]{1,48}?(?:中|里|内)?\s*(?:点击|单击)/u.test(
+      goal,
+    );
+  if (!appScope) return false;
+  const labels = [];
+  for (const part of goal.split(/[，,；;]/)) {
+    const clause = part.trim().replace(/^(?:然后|再|接着|最后)\s*/u, "");
+    const click = /(?:点击|单击)\s*(.+)$/u.exec(clause);
+    if (!click) return false;
+    labels.push(click[1].trim().replace(/[。.!！]+$/u, ""));
+  }
+  if (labels.length < 2) return false;
+  const officeContext =
+    /(?:^|[^A-Za-z])(?:WINWORD|EXCEL|POWERPNT)\.EXE\b/i.test(goal);
+  return labels.some((label) => !fastNavigationTarget(label, officeContext));
+}
 // Narrow both the *request* and the eventual action. A planner cannot
 // upgrade a request for page navigation into a write or another click.
 function voiceNavigation(text, app, ordered) {

@@ -7,7 +7,7 @@ const {
 } = require("../plugins/dsh-sky/control.mjs");
 const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
 const windows = { skip: process.platform !== "win32" };
-test("explicit computer-operation goals bypass the narrowed route parser", () => {
+test("computer-operation goals choose the general planner when a route is not narrowed", () => {
   assert.deepEqual(controlGoal("点击搜索"), {
     text: "点击搜索",
     goal: "点击搜索",
@@ -23,6 +23,33 @@ test("explicit computer-operation goals bypass the narrowed route parser", () =>
     controlGoal("在微信里搜索张三", true).goal,
     "电脑操作：在微信里搜索张三",
   );
+  assert.equal(
+    controlGoal("在 Example.exe 点击搜索，然后切到记事本点击那个蓝色的按钮")
+      .forced,
+    true,
+  );
+  assert.equal(
+    controlGoal("在 Example.exe 点击 Next，切到记事本点击 Back").forced,
+    false,
+  );
+  assert.equal(
+    controlGoal(
+      "在 WINWORD.EXE 点击表示引用的选项卡；然后在 EXCEL.EXE 点击表示数据的选项卡",
+    ).forced,
+    false,
+  );
+  assert.equal(
+    controlGoal("在当前窗口，依次点击公式、视图、审阅、开始选项卡").forced,
+    false,
+  );
+  assert.equal(controlGoal("点击搜索，然后点击发送").forced, false);
+  const long = "在 A.exe 点击" + "甲".repeat(470) + "，然后切到 B.exe 点击按钮";
+  assert.equal(long.length, 496);
+  assert.deepEqual(controlGoal(long), {
+    text: long,
+    goal: long,
+    forced: false,
+  });
   assert.throws(() => controlGoal("电脑操作"), /说明/);
   assert.throws(() => controlGoal("电脑操作，" + "a".repeat(496)), /缩短/);
 });
@@ -1074,6 +1101,24 @@ test(
     f.located = { kind: "found", target: example, foreground: true };
     f.options.text =
       "电脑操作，在 Example.exe 中点击搜索，然后切到记事本点击搜索，再回到 Example.exe 点击搜索";
+    f.outputs.push({ action: "done", message: "请核对结果" });
+    await f.run();
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.submissions[0].navigation, undefined);
+    assert.equal(f.submissions[0].visual, true);
+    assert.equal(f.submissions[0].frames, 1);
+  },
+);
+test(
+  "complex cross-app routes default to screen planning",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.vision = true;
+    f.allow = "visual";
+    f.located = { kind: "found", target: example, foreground: true };
+    f.options.text =
+      "在 Example.exe 点击搜索，然后切到记事本点击那个蓝色的按钮";
     f.outputs.push({ action: "done", message: "请核对结果" });
     await f.run();
     assert.equal(f.submissions.length, 1);
