@@ -106,6 +106,8 @@ test("semantic button selection cannot plan completion, typing or switching", as
     navigation: true,
   };
   await infer(scope, options);
+  assert.match(state.calls[0].system, /Button/);
+  assert.match(state.calls[0].system, /TabItem/);
   assert.match(state.calls[0].system, /"click"/);
   assert.match(state.calls[0].system, /"stop"/);
   assert.doesNotMatch(state.calls[0].system, /"done"|"type"|"switch"/);

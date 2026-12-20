@@ -58,16 +58,24 @@ fn activity() -> Option<Activity> {
     }
 }
 const STOP: &str = "检测到用户接管或前台窗口切换，任务已停止。";
+const INPUT: &str = "检测到新的键鼠输入，任务已停止。";
+const FOCUS: &str = "前台窗口与授权窗口不符，任务已停止。";
 fn verify(guard: Option<Activity>, current: Option<Activity>) -> Result<(), &'static str> {
-    if guard.is_some() && guard != current {
-        Err(STOP)
-    } else {
-        Ok(())
+    if let Some(before) = guard {
+        let now = current.ok_or(STOP)?;
+        if before.tick != now.tick {
+            return Err(INPUT);
+        }
+        if before.window != now.window {
+            return Err(FOCUS);
+        }
     }
+    Ok(())
 }
 // UI Automation Invoke may itself activate a button's owner. Never pause
 // input monitoring for this. Accept at most one directed transfer and only
-// while the host is executing an explicitly ordered navigation action.
+// during an ordered navigation action or the initial binding of a newly
+// approved Office ribbon. Never accept an unrelated application or input.
 #[derive(Default)]
 struct Guard {
     armed: Option<Activity>,
@@ -75,6 +83,7 @@ struct Guard {
     foreground_until: Option<Instant>,
     vacancy: Option<Instant>,
     offered: bool,
+    ribbon: bool,
 }
 impl Guard {
     // While Windows changes foreground owners, GetForegroundWindow may
@@ -105,10 +114,14 @@ impl Guard {
             {
                 let at = Instant::now();
                 let first = *self.vacancy.get_or_insert(at);
-                if at <= until && at.duration_since(first) < Duration::from_millis(48) {
+                // Office may hold focus on a ribbon child while changing
+                // panels. This grace is idle-only and never accepts input,
+                // a third root or a command during a transition.
+                let grace = if self.ribbon { 200 } else { 48 };
+                if at <= until && at.duration_since(first) < Duration::from_millis(grace) {
                     return Ok(());
                 }
-                return Err(STOP);
+                return Err("窗口焦点未及时稳定，任务已停止。");
             }
         }
         self.check(sample)
@@ -117,12 +130,22 @@ impl Guard {
         if let Some((target, until)) = self.transfer {
             let before = self.armed.ok_or(STOP)?;
             let now = sample.ok_or(STOP)?;
-            if now.tick != before.tick || Instant::now() > until {
-                return Err(STOP);
+            if now.tick != before.tick {
+                return Err(INPUT);
+            }
+            if Instant::now() > until {
+                self.transfer = None;
+                return verify(self.armed, sample);
             }
             if now.window == target {
                 self.armed = Some(now);
                 self.transfer = None;
+                // The new root may briefly focus a ribbon child even after
+                // the root itself becomes foreground. Never extend the
+                // transfer deadline or allow focus back to the old owner.
+                if self.ribbon {
+                    self.foreground_until = Some(until);
+                }
             }
         }
         verify(self.armed, sample)
@@ -165,7 +188,10 @@ fn dispatch(req: Value, task: &mut Task, guard: &mut Guard) -> Reply {
     match req["op"].as_str() {
         Some("arm") => {
             let hwnd = req["hwnd"].as_u64().filter(|x| *x > 0).ok_or(STOP)?;
-            guard.arm(activity(), hwnd as usize, task.ordered_click())?;
+            let binding =
+                task.opening_ribbon() && guard.armed.is_some_and(|a| a.window != hwnd as usize);
+            guard.arm(activity(), hwnd as usize, task.ordered_click() || binding)?;
+            guard.ribbon = binding || task.selecting_tab();
             Ok(json!({"kind":"guarding"}))
         }
         Some("pause") => {
@@ -173,6 +199,16 @@ fn dispatch(req: Value, task: &mut Task, guard: &mut Guard) -> Reply {
             Ok(json!({"kind":"paused"}))
         }
         Some("check") if guard.armed.is_some() => Ok(json!({"kind":"guarding"})),
+        Some("seen") if task.opening_ribbon() => {
+            if guard.transfer.is_some() {
+                return Err(STOP);
+            }
+            guard.offered = false;
+            guard.vacancy = None;
+            guard.foreground_until = None;
+            guard.ribbon = false;
+            task.step(req)
+        }
         Some("acted") => {
             if guard.transfer.is_some() {
                 return Err(STOP);
@@ -180,6 +216,7 @@ fn dispatch(req: Value, task: &mut Task, guard: &mut Guard) -> Reply {
             let result = task.step(req)?;
             guard.foreground_until = None;
             guard.offered = false;
+            guard.ribbon = false;
             Ok(result)
         }
         _ => task.step(req),
@@ -238,6 +275,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn office_target_can_focus_a_child_after_gaining_the_foreground() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let child = |hwnd, root| hwnd == 20 && root == 14;
+        let mut g = Guard::default();
+        g.arm(sample(7, 12), 12, false).unwrap();
+        g.arm(sample(7, 12), 14, true).unwrap();
+        g.ribbon = true;
+        g.poll_with(sample(7, 14), child).unwrap();
+        g.poll_with(sample(7, 20), child).unwrap();
+        assert!(g.check(sample(7, 20)).is_err());
+        assert!(g.poll_with(sample(8, 20), child).is_err());
+        assert!(g.poll_with(sample(7, 12), child).is_err());
+        assert!(g.poll_with(sample(7, 45), child).is_err());
+        g.check(sample(7, 14)).unwrap();
+    }
+    #[test]
+    fn office_transitions_only_tolerate_transient_owned_focus_while_idle() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        let child = |hwnd, root| hwnd == 20 && root == 14;
+        let mut g = Guard::default();
+        g.arm(sample(7, 12), 12, false).unwrap();
+        g.arm(sample(7, 12), 14, true).unwrap();
+        g.ribbon = true;
+        g.vacancy = Some(Instant::now() - Duration::from_millis(60));
+        g.poll_with(sample(7, 20), child).unwrap();
+        assert!(g.check(sample(7, 20)).is_err());
+        assert!(g.poll_with(sample(8, 20), child).is_err());
+        assert!(g.poll_with(sample(7, 42), child).is_err());
+        g.vacancy = Some(Instant::now() - Duration::from_millis(210));
+        assert!(g.poll_with(sample(7, 20), child).is_err());
+        g.transfer = Some((14, Instant::now() - Duration::from_millis(1)));
+        g.check(sample(7, 12)).unwrap();
+        assert!(g.check(sample(7, 14)).is_err());
+    }
+    #[test]
+    fn stop_reasons_do_not_expose_input_or_handles() {
+        let sample = |tick, window| Some(Activity { tick, window });
+        assert_eq!(verify(sample(1, 10), sample(2, 10)), Err(INPUT));
+        assert_eq!(verify(sample(1, 10), sample(1, 20)), Err(FOCUS));
+        assert_eq!(verify(sample(1, 10), None), Err(STOP));
+    }
     #[test]
     fn foreground_invoke_tolerates_its_own_brief_button_focus_but_no_input() {
         let sample = |tick, window| Some(Activity { tick, window });

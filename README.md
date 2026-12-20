@@ -4,9 +4,11 @@
 
 [安装和使用](plugins/dsh-sky/README.md) · [架构与验证](docs/dsh-sky-plugin.md) · [权限与隐私](SECURITY.md#dsh-sky-native-plugin) · [MIT](LICENSE)
 
-DSH-Sky 0.9.0-beta.2 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
+DSH-Sky 0.9.0-beta.3 runs inside DeepSeek Harness Desktop for Windows. Its Rust task controller uses the built-in CUA MCP and the selected DeepSeek model. Your chats stay untouched.
 
 ## 跨应用连续点击（测试版）
+
+中文版 Office 可试「在 WINWORD.EXE 点击表示引用的选项卡；然后在 EXCEL.EXE 点击表示数据的选项卡；然后在 WINWORD.EXE 点击表示审阅的选项卡」。DeepSeek 每步选一个控件，Rust 负责顺序和结束。请把两个应用的功能区放在可见位置并逐个授权。控件名称和支持的操作取决于 Office 版本。
 
 先把两个窗口并排放好，在「电脑操作」里按顺序写明应用和按钮，例如「在 Reader.exe 中点击下一页，切到 Gallery.exe 中点击展开，回到 Reader.exe 中点击上一页」。替换成实际程序和按钮名。每个应用需单独确认。选择「仅控件」时，已授权窗口里可见的普通导航按钮可以直接调用。部分按钮会使窗口获得焦点。[操作条件与限制](plugins/dsh-sky/README.md#跨应用连续点击)
 

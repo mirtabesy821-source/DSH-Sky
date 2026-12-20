@@ -23,6 +23,7 @@ pub struct Task {
     app: String,
     nodes: Vec<Value>,
     history: Vec<String>,
+    visited_tabs: Vec<(String, String)>,
     pending: Value,
     last: String,
     visual: bool,
@@ -264,9 +265,116 @@ fn navigation_intent(name: &str) -> Option<&'static str> {
 }
 
 struct Destination {
-    app: String,
+    // None binds all steps to the user's current window. Never synthesize
+    // an application switch from a ribbon label.
+    app: Option<String>,
     label: String,
-    by_meaning: bool,
+    choice: Choice,
+}
+
+#[derive(PartialEq)]
+enum Choice {
+    Literal,
+    Button,
+    Tab,
+}
+
+impl Destination {
+    fn requested_tab(&self) -> Option<&str> {
+        self.label
+            .strip_prefix("表示")?
+            .strip_suffix("的选项卡")
+            .filter(|name| ribbon_tab(name))
+    }
+}
+
+// Office ribbon navigation excludes File, add-ins and contextual actions.
+// Exact UIA names are intentional. A partial title is never a tab alias.
+fn ribbon_tab(name: &str) -> bool {
+    matches!(
+        name,
+        "开始"
+            | "插入"
+            | "绘图"
+            | "设计"
+            | "布局"
+            | "页面布局"
+            | "引用"
+            | "邮件"
+            | "审阅"
+            | "视图"
+            | "公式"
+            | "数据"
+    )
+}
+
+fn office_app(app: &str) -> bool {
+    ["WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE"]
+        .iter()
+        .any(|file| file.eq_ignore_ascii_case(app))
+}
+
+fn click_label(s: &str) -> Option<&str> {
+    s.strip_prefix("点击")
+        .or_else(|| s.strip_prefix("单击"))
+        .map(str::trim)
+}
+
+// A request to return to a named tab permits just that return. A mention
+// in general prose, a negation or the model's own history grants nothing.
+fn requested_returns(goal: &str, tab: &str) -> usize {
+    goal.split(['，', ',', '；', ';', '。'])
+        .filter(|part| {
+            let clause = part.trim();
+            let s = clause
+                .strip_prefix("然后")
+                .or_else(|| clause.strip_prefix("最后"))
+                .unwrap_or(clause)
+                .trim_start();
+            ["切回", "返回", "回到", "再次点击", "再次选择", "重新选择"]
+                .iter()
+                .filter_map(|p| s.strip_prefix(p))
+                .any(|body| {
+                    let body = body.trim();
+                    literal(body.strip_suffix("选项卡").unwrap_or(body)) == Some(tab)
+                })
+        })
+        .count()
+}
+
+fn current_sequence(goal: &str) -> Option<&str> {
+    let s = goal.strip_prefix('在').unwrap_or(goal);
+    let body = ["当前窗口", "本窗口", "这个窗口"]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))?;
+    let body = body
+        .strip_prefix(['中', '内', '里'])
+        .unwrap_or(body)
+        .trim_start();
+    let body = body.strip_prefix(['，', ',']).unwrap_or(body).trim_start();
+    Some(
+        body.strip_prefix("依次")
+            .or_else(|| body.strip_prefix("按顺序"))
+            .unwrap_or(body)
+            .trim_start(),
+    )
+}
+
+fn tab_sequence(goal: &str) -> Option<Vec<Destination>> {
+    let names = click_label(goal)?.strip_suffix("选项卡")?;
+    let mut route = Vec::new();
+    for part in names.split('、') {
+        let name = literal(part)?;
+        if route.len() >= MAX_STEPS / 2 {
+            return None;
+        }
+        route.push(Destination {
+            app: None,
+            label: format!("表示{name}的选项卡"),
+            choice: Choice::Tab,
+        });
+    }
+    (route.len() >= 2).then_some(route)
 }
 
 // Parse only a complete user-authored list. Never infer future controls from
@@ -276,8 +384,13 @@ fn navigation(goal: &str) -> Option<Vec<Destination>> {
     let goal = goal.strip_prefix('请').unwrap_or(goal).trim_start();
     let goal = goal.strip_prefix("帮我").unwrap_or(goal).trim_start();
     let goal = goal.strip_prefix('先').unwrap_or(goal);
-    let mut route = Vec::new();
-    for part in goal.split(['，', ',']) {
+    let current = current_sequence(goal);
+    if let Some(sequence) = current.and_then(tab_sequence) {
+        return Some(sequence);
+    }
+    let goal = current.unwrap_or(goal);
+    let mut route: Vec<Destination> = Vec::new();
+    for part in goal.split(['，', ',', '；', ';']) {
         if route.len() >= MAX_STEPS / 2 {
             return None;
         }
@@ -289,39 +402,63 @@ fn navigation(goal: &str) -> Option<Vec<Destination>> {
                 .unwrap_or(clause)
                 .trim_start();
         }
-        let content = ["在", "切到", "切换到", "切换至", "回到", "返回"]
-            .iter()
-            .find_map(|prefix| clause.strip_prefix(prefix))?
-            .trim_start();
-        let (app, label) = content
-            .split_once("点击")
-            .or_else(|| content.split_once("单击"))?;
-        let app = app.trim_end();
-        let app = app
-            .strip_suffix(['中', '里', '内'])
-            .unwrap_or(app)
-            .trim_end();
-        if app.is_empty()
-            || app.chars().count() > 48
-            || !app
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-            || contains(
-                app,
-                &[
-                    "然后", "或者", "切换", "点击", "单击", "如果", "输入", "不要", "打开", "当前",
-                    "窗口",
-                ],
-            )
+        let (app, label) = if let Some(label) = click_label(clause) {
+            let app = if current.is_some() {
+                None
+            } else {
+                route.last()?.app.clone()
+            };
+            (app, label)
+        } else {
+            if current.is_some() {
+                return None;
+            }
+            let content = ["在", "切到", "切换到", "切换至", "回到", "返回"]
+                .iter()
+                .find_map(|prefix| clause.strip_prefix(prefix))?
+                .trim_start();
+            let (app, label) = content
+                .split_once("点击")
+                .or_else(|| content.split_once("单击"))?;
+            let app = app.trim_end();
+            let app = app
+                .strip_suffix(['中', '里', '内'])
+                .unwrap_or(app)
+                .trim_end();
+            if app.is_empty()
+                || app.chars().count() > 48
+                || !app
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+                || contains(
+                    app,
+                    &[
+                        "然后", "或者", "切换", "点击", "单击", "如果", "输入", "不要", "打开",
+                        "当前", "窗口",
+                    ],
+                )
+            {
+                return None;
+            }
+            (Some(app.to_string()), label.trim())
+        };
+        let choice = if label.starts_with("表示") && label.ends_with("的按钮") {
+            Choice::Button
+        } else if label.starts_with("表示") && label.ends_with("的选项卡") {
+            Choice::Tab
+        } else {
+            Choice::Literal
+        };
+        if app.is_none()
+            && choice == Choice::Literal
+            && navigation_intent(&normalized(label)).is_none()
         {
             return None;
         }
-        let label = label.trim();
-        let by_meaning = label.starts_with("表示") && label.ends_with("的按钮");
         route.push(Destination {
-            app: app.to_string(),
+            app,
             label: literal(label)?.to_string(),
-            by_meaning,
+            choice,
         });
     }
     (route.len() >= 2).then_some(route)
@@ -418,6 +555,7 @@ impl Task {
             app: String::new(),
             nodes: vec![],
             history: vec![],
+            visited_tabs: vec![],
             pending: Value::Null,
             last: String::new(),
             visual: false,
@@ -428,8 +566,30 @@ impl Task {
             reconsidering: false,
         }
     }
+    // The Windows CUA host may activate an application while binding it
+    // after consent, before it returns the first accessibility tree.
+    pub fn opening_ribbon(&self) -> bool {
+        self.phase == Phase::Observe
+            && !self.reconsidering
+            && self.cursor > 0
+            && self.route.get(self.cursor).is_some_and(|dest| {
+                dest.choice == Choice::Tab
+                    && dest.app.as_ref().is_some_and(|app| {
+                        office_app(app)
+                            && !self.route[..self.cursor].iter().any(|previous| {
+                                previous
+                                    .app
+                                    .as_ref()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(app))
+                            })
+                    })
+            })
+    }
     pub fn ordered_click(&self) -> bool {
         self.phase == Phase::Executing && self.route.get(self.cursor).is_some()
+    }
+    pub fn selecting_tab(&self) -> bool {
+        self.ordered_click() && self.route[self.cursor].choice == Choice::Tab
     }
     pub fn step(&mut self, req: Value) -> Reply {
         let result = self.advance(req);
@@ -443,8 +603,17 @@ impl Task {
             (Phase::Idle, Some("start")) => {
                 self.goal = small(&req["goal"], 500)?.trim().to_owned();
                 if let Some(route) = navigation(&self.goal) {
+                    if route.iter().any(|step| {
+                        step.choice == Choice::Tab
+                            && (step.requested_tab().is_none()
+                                || step.app.as_deref().is_some_and(|file| !office_app(file)))
+                    }) {
+                        return Err("此任务只支持 Office 的普通导航选项卡。");
+                    }
                     self.route = route;
-                    return self.validate(&json!({"action":"switch","app":self.route[0].app}));
+                    if let Some(app) = &self.route[0].app {
+                        return self.validate(&json!({"action":"switch","app":app}));
+                    }
                 }
                 self.phase = Phase::Observe;
                 Ok(json!({"kind":"observe"}))
@@ -458,11 +627,15 @@ impl Task {
             (Phase::Executing, Some("acted")) | (Phase::Switching, Some("switched")) => {
                 self.history.push(self.last.clone());
                 if self.phase == Phase::Executing && !self.route.is_empty() {
-                    let previous = &self.route[self.cursor].app;
+                    let previous = self.route[self.cursor].app.as_deref();
                     self.reconsidering = false;
                     self.cursor += 1;
-                    if let Some(Destination { app, .. }) = self.route.get(self.cursor) {
-                        if !previous.eq_ignore_ascii_case(app) {
+                    if let Some(app) = self
+                        .route
+                        .get(self.cursor)
+                        .and_then(|next| next.app.as_deref())
+                    {
+                        if !previous.is_some_and(|s| s.eq_ignore_ascii_case(app)) {
                             return self.validate(&json!({"action":"switch","app":app}));
                         }
                     }
@@ -478,6 +651,20 @@ impl Task {
         let nodes = req["nodes"].as_array().ok_or(INVALID)?;
         let fast = flag(req, "fast")?;
         self.visual = flag(req, "visual")?;
+        if let Some(dest) = self.route.get(self.cursor).or_else(|| self.route.last()) {
+            match &dest.app {
+                None if !self.app.is_empty() && !app.eq_ignore_ascii_case(&self.app) => {
+                    return Err(UNSAFE)
+                }
+                Some(file)
+                    if file.to_ascii_lowercase().ends_with(".exe")
+                        && !app.eq_ignore_ascii_case(file) =>
+                {
+                    return Err(UNSAFE)
+                }
+                _ => {}
+            }
+        }
         if self.reconsidering && (self.visual || app != self.app || nodes != &self.nodes) {
             return Err("重新核对时窗口或控件已变化，未点击。");
         }
@@ -520,16 +707,16 @@ impl Task {
             self.nodes.push(item.clone());
         }
         if !self.route.is_empty() {
-            let Some(Destination {
-                label, by_meaning, ..
-            }) = self.route.get(self.cursor)
-            else {
+            let Some(Destination { label, choice, .. }) = self.route.get(self.cursor) else {
                 return self.validate(&json!({"action":"done","message":format!("已投递 {} 次点击，请核对窗口中的结果。",self.cursor)}));
             };
             // Explicitly descriptive clauses may ask the model for a single
-            // visible navigation button. Neither app order nor completion is
+            // visible control. Neither app order nor completion is
             // model-controlled, and a missing literal is never guessed.
-            if *by_meaning {
+            if *choice != Choice::Literal {
+                if *choice == Choice::Tab && self.navigation_target().is_none() {
+                    return Err("未找到唯一匹配的普通 Office 选项卡，已停止。");
+                }
                 let goal = if self.reconsidering {
                     format!("这一步尚未执行。重新核对{}，只选一个匹配项。", label)
                 } else {
@@ -542,7 +729,7 @@ impl Task {
                     return Err("窗口控件信息过长，请缩小操作范围。");
                 }
                 self.phase = Phase::Plan;
-                return Ok(json!({"kind":"plan","input":input,"count":self.history.len()}));
+                return Ok(json!({"kind":"plan","input":input,"count":self.cursor}));
             }
             let index = unique(&self.nodes, |n| {
                 n["name"] == *label
@@ -578,8 +765,25 @@ impl Task {
     }
     // A semantic match is a veto check only. A model must still select the
     // correct index before we can dispatch anything.
-    fn navigation_button(&self) -> Option<usize> {
+    fn navigation_target(&self) -> Option<usize> {
         let step = self.route.get(self.cursor)?;
+        if step.choice == Choice::Tab {
+            let tab = step.requested_tab()?;
+            if !office_app(&self.app) {
+                return None;
+            }
+            // A cosmetically different duplicate can veto, never authorize.
+            return unique(&self.nodes, |node| {
+                node["role"] == "TabItem"
+                    && node["name"]
+                        .as_str()
+                        .is_some_and(|name| normalized(name) == tab)
+            })
+            .filter(|&i| self.nodes[i]["name"] == tab);
+        }
+        if step.choice != Choice::Button {
+            return None;
+        }
         let intended = step.label.strip_prefix("表示")?.strip_suffix("的按钮")?;
         let meaning = navigation_intent(&normalized(intended))?;
         unique(&self.nodes, |node| {
@@ -604,13 +808,13 @@ impl Task {
                 && obj["action"] == "done"
                 && obj.as_object().is_some_and(|v| v.len() == 2)
                 && small(&obj["message"], 400).is_ok()
-                && self.navigation_button().is_some()
+                && self.navigation_target().is_some()
             {
                 self.reconsidering = true;
                 self.phase = Phase::Observe;
                 return Ok(json!({"kind":"observe"}));
             }
-            return Err("模型未确定当前导航按钮，跨应用任务未完成。");
+            return Err("模型未确定当前导航控件，有序任务未完成。");
         }
         self.validate(&obj)
     }
@@ -659,7 +863,12 @@ impl Task {
         if kind == "done" && fields == 2 {
             let message = small(&obj["message"], 400)?;
             self.phase = Phase::Stopped;
-            return Ok(json!({"kind":"done","message":message,"count":self.history.len()}));
+            let count = if self.route.is_empty() {
+                self.history.len()
+            } else {
+                self.cursor
+            };
+            return Ok(json!({"kind":"done","message":message,"count":count}));
         }
         if self.history.len() >= MAX_STEPS {
             return Err("本次任务已达 16 步，已停止。");
@@ -739,15 +948,35 @@ impl Task {
                         | "zoomin"
                         | "zoomout"
                 );
-                if self.route.get(self.cursor).is_some_and(|s| s.by_meaning)
-                    && (risky || !nav || self.navigation_button() != Some(index))
+                if self
+                    .route
+                    .get(self.cursor)
+                    .is_some_and(|s| s.choice != Choice::Literal)
+                    && (risky || !nav || self.navigation_target() != Some(index))
                 {
-                    return Err("无法唯一确认指定的普通导航按钮，已停止。");
+                    return Err("无法唯一确认指定的普通导航控件，已停止。");
                 }
                 if risky || !nav {
                     prompt = Some(format!(
                         "请核对当前窗口和操作后果。仅这一次点击「{name}」？"
                     ))
+                }
+                if role == "tabitem" && self.route.is_empty() {
+                    // The next proposal requires an 'acted' receipt and a fresh
+                    // observation, so an unconfirmed tab can never be replayed.
+                    let visits = self
+                        .visited_tabs
+                        .iter()
+                        .filter(|(app, tab)| app.eq_ignore_ascii_case(&self.app) && tab == name)
+                        .count();
+                    if self.model_used
+                        && prompt.is_none()
+                        && visits > 0
+                        && visits > requested_returns(&self.goal, name)
+                    {
+                        prompt = Some(format!("已选过「{name}」选项卡。仅这一次再次选择？"));
+                    }
+                    self.visited_tabs.push((self.app.clone(), name.to_string()));
                 }
                 format!("点击 {name}")
             }
@@ -809,6 +1038,179 @@ impl Task {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn office_routes_only_advance_on_the_requested_tab_receipt() {
+        let mut t = Task::new();
+        let goal = "在 WINWORD.EXE 点击表示视图的选项卡；然后在 EXCEL.EXE 点击表示数据的选项卡，然后在 WINWORD.EXE 点击表示审阅的选项卡";
+        let mut event = t.step(json!({"op":"start","goal":goal})).unwrap();
+        for (app, name) in [
+            ("WINWORD.EXE", "视图"),
+            ("EXCEL.EXE", "数据"),
+            ("WINWORD.EXE", "审阅"),
+        ] {
+            assert_eq!(event, json!({"kind":"switch","app":app}));
+            assert_eq!(t.step(json!({"op":"switched"})).unwrap()["kind"], "observe");
+            assert_eq!(t.opening_ribbon(), app == "EXCEL.EXE");
+            let plan = t
+                .step(
+                    json!({"op":"seen","fast":true,"app":app.to_ascii_lowercase(),"nodes":[
+                        {"id":"txt","role":"Text","name":name},
+                        {"id":"home","role":"TabItem","name":"开始"},
+                        {"id":"target","role":"TabItem","name":name}
+                    ]}),
+                )
+                .unwrap();
+            assert_eq!(plan["kind"], "plan");
+            let input: Value = serde_json::from_str(plan["input"].as_str().unwrap()).unwrap();
+            assert_eq!(input["remaining"], 1);
+            assert_eq!(input["steps"], json!([]));
+            assert!(input["goal"].as_str().unwrap().contains(name));
+            assert_eq!(input["elements"][1], json!([1, "TabItem", "开始"]));
+            assert_eq!(input["elements"][2], json!([2, "TabItem", name]));
+            let click = t
+                .step(json!({"op":"propose","reply":r#"{"action":"click","node":2}"#}))
+                .unwrap();
+            assert_eq!(click["action"], json!({"kind":"click","id":"target"}));
+            event = t.step(json!({"op":"acted"})).unwrap();
+        }
+        assert_eq!(event["kind"], "observe");
+        let done = t
+            .step(json!({"op":"seen","app":"WINWORD.EXE","nodes":[
+                {"id":"target","role":"TabItem","name":"审阅"}
+            ]}))
+            .unwrap();
+        assert_eq!(done["kind"], "done");
+        assert!(done["message"].as_str().unwrap().contains('3'));
+    }
+
+    #[test]
+    fn same_window_routes_bind_once_and_finish_after_the_last_ack() {
+        for goal in [
+            "在当前窗口，依次点击表示公式的选项卡；然后点击表示视图的选项卡；再点击表示审阅的选项卡。",
+            "在当前窗口，依次点击公式、视图、审阅选项卡",
+            "在当前窗口中按顺序点击「公式」、「视图」、「审阅」选项卡",
+            "在 EXCEL.EXE 点击表示公式的选项卡；单击表示视图的选项卡；然后点击表示审阅的选项卡",
+        ] {
+            let mut t=Task::new();
+            let mut out=t.step(json!({"op":"start","goal":goal})).unwrap();
+            if goal.contains("EXCEL.EXE") {
+                assert_eq!(out["kind"],"switch");
+                out=t.step(json!({"op":"switched"})).unwrap();
+            }
+            let view=json!({"op":"seen","app":"EXCEL.EXE","fast":true,"nodes":[
+                {"role":"TabItem","name":"审阅","id":"review"},
+                {"role":"TabItem","name":"公式","id":"formula"},
+                {"role":"TabItem","name":"视图","id":"view"}
+            ]});
+            for node in [1,2,0] {
+                assert_eq!(out["kind"],"observe");
+                let plan=t.step(view.clone()).unwrap();
+                assert_eq!(plan["kind"],"plan");
+                let input:Value=serde_json::from_str(plan["input"].as_str().unwrap()).unwrap();
+                assert_eq!(input["remaining"],1,"{goal}");
+                let choice=json!({"action":"click","node":node});
+                let result=t.step(json!({"op":"propose","reply":choice.to_string()})).unwrap();
+                assert_eq!(result["action"]["id"],view["nodes"][node]["id"]);
+                out=t.step(json!({"op":"acted"})).unwrap();
+            }
+            assert_eq!(t.step(view).unwrap()["kind"],"done");
+        }
+    }
+
+    #[test]
+    fn ribbon_targets_fail_closed_on_ambiguity_or_scope_changes() {
+        let goal = "在 EXCEL.EXE 点击表示视图的选项卡；然后点击表示公式的选项卡";
+        let start = || {
+            let mut t = Task::new();
+            assert_eq!(
+                t.step(json!({"op":"start","goal":goal})).unwrap()["app"],
+                "EXCEL.EXE"
+            );
+            t.step(json!({"op":"switched"})).unwrap();
+            t
+        };
+        let view = json!({"op":"seen","app":"EXCEL.EXE","nodes":[
+            {"id":"match","role":"TabItem","name":"视图"},
+            {"id":"other","role":"TabItem","name":"开始"},
+            {"id":"wrong","role":"Button","name":"视图"}
+        ]});
+        for value in ["WINWORD.EXE", "EXCEL.EXE.old"] {
+            let mut changed = view.clone();
+            changed["app"] = json!(value);
+            assert!(start().step(changed).is_err());
+        }
+        for value in ["视图", "视图 "] {
+            let mut duplicate = view.clone();
+            duplicate["nodes"][1]["name"] = json!(value);
+            assert!(start().step(duplicate).is_err());
+        }
+        for reply in [
+            json!({"action":"click","node":1}),
+            json!({"action":"click","node":2}),
+            json!({"action":"point","x":30,"y":80,"label":"视图"}),
+            json!({"action":"switch","app":"EXCEL.EXE"}),
+        ] {
+            let mut t = start();
+            t.step(view.clone()).unwrap();
+            assert!(t
+                .step(json!({"op":"propose","reply":reply.to_string()}))
+                .is_err());
+        }
+        let mut t = start();
+        let finish = json!({"op":"propose","reply":r#"{"action":"done","message":"完成"}"#});
+        t.step(view.clone()).unwrap();
+        assert_eq!(t.step(finish.clone()).unwrap()["kind"], "observe");
+        assert_eq!(t.step(view).unwrap()["kind"], "plan");
+        assert!(t.step(finish).is_err());
+        for invalid in [
+            "在当前窗口，依次点击公式、文件选项卡",
+            "在 EXCEL.EXE 点击表示数据的选项卡；然后点击表示加载项的选项卡",
+            "在 EXCEL.EXE 点击表示数据的选项卡；在 Other.exe 点击表示视图的选项卡",
+        ] {
+            assert!(
+                Task::new()
+                    .step(json!({"op":"start","goal":invalid}))
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn general_plans_review_only_implicit_tab_revisits() {
+        for (goal, expected) in [
+            ("巡览表格中的选项卡并核对", "confirm"),
+            ("查看功能区，然后切回公式选项卡", "execute"),
+            ("查看功能区，不要切回公式选项卡", "confirm"),
+        ] {
+            let mut t = Task::new();
+            t.step(json!({"op":"start","goal":goal})).unwrap();
+            for (i, node) in [0, 1, 0].into_iter().enumerate() {
+                let view = json!({"op":"seen","app":"EXCEL.EXE","nodes":[
+                    {"id":"formula","role":"TabItem","name":"公式"},
+                    {"id":"view","role":"TabItem","name":"视图"}
+                ]});
+                assert_eq!(t.step(view).unwrap()["kind"], "plan");
+                let click = json!({"action":"click","node":node});
+                let result = t
+                    .step(json!({"op":"propose","reply":click.to_string()}))
+                    .unwrap();
+                if i == 2 {
+                    assert_eq!(result["kind"], expected, "{goal}");
+                    if expected == "confirm" {
+                        assert_eq!(
+                            t.step(json!({"op":"approve"})).unwrap()["action"]["id"],
+                            "formula"
+                        );
+                    }
+                } else {
+                    assert_eq!(result["kind"], "execute");
+                    t.step(json!({"op":"acted"})).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_description_cannot_authorize_an_unrelated_navigation_button() {

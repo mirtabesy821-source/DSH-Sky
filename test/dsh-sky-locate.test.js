@@ -240,6 +240,19 @@ test("current-window commands and exact executable stems are recognized without 
   assert.equal(d.locate("在 Notepad++ 点击更多").kind, "manual");
   assert.equal(d.locate("打开 Edge 在微信窗口中查找").kind, "manual");
 });
+test("semicolon boundaries can identify a named target without promoting quoted instructions", () => {
+  const d = desktop(note, wechat, edge);
+  for (const sep of ["；", ";"]) {
+    const goal = "在微信" + sep + "Edge" + sep + "查看";
+    assert.equal(d.locate(goal, "微信").target.app, wechat.app);
+    assert.equal(d.locate(goal, "Edge").target.app, edge.app);
+    assert.equal(d.locate(goal).kind, "manual");
+    assert.equal(
+      d.locate("在微信输入「文本" + sep + "Edge" + sep + "查看」", "Edge").kind,
+      "manual",
+    );
+  }
+});
 test("selection excludes unavailable, protected and non-normal top-level windows", () => {
   for (const patch of [
     { hidden: true },

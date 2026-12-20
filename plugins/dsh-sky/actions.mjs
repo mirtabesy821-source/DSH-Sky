@@ -79,7 +79,7 @@ const manual = (reason) => ({ kind: "manual", reason });
 const targetPrefix =
   /^(?:(?:切换到|切换至|切到|进入|打开|转到|使用|切至|回到|返回|在|用|去|到)\s*|(?:go to|switch to|open|in|on)\s+)/i;
 const targetSuffix =
-  /^(?:$|\s|[，。、,!?？！：:]|里|中|内|上|下|的|窗口|搜索|查找|浏览器|查看|点击|输入|滚动|然后|和|与|并|执行)/;
+  /^(?:$|\s|[，。、,；;!?？！：:]|里|中|内|上|下|的|窗口|搜索|查找|浏览器|查看|点击|输入|滚动|然后|和|与|并|执行)/;
 const quoted = /[「“"]([^」”"]+)[」”"]/gu;
 function appPrefix(input, allowStem) {
   const text = normalize(input);
@@ -124,7 +124,7 @@ function namedSwitch(text, name) {
   ) {
     const prefix = command.slice(0, pos).trimEnd();
     if (
-      /(?:^|[、,，。:：]|和|与|切到|切换到|切换至|回到|返回|进入|打开|转到|使用|在|用|去|到|\b(?:go to|switch to|return to|open|in|on|and))$/.test(
+      /(?:^|[、,，。:：;；]|和|与|切到|切换到|切换至|回到|返回|进入|打开|转到|使用|在|用|去|到|\b(?:go to|switch to|return to|open|in|on|and))$/.test(
         prefix,
       ) &&
       targetSuffix.test(command.slice(pos + key.length))
@@ -175,7 +175,7 @@ export function windowSelector(goal, name) {
     const parts = text
       .replace(quoted, " ")
       .split(
-        /(?:以及|然后|再切到|切换到|切换至|和|与|、|，|,|\s+在|\band\b)/iu,
+        /(?:以及|然后|再切到|切换到|切换至|和|与|、|，|,|；|;|\s+在|\band\b)/iu,
       );
     if (
       parts.slice(1).some((part) => {

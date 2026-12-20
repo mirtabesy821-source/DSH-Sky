@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-dsh-sky",
-  "version": "0.9.0-beta.2",
+  "version": "0.9.0-beta.3",
   "private": true,
   "description": "DSH-Sky · 后台语音助手，支持窗口问答、实时音视频和独立电脑操作。Rust 后台通过 Harness 内置 CUA MCP 连续操作，不写入聊天。",
   "license": "MIT",

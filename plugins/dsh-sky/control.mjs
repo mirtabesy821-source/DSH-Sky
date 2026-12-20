@@ -41,6 +41,66 @@ function validGoal(text) {
     !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
   );
 }
+const visualGoal =
+  /如果|假如|否则|若|根据|取决于|判断|是否|颜色|色的|图标|截图|屏幕|画面|图表|图形|坐标|位置|形状|视觉|看图|\b(?:if|unless|visual|screen|screenshot|icon|color|chart)\b/i;
+function singleTarget(text) {
+  const goal = text
+    .trim()
+    .replace(/^(?:请\s*)?(?:帮我\s*)?先?/, "")
+    .replace(/。$/, "");
+  if (/^(下一页|上一页|返回|前进|刷新)$/.test(goal)) return goal;
+  const click =
+    /^(?:在?(?:当前窗口|本窗口|这个窗口)[中里内]?\s*)?(?:点击|单击)\s*(?:「([^「」]{1,64})」|“([^“”]{1,64})”|([\p{L}\p{N}]{1,64}))$/u.exec(
+      goal,
+    );
+  return click?.[1] ?? click?.[2] ?? click?.[3];
+}
+function uniqueTarget(nodes, name) {
+  const matches = nodes.filter((n) => n.name === name);
+  return (
+    matches.length === 1 &&
+    /^(Button|TabItem|ListItem|TreeItem|Edit|ComboBox|MenuItem|Hyperlink)$/.test(
+      matches[0].role,
+    )
+  );
+}
+const office = /^(?:WINWORD|EXCEL|POWERPNT)\.EXE$/i;
+const tabName =
+  /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
+// Narrow the read only when the *entire* request names Office tabs. A
+// current-window sequence never authorizes a background window switch.
+function ribbonSequence(text, ordered) {
+  const goal = text
+    .trim()
+    .replace(/^(?:请\s*)?(?:帮我\s*)?先?/, "")
+    .replace(/。$/, "");
+  const current =
+    /^在?(?:当前窗口|本窗口|这个窗口)[中里内]?\s*[,，]?\s*(?:依次|按顺序)?\s*(.+)$/.exec(
+      goal,
+    )?.[1];
+  if (!ordered && !current) return false;
+  const group = current && /^(?:点击|单击)\s*(.+)选项卡$/.exec(current)?.[1];
+  if (group?.includes("、")) {
+    const tabs = group.split("、");
+    return (
+      tabs.length <= 8 &&
+      tabs.every((item) =>
+        tabName.test(item.trim().replace(/^(?:「(.+)」|“(.+)”)$/, "$1$2")),
+      )
+    );
+  }
+  const clauses = (current || goal).split(/[,，;；]/);
+  return (
+    clauses.length >= 2 &&
+    clauses.length <= 8 &&
+    clauses.every((clause) => {
+      const part = clause.trim().replace(/^(?:然后|再)\s*/, "");
+      if (!ordered && !/^(?:点击|单击)/.test(part)) return false;
+      const name = /(?:点击|单击)\s*表示(.+)的选项卡$/.exec(part)?.[1];
+      return name && tabName.test(name);
+    })
+  );
+}
 const production = {
   backend: createBackend,
   overlay: () => createOverlay(process.argv[1]),
@@ -80,9 +140,12 @@ export async function runControl(
     invokePoint,
     reviewing = false;
   const apps = [];
+  const needsImage = visualGoal.test(text);
+  const single = !needsImage && singleTarget(text);
   let stepStart = 0,
     approvalMs = 0,
     modelMs = 0,
+    ribbonNodes,
     frame,
     bounds,
     pendingOverlay;
@@ -90,6 +153,7 @@ export async function runControl(
     stepStart = performance.now();
     approvalMs = modelMs = 0;
     frame = bounds = undefined;
+    ribbonNodes = undefined;
   }
   // Window bounds may omit Win32's invisible resize borders. Translate the
   // exact screenshot-relative point into the original physical window.
@@ -179,10 +243,25 @@ export async function runControl(
   }
   async function arm() {
     const target = await verify(false);
-    await request({ op: "arm", hwnd: Number(target.hwnd) });
+    await request({
+      op: "arm",
+      hwnd: Number((foregroundGuard ?? target).hwnd),
+    });
   }
   async function review(prompt, options = {}, point) {
-    if (foregroundGuard) throw Error("后台仅允许明确的普通导航按钮，已停止。");
+    // The only background question is the initial controls-only permission
+    // for an explicitly named Office ribbon. Never approve an action here.
+    if (
+      foregroundGuard &&
+      !(
+        current.ribbonGrant &&
+        !current.granted &&
+        options.appGrant &&
+        !options.offerVisual &&
+        !point
+      )
+    )
+      throw Error("后台仅允许指定的普通导航按钮或 Office 选项卡，已停止。");
     if (reviewing || !prompt || prompt.length > (options.appGrant ? 165 : 90))
       return false;
     reviewing = true;
@@ -220,13 +299,15 @@ export async function runControl(
     const label = current.target.app;
     if (label.length > 32) return false;
     const who = appName === label ? label : appName + " / " + label;
-    const offerVisual = model.vision === true;
+    const offerVisual = model.vision === true && !foregroundGuard;
     const suffix =
-      (ordered
-        ? "仅本任务连续操作，可后台调用已授权窗口的指定导航按钮。"
-        : "仅本任务允许按需启动、连续操作。") +
+      (foregroundGuard
+        ? "仅本任务允许后台选择已指定的普通 Office 选项卡，不截图。"
+        : ordered
+          ? "限本任务，可后台调用已授权窗口的指定普通导航按钮和 Office 选项卡。"
+          : "仅本任务允许按需启动、连续操作。") +
       "任务和控件名可交给 DeepSeek，可能计费。" +
-      (offerVisual ? "选画面会一并发送窗口截图，可能缓存。" : "");
+      (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
     const header = "授权「" + who + "」";
     const room = 165 - header.length - suffix.length - 7;
     if (room < 14) return false;
@@ -246,7 +327,11 @@ export async function runControl(
     );
     if (!accepted) return false;
     current.granted = true;
-    current.visual = accepted === "visual";
+    current.visualGrant = accepted === "visual";
+    if (current.ribbonGrant && foregroundGuard) {
+      await verify();
+      await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+    }
     return true;
   }
   async function choose(name) {
@@ -259,13 +344,52 @@ export async function runControl(
       const live = await verify();
       current.target = live;
       const returning = matches[0];
+      if (
+        ordered &&
+        !returning &&
+        current.granted &&
+        !current.visualGrant &&
+        office.test(current.target.app) &&
+        office.test(name) &&
+        !needsImage &&
+        ribbonSequence(text, true) &&
+        typeof desktop.inspect === "function"
+      ) {
+        const candidate = desktop.locate(text, name);
+        const target = candidate.target;
+        if (
+          target &&
+          !candidate.foreground &&
+          matchesApplication(name, target.app) &&
+          office.test(target.app) &&
+          !apps.some((a) => a.target.app === target.app)
+        ) {
+          await checkTarget(scope, target.app);
+          pinned();
+          // Keep guarding the original foreground window throughout consent
+          // and selection. CUA elicits the second app's own task-local grant.
+          foregroundGuard = foregroundGuard ?? live;
+          current = {
+            target,
+            view: deps.window(client, target),
+            granted: false,
+            visualGrant: false,
+            visual: false,
+            ribbonGrant: true,
+            observedTitle: target.title,
+          };
+          apps.push(current);
+          await verify();
+          return;
+        }
+      }
       // A fully named route can revisit a controls-only window without
       // moving focus. Keep the original foreground guard armed throughout.
       if (
         ordered &&
         returning?.granted &&
-        !returning.visual &&
-        !current.visual &&
+        !returning.visualGrant &&
+        !current.visualGrant &&
         typeof desktop.inspect === "function"
       ) {
         const front = foregroundGuard ?? live;
@@ -330,6 +454,7 @@ export async function runControl(
         target,
         view: deps.window(client, target),
         granted: false,
+        visualGrant: false,
         visual: false,
       };
       apps.push(current);
@@ -337,43 +462,127 @@ export async function runControl(
     current.observedTitle = target.title;
     await arm();
   }
+  function verifyTab(screen, title) {
+    const last = current.lastTab;
+    if (!last) return;
+    if (
+      last.title !== title ||
+      screen.conflictingSelection ||
+      screen.unselectedTabs?.includes(last.name) ||
+      (screen.selectedTab !== undefined && screen.selectedTab !== last.name)
+    )
+      throw Error("窗口中选中的 Office 选项卡与上次操作不符，已停止。");
+    current.lastTab = undefined;
+  }
+  async function verifyRemainingTabs() {
+    // The final application is checked by observe(). Revisit any other
+    // pending controls-only ribbon once, without activation or another action.
+    if (
+      !ordered ||
+      current.visualGrant ||
+      typeof desktop.inspect !== "function"
+    )
+      return;
+    for (const entry of apps) {
+      if (
+        !entry.lastTab ||
+        entry === current ||
+        !entry.granted ||
+        entry.visualGrant
+      )
+        continue;
+      await choose(entry.target.app);
+      const { title } = await verify();
+      const result = await current.view.observe(signal, title, {
+        visual: false,
+        allowEmpty: false,
+        ribbon: true,
+      });
+      if (result.frame) throw Error("未请求画面，已停止。");
+      await verify();
+      verifyTab(result, title);
+    }
+  }
   async function observe() {
     const { title } = await verify();
     current.observedTitle = title;
-    const read = async () => {
+    frame = bounds = ribbonNodes = undefined;
+    const ribbon =
+      !needsImage &&
+      office.test(current.target.app) &&
+      ribbonSequence(text, ordered);
+    const controlsFirst = !needsImage && (ordered || ribbon || single);
+    const read = async (visual) => {
       caption(
-        current.visual
+        visual
           ? "正在核对窗口画面与控件"
           : "正在读取 " + current.target.app + " 的控件",
       );
       const screen = await current.view.observe(signal, title, {
-        visual: current.visual,
-        allowEmpty: !current.granted && model.vision === true,
+        visual,
+        allowEmpty:
+          !visual &&
+          (current.visualGrant || (!current.granted && model.vision === true)),
+        ...(!visual && ribbon ? { ribbon: true } : {}),
       });
       if (!current.granted) throw Error("未能核验本次应用授权，已停止。");
+      if (current.ribbonGrant && foregroundGuard) {
+        // getApp may focus the owner. Finish that one-way transfer before
+        // planning; a third window, changed binding or user input still stops.
+        const live = desktop.current();
+        if (sameWindow(live, current.target)) foregroundGuard = undefined;
+        else if (
+          !sameWindow(live, foregroundGuard) ||
+          live.title !== foregroundGuard.title
+        )
+          throw Error(changed);
+        await request({ op: "arm", hwnd: Number(live.hwnd) });
+        current.ribbonGrant = false;
+      }
+      if (!visual && screen.frame) throw Error("未请求画面，已停止。");
       await verify();
       return screen;
     };
-    const wasVisual = current.visual;
-    let screen = await read();
-    // The first MCP read asks for app consent. Pixels are never requested
-    // before the physical choice. Later reads combine UIA and one fresh image.
-    if (current.visual && !wasVisual) screen = await read();
+    // A visual grant remains foreground-only even when this step needs no
+    // pixels. The first read negotiates consent without capturing anything.
+    current.visual = current.visualGrant && !controlsFirst;
+    let screen = await read(current.visual);
+    // A receipt only says that a click was dispatched. A later observation
+    // of the same window can contradict it. Never replay such a click.
+    if (ribbon) verifyTab(screen, title);
+    if (
+      !current.visual &&
+      current.visualGrant &&
+      (!controlsFirst ||
+        !screen.nodes.length ||
+        (single && !uniqueTarget(screen.nodes, single)))
+    ) {
+      current.visual = true;
+      screen = await read(true);
+    }
     if (current.visual) {
       if (!screen.frame) throw Error("未收到本次授权的窗口画面。");
       checkBounds(screen.bounds);
       frame = screen.frame;
       bounds = screen.bounds;
-    } else if (screen.frame) throw Error("未授权画面，已停止。");
+    }
     if (!current.visual && !screen.nodes.length)
       throw Error("没有可用控件，请换用支持画面的模型并选择「控件＋画面」。");
-    return request({
+    const next = await request({
       op: "seen",
       app: current.target.app,
       nodes: screen.nodes,
       fast: true,
       visual: current.visual,
     });
+    if (ribbon && !current.visual && next.kind === "plan") {
+      // Rust scopes a parsed step to one selection, even in a current-window
+      // sequence that has no initial switch and no background authority.
+      const input = JSON.parse(next.input);
+      if (input.remaining === 1 && input.steps.length === 0)
+        ribbonNodes = screen.nodes;
+    }
+    return next;
   }
   async function run() {
     desktop = deps.desktop();
@@ -424,7 +633,7 @@ export async function runControl(
             model,
             text: next.input,
             control: true,
-            navigation: ordered && !current.visual,
+            navigation: !current.visual && (ordered || !!ribbonNodes),
             signal,
             visual: current.visual,
             frames: current.visual ? [frame] : [],
@@ -443,21 +652,23 @@ export async function runControl(
         case "execute": {
           await verify();
           caption("正在操作 " + current.target.app + " · 移动鼠标可接管");
+          const tab = ribbonNodes?.find(
+            (n) => n.id === next.action.id && n.role === "TabItem",
+          );
           let result;
           try {
             if (foregroundGuard) {
               if (!ordered || current.visual || next.action.kind !== "click")
                 throw Error(changed);
               invokePoint = current.view.buttonCenter(next.action);
-              if (!invokePoint) throw Error("无法核对后台按钮，已停止。");
+              if (!invokePoint) throw Error("无法核对后台导航控件，已停止。");
               await verify();
             } else if (
-              ordered &&
+              (ordered || tab) &&
               !current.visual &&
               next.action.kind === "click"
             ) {
-              // A foreground UIA invocation can transiently focus the button
-              // HWND too. Arm only for an observed ordinary navigation button.
+              // A foreground invocation can briefly focus the button or tab.
               invokePoint = current.view.buttonCenter?.(next.action);
             }
             result = await current.view.act(next.action, signal, {
@@ -468,6 +679,8 @@ export async function runControl(
           }
           if (result?.dispatched !== true)
             throw Error("无法确认操作已投递，请检查窗口。");
+          if (tab)
+            current.lastTab = { title: current.observedTitle, name: tab.name };
           if (foregroundGuard) {
             // Some UIA implementations focus the invoked owner. End the
             // one-way transfer as soon as the dispatch returns.
@@ -502,6 +715,7 @@ export async function runControl(
           next = await request({ op: "switched" });
           break;
         case "done":
+          await verifyRemainingTabs();
           return next.message;
         default:
           throw Error("原生后台状态无效，任务已停止。");

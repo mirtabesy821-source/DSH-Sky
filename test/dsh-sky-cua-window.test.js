@@ -61,7 +61,8 @@ const edit =
 const list = '- [2/2] List "结果" patterns=["Scroll"] bounds=[0,60,120,80]';
 const signal = new AbortController().signal;
 
-function fixture() {
+function fixture(targetApp = target) {
+  const target = targetApp;
   const state = {
     reads: { capabilities: 0, find: 0, list: 0, open: 0, windows: 0, tree: 0 },
     captures: 0,
@@ -245,6 +246,90 @@ test("two adapters sharing one task keep independent native handles", async () =
 });
 const background = { invokeOnly: true },
   nextButton = { kind: "click", id: "1/2/-3" };
+const ribbon = { ribbon: true };
+function office() {
+  const h = fixture({
+    ...target,
+    app: "EXCEL.EXE",
+    path: "C:\\Office\\EXCEL.EXE",
+  });
+  h.state.rows = [
+    '- [8/2] Tab "功能区" bounds=[0,0,300,30]',
+    '  - [1/2/-3] TabItem selected=false "数据" patterns=["SelectionItem"] bounds=[2,3,12,14]',
+    '  - [1/3/-3] TabItem selected=true "开始" patterns=["SelectionItem"] bounds=[18,3,12,14]',
+    ...Array.from(
+      { length: 80 },
+      (_, i) => "- [8/" + (10 + i) + '] Text "内容" bounds=[8,55,12,14]',
+    ),
+  ];
+  h.limits = [];
+  h.window.getAccessibilityTree = async ({ maxElements }) => {
+    h.limits.push(maxElements);
+    return (
+      h.state.rows.slice(0, maxElements).join("\n") +
+      (h.state.rows.length > maxElements
+        ? "\n[truncated: maxElements=" + maxElements + ", maxDepth=28]"
+        : "")
+    );
+  };
+  h.window.listActions = async () => ["SelectionItem.Select"];
+  return h;
+}
+test("a scoped Office route refreshes the ribbon prefix but authorizes Select only on a new complete tree", async () => {
+  const h = office();
+  const a = await h.client.observe(signal, target.title, ribbon);
+  assert.deepEqual(
+    a.nodes.map((n) => n.name),
+    ["数据", "开始"],
+  );
+  assert.deepEqual(h.client.buttonCenter(nextButton), { x: 8, y: 10 });
+  await h.client.act(nextButton, signal, background);
+  const b = await h.client.observe(signal, target.title, ribbon);
+  assert.deepEqual(a.nodes, b.nodes);
+  assert.ok(h.limits[2] < h.limits[0]);
+  assert.equal(h.limits[1], 10000);
+  h.state.rows.push(h.state.rows[1].replace("1/2/-3", "2/5/-3"));
+  await assert.rejects(h.client.act(nextButton, signal, background));
+  assert.equal(h.limits.at(-1), 10000);
+  assert.deepEqual(h.state.calls, [
+    ["performAction", "1/2/-3", "SelectionItem.Select"],
+  ]);
+});
+test("a moved Office tab invalidates the read hint, a later visual observation never uses the hint", async () => {
+  const h = office();
+  await h.client.observe(signal, target.title, ribbon);
+  h.state.rows[1] = h.state.rows[1].replace("[2,3,", "[4,3,");
+  await h.client.observe(signal, target.title, ribbon);
+  assert.ok(h.limits[1] < h.limits[0]);
+  assert.equal(h.limits[2], h.limits[0]);
+  await h.client.observe(signal, target.title, visual);
+  assert.equal(h.limits.at(-1), 600);
+  assert.equal(h.state.captures, 1);
+});
+test("background ribbon actions never click on a missing pattern, duplicate, sensitive label or truncated proof", async () => {
+  for (const change of [
+    "action",
+    "stale",
+    "unsafe",
+    "incomplete",
+    "ordinary",
+  ]) {
+    const h = office();
+    if (change === "unsafe")
+      h.state.rows[1] = h.state.rows[1].replace("数据", "文件");
+    await h.client.observe(
+      signal,
+      target.title,
+      change === "ordinary" ? {} : ribbon,
+    );
+    if (change === "action") h.window.listActions = async () => [];
+    if (change === "stale")
+      h.state.rows[1] = h.state.rows[1].replace("数据", "视图");
+    if (change === "incomplete") h.state.rows.push("[Child list incomplete.]");
+    await assert.rejects(h.client.act(nextButton, signal, background));
+    assert.deepEqual(h.state.calls, []);
+  }
+});
 function navigationFixture(label = "Next") {
   const h = fixture();
   h.state.rows = [button.replace("选项", label)];

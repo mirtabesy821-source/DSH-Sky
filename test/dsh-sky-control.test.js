@@ -449,6 +449,316 @@ test(
   },
 );
 test(
+  "granting visual access does not capture for a unique named click",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.vision = true;
+    f.allow = "visual";
+    f.options.text = "点击搜索";
+    await f.run();
+    assert.equal(f.execute[0].id, "q");
+    assert.equal(f.captures, undefined);
+    assert.equal(f.submissions, undefined);
+  },
+);
+test(
+  "controls-only planning under a visual grant cannot use background execution",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    f.vision = true;
+    f.allow = "visual";
+    f.options.text =
+      "在 Example.exe 点击表示搜索的按钮，然后切到记事本点击搜索，再回到 Example.exe 点击搜索";
+    f.outputs.push({ action: "click", node: 0 });
+    const desktop = f.deps.desktop();
+    const front = [];
+    f.deps.desktop = () => ({
+      ...desktop,
+      activate(target) {
+        front.push(target.app);
+        return desktop.activate(target);
+      },
+      inspect() {
+        assert.fail("visual grant cannot invoke in background");
+      },
+    });
+    await f.run();
+    assert.deepEqual(front, ["Notepad.exe", "Example.exe"]);
+    assert.equal(f.captures, undefined);
+    assert.deepEqual(f.submissions, [
+      { app: "Example.exe", navigation: true, visual: false, frames: 0 },
+    ]);
+  },
+);
+test(
+  "visual fallback needs consent and never reuses a prior controls-only read",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "empty",
+      "absent",
+      "conditional",
+      "screen",
+      "declined",
+      "unexpected",
+    ]) {
+      const f = harness(t);
+      f.vision = true;
+      f.allow = mode === "declined" ? true : "visual";
+      f.options.text =
+        mode === "conditional"
+          ? "如果当前页面显示提示，点击搜索"
+          : mode === "screen"
+            ? "根据截图点击搜索"
+            : "点击搜索";
+      const view = f.deps.window;
+      f.deps.window = (...args) => {
+        const v = view(...args);
+        return {
+          ...v,
+          async observe(...params) {
+            const result = await v.observe(...params);
+            if (!params[2].visual) {
+              if (["empty", "declined"].includes(mode)) result.nodes = [];
+              if (mode === "absent") result.nodes = result.nodes.slice(1);
+              if (mode === "unexpected") result.frame = { data: "unexpected" };
+            }
+            return result;
+          },
+        };
+      };
+      f.outputs.push(done);
+      if (["declined", "unexpected"].includes(mode)) {
+        await assert.rejects(f.run(), /没有可用控件|未请求画面/);
+        assert.equal(f.submissions, undefined);
+      } else {
+        await f.run();
+        assert.equal(f.captures, 1);
+        assert.equal(f.submissions[0].frames, 1);
+      }
+    }
+  },
+);
+test(
+  "ribbon observation requires an Office process and a pure named tab sequence",
+  windows,
+  async (t) => {
+    for (const [app, goal, ribbon] of [
+      ["EXCEL.EXE", "在当前窗口，依次点击公式、视图、审阅选项卡", true],
+      [
+        "WINWORD.EXE",
+        "在当前窗口，依次点击表示视图的选项卡；然后点击表示审阅的选项卡。",
+        true,
+      ],
+      ["POWERPNT.EXE", "在当前窗口中按顺序点击「插入」、「视图」选项卡", true],
+      ["chrome.exe", "在当前窗口，依次点击公式、视图、审阅选项卡", false],
+      [
+        "EXCEL.EXE",
+        "在当前窗口，依次点击公式、视图、审阅选项卡，然后复制",
+        false,
+      ],
+      ["WINWORD.EXE", "如果有表格，点击表示视图的选项卡", false],
+    ]) {
+      const f = harness(t);
+      f.selected = { ...example, app, path: "C:\\Office\\" + app };
+      f.options.text = goal;
+      f.vision = true;
+      f.allow = "visual";
+      const flags = [];
+      const view = f.deps.window;
+      f.deps.window = (...args) => {
+        const v = view(...args);
+        return {
+          ...v,
+          async observe(...params) {
+            flags.push(params[2]);
+            const result = await v.observe(...params);
+            if (flags.length === 2 || ribbon) throw Error("end of observation");
+            return result;
+          },
+        };
+      };
+      await assert.rejects(f.run(), /end of observation/);
+      assert.equal(flags[0].ribbon, ribbon || undefined, goal);
+      assert.equal(flags[0].visual, false);
+      if (!ribbon) assert.equal(flags[1].visual, true);
+    }
+  },
+);
+test(
+  "a second visible Office ribbon requires a new controls-only grant without focus theft",
+  windows,
+  async (t) => {
+    for (const scenario of [
+      "steady",
+      "cancel",
+      "visual",
+      "owner",
+      "other",
+      "mismatch",
+    ]) {
+      const consent =
+        scenario === "cancel" ? false : scenario === "visual" ? "visual" : true;
+      const f = harness(t);
+      f.vision = true;
+      const excel = { ...example, app: "EXCEL.EXE", title: "Sheet" };
+      const word = {
+        ...example,
+        app: "WINWORD.EXE",
+        title: "Guide",
+        hwnd: 122n,
+      };
+      f.selected = excel;
+      f.options.text =
+        "在 EXCEL.EXE 点击表示视图的选项卡；然后在 WINWORD.EXE 点击表示审阅的选项卡；然后在 EXCEL.EXE 点击表示插入的选项卡";
+      f.deps.desktop = () => ({
+        current: () => f.selected,
+        locate: (_, name) => ({
+          target: name === excel.app ? excel : word,
+          foreground: name === excel.app,
+        }),
+        inspect: (w) => {
+          assert.notEqual(w, f.selected);
+          return w;
+        },
+        activate: () => assert.fail("must not steal focus"),
+      });
+      f.options.confirm = async (msg, opt) => {
+        f.reviews.push(msg);
+        if (f.reviews.length === 1) return true;
+        assert.ok(opt.appGrant && !opt.offerVisual);
+        assert.match(msg, /WINWORD.EXE.*Guide/);
+        return consent;
+      };
+      f.deps.mcp = ({ confirm, beforeRun }) => ({
+        beforeRun,
+        confirm,
+        ready: async () => {},
+        close: async () => {},
+      });
+      f.deps.window = (client, target) => {
+        let granted = false,
+          selectedTab;
+        const nodes = ["视图", "审阅", "插入"].map((name) => ({
+          name,
+          id: name,
+          role: "TabItem",
+        }));
+        return {
+          buttonCenter: () => ({ x: 40, y: 50 }),
+          async observe(_, title, opts) {
+            await client.beforeRun();
+            if (!granted) {
+              if (!(await client.confirm("allow", target.app)))
+                throw Error("denied");
+              granted = true;
+              if (target === word && scenario === "owner") f.selected = word;
+              if (target === word && scenario === "other")
+                f.selected = { ...word, hwnd: 989n };
+            }
+            assert.ok(opts.ribbon && !opts.visual);
+            if (scenario === "mismatch" && target === word && selectedTab)
+              return { nodes, unselectedTabs: [selectedTab] };
+            return { nodes, selectedTab };
+          },
+          async act(action, signal, opts) {
+            await client.beforeRun();
+            assert.equal(opts.invokeOnly, target !== f.selected);
+            selectedTab = action.id;
+            f.execute.push(action.id);
+            return { dispatched: true };
+          },
+        };
+      };
+      f.outputs.push(...[0, 1, 2].map((node) => ({ action: "click", node })));
+      if (scenario === "other") await assert.rejects(f.run(), /改变/);
+      else if (scenario === "mismatch")
+        await assert.rejects(f.run(), /选项卡与上次操作不符/);
+      else if (consent === true) await f.run();
+      else await assert.rejects(f.run(), /denied/);
+      assert.equal(f.reviews.length, 2);
+      assert.deepEqual(
+        f.execute,
+        consent === true && scenario !== "other"
+          ? ["视图", "审阅", "插入"]
+          : ["视图"],
+      );
+    }
+  },
+);
+test(
+  "foreground Office tabs arm the guard and stop on inconsistent later selection",
+  windows,
+  async (t) => {
+    for (const mode of ["normal", "missing", "mismatch", "final"]) {
+      const f = harness(t);
+      f.selected = {
+        ...example,
+        app: "EXCEL.EXE",
+        path: "C:\\Office\\EXCEL.EXE",
+      };
+      f.options.text = "在当前窗口，依次点击公式、视图选项卡";
+      f.vision = true;
+      f.allow = "visual";
+      f.outputs.push(
+        { action: "click", node: 0 },
+        { action: "click", node: 1 },
+      );
+      const factory = f.deps.backend;
+      let arms = 0;
+      f.deps.backend = (opts) => {
+        const backend = factory(opts);
+        return {
+          ...backend,
+          request(data) {
+            if (data.op === "arm") arms++;
+            return backend.request(data);
+          },
+        };
+      };
+      const view = f.deps.window;
+      f.deps.window = (...args) => {
+        const v = view(...args);
+        return {
+          ...v,
+          async observe(...params) {
+            await v.observe(...params);
+            assert.equal(params[2].ribbon, true);
+            const nodes = ["公式", "视图", "插入"].map((name) => ({
+              role: "TabItem",
+              name,
+              id: name,
+            }));
+            const selectedTab =
+              mode === "missing"
+                ? undefined
+                : mode === "mismatch" ||
+                    (mode === "final" && f.observation === 3)
+                  ? "插入"
+                  : ["插入", "公式", "视图"][f.observation - 1];
+            return { nodes, selectedTab };
+          },
+          buttonCenter: () => ({ x: 55, y: 85 }),
+          async act(a, s, options) {
+            assert.equal(options.invokeOnly, false);
+            return v.act(a, s);
+          },
+        };
+      };
+      if (mode === "mismatch" || mode === "final")
+        await assert.rejects(f.run(), /选项卡/);
+      else assert.match(await f.run(), /已投递 2/);
+      assert.equal(f.execute.length, mode === "mismatch" ? 1 : 2);
+      assert.equal(arms, 2 + f.execute.length);
+      assert.equal(f.captures, undefined);
+      assert.equal(f.submissions.length, f.execute.length);
+      assert.ok(f.submissions.every((s) => s.navigation));
+    }
+  },
+);
+test(
   "visual control ties each model call to one current frame, marks points and requires physical review",
   windows,
   async (t) => {

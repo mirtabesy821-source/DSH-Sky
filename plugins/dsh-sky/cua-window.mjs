@@ -14,6 +14,12 @@ async function windowProgram(cua, inspect, input) {
   const fail = (error) => reply({ error });
   const invokeOnly = input.action?.kind === "invokeOnly";
   if (invokeOnly && input.visual) return fail("unsafe");
+  const ribbon = input.ribbon === true;
+  if (
+    ribbon &&
+    (input.visual || !/\\(?:EXCEL|WINWORD|POWERPNT)\.EXE$/i.test(input.path))
+  )
+    return fail("unsafe");
   const caps = await cua.getCapabilities();
   if (caps.sessionLocked !== false || caps.permissions?.accessibility !== true)
     return fail("locked");
@@ -109,8 +115,11 @@ async function windowProgram(cua, inspect, input) {
   }
   const window = await app.getWindow(windowId);
   if (window.windowId !== windowId) return fail("changed");
-  const maxElements = invokeOnly ? 10000 : 600;
-  const maxDepth = invokeOnly ? 100 : 28;
+  // A prefix is a planning hint only. An Office tab always needs
+  // a fresh complete tree before Select, even in the foreground.
+  const proof = invokeOnly || (ribbon && !!input.action);
+  const maxElements = proof ? 10000 : ribbon && input.limit ? input.limit : 600;
+  const maxDepth = proof ? 100 : 28;
   const tree = await window.getAccessibilityTree({
     details: true,
     showDiff: false,
@@ -126,6 +135,9 @@ async function windowProgram(cua, inspect, input) {
   // Track all button names before filtering or reducing the plan to 100
   // controls. A background invocation needs a complete, unambiguous tree.
   const names = new Map();
+  let lastTab = 0;
+  const plainTab =
+    /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
   const key = (s) => s.normalize("NFKC").trim().toLowerCase();
   const navigation =
     /^(?:next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoom ?in|zoom ?out|上一页|下一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新)$/i;
@@ -165,8 +177,12 @@ async function windowProgram(cua, inspect, input) {
     seen.add(id);
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
-    if (role === "Button")
+    if (role === (ribbon ? "TabItem" : "Button"))
       names.set(key(name), (names.get(key(name)) ?? 0) + 1);
+    if (ribbon) {
+      if (role !== "TabItem" || !plainTab.test(name)) continue;
+      lastTab = seen.size;
+    }
     const privateField = sensitive.test(rest) || sensitive.test(name);
     if (
       input.visual &&
@@ -232,10 +248,12 @@ async function windowProgram(cua, inspect, input) {
       /^ = ""(?: |$)/.test(tail);
     const node = { id, role, name, focused, typeable, scrollable, rect };
     if (
-      role === "Button" &&
-      navigation.test(name) &&
+      (ribbon
+        ? patterns.includes("SelectionItem")
+        : role === "Button" &&
+          navigation.test(name) &&
+          patterns.includes("Invoke")) &&
       !dangerous.test(rest) &&
-      patterns.includes("Invoke") &&
       rect[0] >= binding[2] &&
       rect[1] >= binding[3] &&
       rect[0] + rect[2] <= binding[2] + binding[4] &&
@@ -243,16 +261,20 @@ async function windowProgram(cua, inspect, input) {
     ) {
       node.navigation = true;
     }
+    if (ribbon && flags.includes("selected="))
+      node.selected = flags.includes("selected=true");
     nodes.push(node);
   }
   for (const n of nodes) {
     if (
       n.navigation &&
-      (incomplete || seen.size >= maxElements || names.get(key(n.name)) !== 1)
+      (((!ribbon || proof) && (incomplete || seen.size >= maxElements)) ||
+        names.get(key(n.name)) !== 1)
     )
       delete n.navigation;
   }
-  if (!nodes.length && !input.allowEmpty && !input.visual) return fail("empty");
+  if (!nodes.length && !input.allowEmpty && !input.visual && !input.limit)
+    return fail("empty");
   if (input.visual) {
     const image = await window.getScreenshot();
     if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
@@ -298,7 +320,17 @@ async function windowProgram(cua, inspect, input) {
     // input. Use the target's UIA patterns only. No keystroke fallback.
     const action = input.action;
     let result;
-    if (invokeOnly) {
+    if (ribbon && (invokeOnly || action.kind === "click")) {
+      if (
+        node.role !== "TabItem" ||
+        !node.navigation ||
+        !(await window.listActions(node.id)).includes("SelectionItem.Select")
+      )
+        return fail("unsafe");
+      if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
+        return fail("changed");
+      result = await window.performAction(node.id, "SelectionItem.Select");
+    } else if (invokeOnly) {
       if (
         node.role !== "Button" ||
         node.navigation !== true ||
@@ -347,7 +379,11 @@ async function windowProgram(cua, inspect, input) {
     return reply({ dispatched: true });
   }
   retainApp();
-  return reply({ binding, nodes: rankedNodes() });
+  return reply({
+    binding,
+    nodes: rankedNodes(),
+    ...(ribbon ? { lastTab } : {}),
+  });
   function rankedNodes() {
     if (nodes.length > 100) {
       // Preserve native reading order within each group in large documents.
@@ -568,7 +604,11 @@ function navigationCenter(view, action) {
   )
     return;
   const node = view.nodes.find((n) => n.id === action.id);
-  if (node?.role !== "Button" || node.navigation !== true) return;
+  if (
+    node?.role !== (view.ribbon ? "TabItem" : "Button") ||
+    node.navigation !== true
+  )
+    return;
   const [left, top, width, height] = node.rect;
   const x = Math.floor(left + width / 2),
     y = Math.floor(top + height / 2);
@@ -597,6 +637,7 @@ export function createCuaWindow(mcp, target) {
   )
     throw Error(unavailable);
   let binding,
+    prefix,
     pending,
     busy = false;
   async function execute(
@@ -606,6 +647,8 @@ export function createCuaWindow(mcp, target) {
     expected,
     visual = false,
     allowEmpty = false,
+    ribbon = false,
+    limit,
   ) {
     if (busy) throw Error("请等待当前窗口操作完成。");
     if (
@@ -626,6 +669,8 @@ export function createCuaWindow(mcp, target) {
       expected,
       visual,
       allowEmpty,
+      ribbon,
+      limit,
     });
     const code = "await (" + windowProgram + ")(cua, inspect, " + args + ");";
     busy = true;
@@ -641,21 +686,58 @@ export function createCuaWindow(mcp, target) {
     async observe(
       signal,
       currentTitle = title,
-      { visual = false, allowEmpty = false } = {},
+      { visual = false, allowEmpty = false, ribbon = false } = {},
     ) {
       pending = undefined;
-      if (typeof visual !== "boolean" || typeof allowEmpty !== "boolean")
+      if (
+        typeof visual !== "boolean" ||
+        typeof allowEmpty !== "boolean" ||
+        typeof ribbon !== "boolean" ||
+        (ribbon && (visual || !/^(?:EXCEL|WINWORD|POWERPNT)\.EXE$/i.test(app)))
+      )
         throw Error(unavailable);
-      const data = await execute(
-        signal,
-        currentTitle,
-        undefined,
-        undefined,
-        visual,
-        allowEmpty,
-      );
+      const hint =
+        ribbon && prefix?.title === currentTitle ? prefix : undefined;
+      prefix = undefined;
+      const read = (limit) =>
+        execute(
+          signal,
+          currentTitle,
+          undefined,
+          undefined,
+          visual,
+          allowEmpty,
+          ribbon,
+          limit,
+        );
+      let data = await read(hint?.limit);
+      // Retain layout only. A missing, moved or reordered tab invalidates
+      // the hint. Never substitute old nodes for a fresh MCP observation.
+      const layout = (nodes) =>
+        JSON.stringify(
+          nodes.map(({ id, name, role, rect }) => [id, name, role, rect]),
+        );
+      if (hint) {
+        if (!validObservation(data, true)) throw Error(unavailable);
+        if (layout(data.nodes) !== hint.layout) data = await read();
+      }
       if (!validObservation(data, visual || allowEmpty))
         throw Error(unavailable);
+      if (
+        ribbon &&
+        data.nodes.length > 1 &&
+        Number.isSafeInteger(data.lastTab) &&
+        data.lastTab > 0 &&
+        data.lastTab < 588
+      ) {
+        prefix = {
+          title: currentTitle,
+          layout: layout(data.nodes),
+          // The Windows provider counts invisible siblings too. Leave room
+          // for the small changes to the preceding toolbar on each switch.
+          limit: data.lastTab + 12,
+        };
+      }
       const [, , x, y, width, height] = data.binding;
       const bounds = { x, y, width, height };
       if (
@@ -665,7 +747,12 @@ export function createCuaWindow(mcp, target) {
       )
         throw Error(invalidFrame);
       binding = data.binding;
-      pending = { title: currentTitle, nodes: data.nodes, shot: data.shot };
+      pending = {
+        title: currentTitle,
+        nodes: data.nodes,
+        shot: data.shot,
+        ribbon,
+      };
       const nodes = data.nodes.map(
         ({ id, role, name, focused, typeable, scrollable, rect }) => {
           const node = { id, role, name, focused, typeable, scrollable };
@@ -673,6 +760,17 @@ export function createCuaWindow(mcp, target) {
           return box ? { ...node, box } : node;
         },
       );
+      if (ribbon) {
+        const selected = data.nodes.filter((n) => n.selected === true);
+        return {
+          nodes,
+          selectedTab: selected.length === 1 ? selected[0].name : undefined,
+          unselectedTabs: data.nodes
+            .filter((n) => n.selected === false)
+            .map((n) => n.name),
+          conflictingSelection: selected.length > 1,
+        };
+      }
       return visual ? { nodes, frame: data.frame, bounds } : { nodes };
     },
     buttonCenter(action) {
@@ -713,6 +811,9 @@ export function createCuaWindow(mcp, target) {
         previous.title,
         invokeOnly ? { kind: "invokeOnly" } : instruction(node, action),
         node,
+        false,
+        false,
+        previous.ribbon,
       );
       if (result.dispatched !== true) throw Error(unavailable);
       if (result.foregroundChanged === true) {
