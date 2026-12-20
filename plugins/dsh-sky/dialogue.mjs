@@ -155,6 +155,7 @@ export function createDialogue({
       batch?.abort();
       batch = undefined;
     }
+    return !!batch?.controllable;
   }
   function execute(id, plan, extra) {
     if (!plan.append || !batch?.controllable) retire();

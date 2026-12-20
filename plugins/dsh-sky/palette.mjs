@@ -99,9 +99,13 @@ function glyphs(win, image, labels, px) {
   }
 }
 
-function card(win, scale, height, paint) {
+const ink = 0xf6f8ff,
+  quiet = 0xb7c0d2,
+  well = 0x303748,
+  night = 0x151a26;
+function card(win, scale, height, paint, size = width, corner = 18) {
   const px = (n) => Math.round(n * scale);
-  const w = px(width),
+  const w = px(size),
     h = px(height);
   const pixels = new Uint32Array(w * h);
   const labels = [];
@@ -154,25 +158,48 @@ function card(win, scale, height, paint) {
       center,
     });
   }
-  rounded(0, 0, width, height, 21, 0x536889);
-  rounded(1, 1, width - 2, height - 2, 20, 0x12213d);
+  rounded(0, 0, size, height, corner, 0x42495a);
+  rounded(1, 1, size - 2, height - 2, corner - 1, night);
   paint(rounded, label);
   glyphs(win, image, labels, px);
   return image;
 }
 
-const controls = [
-  ["mic", "语音输入"],
-  ["live", "连续对话"],
-  ["chat", "边看边聊"],
-  ["control", "电脑操作"],
-];
-const controlGap = 8;
-const controlWidth =
-  (width - 28 - controlGap * (controls.length - 1)) / controls.length;
-const controlLeft = (i) => 14 + (controlWidth + controlGap) * i;
-const realtimeButton = [256, 8, 84, 30];
-const unifiedButton = [345, 8, 72, 30];
+function wave(rounded, x, y, color = 0x92caff) {
+  for (const [i, h] of [7, 14, 21, 12, 6].entries())
+    rounded(x + 5 * i, y - h / 2, 3, h, 1.5, color);
+}
+
+// The entire non-activating pill is a stop target. Keep shortcuts in its
+// accessible title, and reserve the pixels for the live state and stop icon.
+export function statusImage(win, scale, label, zh, sharing) {
+  const w = zh
+    ? Math.max(164, 100 + label.length * 15)
+    : Math.max(180, 106 + label.length * 9);
+  return card(
+    win,
+    scale,
+    42,
+    (rounded, draw) => {
+      wave(rounded, 17, 21, sharing ? 0x78e1c0 : 0x92caff);
+      draw(label, 44, 0, w - 87, 42, ink, 14, false, true);
+      rounded(w - 36, 6, 30, 30, 15, ink);
+      rounded(w - 26, 16, 10, 10, 2.5, night);
+    },
+    w,
+    21,
+  );
+}
+const entries = {
+  mic: ["mic", "语音输入"],
+  live: ["live", "连续问答"],
+  view: ["chat", "边看边聊"],
+  realtime: ["realtime", "实时音视频"],
+};
+const editable = (mode) => mode === "text" || mode === "control";
+const sizeOf = (mode) =>
+  editable(mode) ? width : mode === "loading" ? 170 : 346;
+
 function plainText(text) {
   if (typeof text !== "string") return "";
   return text
@@ -226,7 +253,14 @@ function wrap(win, scale, text, available = 422) {
         i = end;
       }
     }
-    return lines;
+    // Single-line replies can hug their contents without a second GDI surface.
+    let single = 0;
+    if (lines.length === 1 && lines[0]) {
+      if (!win.GetTextExtentPoint32W(dc, lines[0], lines[0].length, size))
+        throw Error("Could not measure the caption.");
+      single = Math.ceil(size[0] / scale);
+    }
+    return { lines, single };
   } finally {
     win.DeleteDC(dc);
     if (face) win.DeleteObject(face);
@@ -238,14 +272,24 @@ export function withCaption(win, scale, pill, text) {
   const message = plainText(text);
   if (!message) return pill;
   const tail = message.slice(-240).toWellFormed().replace(/\s+/gu, " ");
-  const wrapped = wrap(win, scale, tail, 408);
+  const { lines: wrapped, single } = wrap(win, scale, tail, 408);
   const lines = wrapped.slice(-3);
   if (wrapped.length > 3 || message.length > 240) lines[0] = "…" + lines[0];
-  const below = card(win, scale, 18 + 22 * lines.length, (_, label) => {
-    lines.forEach((line, i) =>
-      label(line, 16, 9 + 22 * i, 432, 22, 0xe5f2ff, 14, false, true),
-    );
-  });
+  const size =
+    single && message.length <= 240
+      ? Math.max(Math.ceil(pill.width / scale), single + 40)
+      : width;
+  const below = card(
+    win,
+    scale,
+    18 + 22 * lines.length,
+    (_, label) => {
+      lines.forEach((line, i) =>
+        label(line, 16, 9 + 22 * i, size - 32, 22, ink, 14, false, true),
+      );
+    },
+    size,
+  );
   const offset = pill.height + Math.round(5 * scale);
   const height = offset + below.height;
   const pixels = new Uint32Array(below.width * height);
@@ -258,142 +302,153 @@ export function withCaption(win, scale, pill, text) {
   pixels.set(below.pixels, offset * below.width);
   return { width: below.width, height, pixels };
 }
-function paletteImage(win, scale, voice, reading, isError) {
+function paletteImage(win, scale, voice, reading, isError, mode) {
+  const size = sizeOf(mode);
   const height = !reading
-    ? 146
+    ? 52
     : reading.pages > 1
       ? reading.footer + 40
-      : 158 + 22 * reading.lines.length;
-  return card(win, scale, height, (rounded, label) => {
-    [8, 16, 22, 14, 7].forEach((h, i) =>
-      rounded(20 + 4 * i, 23 - h / 2, 2.8, h, 1.4, 0x66d7ff),
-    );
-    label("DSH-Sky", 48, 8, 78, 30, 0xffffff, 16, true);
-    label(
-      voiceLabels[voice],
-      130,
-      8,
-      124,
-      30,
-      voice === "cloud" ? 0xffca88 : 0xbfd3f4,
-      13,
-    );
-    const ready = voice !== "off";
-    const background = ready ? 0x253c61 : 0x1b2d4c;
-    rounded(...realtimeButton, 10, background);
-    label(
-      "实时音视频",
-      ...realtimeButton,
-      ready ? 0x98e5d7 : 0x8399b9,
-      13,
-      true,
-      true,
-    );
-    rounded(...unifiedButton, 10, ready ? 0x225adc : background);
-    label(
-      "语音操控",
-      ...unifiedButton,
-      ready ? 0xffffff : 0x8399b9,
-      13,
-      true,
-      true,
-    );
-    label("×", 420, 6, 34, 34, 0xddeaff, 22, false, true);
-    rounded(14, 45, 436, 45, 13, 0xffffff);
-    rounded(372, 50, 73, 35, 10, 0x225adc);
-    label("执行", 372, 50, 73, 35, 0xffffff, 14, true, true);
-    controls.forEach(([action, name], i) => {
-      const left = controlLeft(i);
-      const x = left + (controlWidth - 118) / 2;
-      const enabled = ready || action === "control";
-      rounded(left, 100, controlWidth, 32, 10, enabled ? 0x253c61 : 0x1b2d4c);
-      const ink = enabled ? 0xe2efff : 0x8399b9;
-      const highlight = enabled
-        ? action === "chat"
-          ? 0x98e5d7
-          : 0x76dcff
-        : ink;
-      if (action === "mic") {
-        rounded(x + 18, 108, 8, 11, 4, highlight);
-        rounded(x + 15, 113, 14, 9, 4, highlight);
-        rounded(x + 16.5, 111, 11, 9.5, 3, background);
-        rounded(x + 18, 108, 8, 11, 4, highlight);
-        rounded(x + 21, 121, 2, 4, 1, highlight);
-      } else if (action === "live") {
-        [6, 12, 17, 8].forEach((n, j) =>
-          rounded(x + 14 + j * 4, 116 - n / 2, 2.6, n, 1.3, highlight),
-        );
-      } else if (action === "chat") {
-        rounded(x + 13, 109, 18, 13, 3, highlight);
-        rounded(x + 15, 111, 14, 9, 1, background);
-        for (let j = 0; j < 3; j++)
-          rounded(x + 17 + 4 * j, 114, 2, 3, 1, highlight);
-      } else {
-        rounded(x + 13, 108, 18, 13, 3, highlight);
-        rounded(x + 15, 110, 14, 9, 1, 0x253c61);
-        rounded(x + 21, 120, 2, 4, 1, highlight);
-        rounded(x + 16, 123, 12, 2, 1, highlight);
+      : 76 + 22 * reading.lines.length;
+  return card(
+    win,
+    scale,
+    height,
+    (rounded, label) => {
+      label("×", size - 44, 9, 34, 34, quiet, 21, false, true);
+      if (mode === "loading") {
+        wave(rounded, 17, 26);
+        label("准备中", 52, 9, 74, 34, ink);
+        return;
       }
-      label(name, x + 37, 100, 66, 32, ink, 14);
-    });
-    if (!reading) return;
-    const { index, pages, lines, rows, footer } = reading;
-    lines.slice(index * rows, (index + 1) * rows).forEach((line, i) => {
-      if (line)
-        label(line, 19, 144 + i * 22, 426, 22, isError ? 0xffca88 : 0xdce8ff);
-    });
-    if (pages > 1) {
-      for (const [x, name, enabled] of [
-        [19, "上一页", index > 0],
-        [357, "下一页", index + 1 < pages],
-      ]) {
-        rounded(x, footer, 88, 28, 9, enabled ? 0x253c61 : 0x1b2d4c);
+      if (!editable(mode)) {
+        wave(rounded, 17, 26);
         label(
-          name,
-          x,
+          voiceLabels[voice],
+          51,
+          9,
+          148,
+          34,
+          voice === "cloud" ? 0xffd198 : quiet,
+          13,
+        );
+        rounded(201, 9, 99, 34, 17, voice === "off" ? well : ink);
+        label(
+          entries[mode][1],
+          201,
+          9,
+          99,
+          34,
+          voice === "off" ? quiet : night,
+          14,
+          true,
+          true,
+        );
+        return;
+      }
+      rounded(9, 8, 327, 36, 12, 0xffffff);
+      rounded(345, 9, 67, 34, 17, ink);
+      label(
+        mode === "control" ? "操作" : "发送",
+        345,
+        9,
+        67,
+        34,
+        night,
+        14,
+        true,
+        true,
+      );
+      if (!reading) return;
+      const { index, pages, lines, rows, footer } = reading;
+      lines.slice(index * rows, (index + 1) * rows).forEach((line, i) => {
+        if (line)
+          label(line, 19, 60 + i * 22, 426, 22, isError ? 0xffca88 : ink);
+      });
+      if (pages > 1) {
+        for (const [x, name, enabled] of [
+          [19, "上一页", index > 0],
+          [357, "下一页", index + 1 < pages],
+        ]) {
+          rounded(x, footer, 88, 28, 9, enabled ? well : night);
+          label(
+            name,
+            x,
+            footer,
+            88,
+            28,
+            enabled ? ink : quiet,
+            13,
+            false,
+            true,
+          );
+        }
+        label(
+          index + 1 + " / " + pages,
+          112,
           footer,
-          88,
+          240,
           28,
-          enabled ? 0xdce8ff : 0x8399b9,
+          quiet,
           13,
           false,
           true,
         );
       }
-      label(
-        index + 1 + " / " + pages,
-        112,
-        footer,
-        240,
-        28,
-        0xa1b8d8,
-        13,
-        false,
-        true,
+    },
+    size,
+    reading ? 18 : 23,
+  );
+}
+
+const onboardingTop = 153;
+function onboardingImage(win, scale, cloud) {
+  return card(
+    win,
+    scale,
+    onboardingTop + 52,
+    (rounded, label) => {
+      wave(rounded, 21, 29);
+      label("允许 DSH-Sky 持续收音？", 55, 12, 308, 34, ink, 17, true);
+      const rows = [
+        cloud
+          ? "录音上传至 DeepSeek，转写和模型可能计费。"
+          : "录音在本机转写，文字交给模型，模型可能计费。",
+        "跨应用收音最多 10 分钟，点语音栏停止。",
+        "共享窗口和操作应用需另行授权。",
+        "以后主动唤起即开麦，可在设置中撤销。",
+      ];
+      rows.forEach((line, i) =>
+        label(line, 21, 48 + i * 23, 340, 23, i === 0 ? ink : quiet, 14),
       );
-    }
-  });
+      rounded(17, onboardingTop, 160, 36, 18, well);
+      label("暂不开启", 17, onboardingTop, 160, 36, ink, 14, false, true);
+      rounded(187, onboardingTop, 176, 36, 18, ink);
+      label("允许并开始", 187, onboardingTop, 176, 36, night, 14, true, true);
+    },
+    380,
+    21,
+  );
 }
 
 const confirmationTop = (lines) => 69 + 23 * (lines.length - 1);
 function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
   const y = confirmationTop(lines);
   return card(win, scale, y + 49, (rounded, label) => {
-    label("DSH-Sky   /   本机操作确认", 19, 6, 280, 27, 0xffce91, 14, true);
-    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, 0xa9c4e9, 13, false, true);
+    label("确认操作", 19, 6, 280, 27, ink, 14, true);
+    label("Ctrl+Alt+J 取消", 317, 6, 132, 27, quiet, 13, false, true);
     lines.forEach((line, i) => label(line, 19, 34 + i * 23, 426, 25));
     if (offerVisual) {
-      rounded(14, y, 104, 35, 10, 0xe1edff);
-      label("取消", 14, y, 104, 35, 0x12213d, 14, true, true);
-      rounded(127, y, 148, 35, 10, 0x304867);
+      rounded(14, y, 104, 35, 10, ink);
+      label("取消", 14, y, 104, 35, night, 14, true, true);
+      rounded(127, y, 148, 35, 10, well);
       label("仅控件", 127, y, 148, 35, 0xffffff, 14, true, true);
-      rounded(284, y, 166, 35, 10, 0x304867);
+      rounded(284, y, 166, 35, 10, well);
       label("控件＋画面", 284, y, 166, 35, 0xffd5a0, 14, true, true);
       return;
     }
-    rounded(14, y, 212, 35, 11, 0xe1edff);
-    label("取消", 14, y, 212, 35, 0x12213d, 14, true, true);
-    rounded(236, y, 214, 35, 11, 0x304867);
+    rounded(14, y, 212, 35, 11, ink);
+    label("取消", 14, y, 212, 35, night, 14, true, true);
+    rounded(236, y, 214, 35, 11, well);
     label(
       voiceGrant
         ? "仅本次会话"
@@ -414,6 +469,8 @@ function confirmationImage(win, scale, lines, offerVisual, voiceGrant) {
 
 export function createPalette(win, post) {
   let id, surface, field, editFont, scale;
+  let mode = "text",
+    onboarding = false;
   let confirm,
     approvalId,
     voiceGrant = false,
@@ -432,6 +489,7 @@ export function createPalette(win, post) {
     if (editFont && !win.DeleteObject(editFont)) failed = true;
     surface = field = editFont = pressed = confirm = avoidY = undefined;
     approvalId = undefined;
+    onboarding = false;
     voiceGrant = false;
     offerVisual = false;
     note = "";
@@ -464,15 +522,19 @@ export function createPalette(win, post) {
       throw Error("Desktop work area unavailable.");
     const h = area.readInt32LE(12) - area.readInt32LE(4);
     // Keep the stop indicator at its native size above any scaled prompt.
-    const gap = confirm ? Math.round(58 * scale) : 0;
-    const required = confirm ? confirmationTop(confirm) + 49 : 218;
+    const gap = confirm && !onboarding ? Math.round(58 * scale) : 0;
+    const required = onboarding
+      ? onboardingTop + 62
+      : confirm
+        ? confirmationTop(confirm) + 49
+        : 136;
     scale = Math.min(scale, fitWidth(area), (h - gap - 2) / required);
     if (scale < 0.75) throw Error("Insufficient room for the palette.");
     if (!confirm) {
       if (note) {
         const rows = Math.max(
           1,
-          Math.min(6, Math.floor(((h - 2) / scale - 196) / 22)),
+          Math.min(6, Math.floor(((h - 2) / scale - 114) / 22)),
         );
         if (
           !reading ||
@@ -480,7 +542,7 @@ export function createPalette(win, post) {
           reading.scale !== scale ||
           reading.rows !== rows
         ) {
-          const lines = wrap(win, scale, note);
+          const { lines } = wrap(win, scale, note);
           reading = {
             lines,
             rows,
@@ -488,19 +550,21 @@ export function createPalette(win, post) {
             text: note,
             pages: Math.ceil(lines.length / rows),
             index: 0,
-            footer: 146 + 22 * rows,
+            footer: 62 + 22 * rows,
           };
         }
       } else reading = undefined;
     }
     const px = (n) => Math.round(n * scale);
-    const image = confirm
-      ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
-      : paletteImage(win, scale, voice, reading, isError);
+    const image = onboarding
+      ? onboardingImage(win, scale, voice === "cloud")
+      : confirm
+        ? confirmationImage(win, scale, confirm, offerVisual, voiceGrant)
+        : paletteImage(win, scale, voice, reading, isError, mode);
     const left = Math.round(
       (area.readInt32LE() + area.readInt32LE(8) - image.width) / 2,
     );
-    let top = area.readInt32LE(4) + (confirm ? gap : px(10));
+    let top = area.readInt32LE(4) + (gap || px(10));
     if (
       confirm &&
       Number.isSafeInteger(avoidY) &&
@@ -527,7 +591,7 @@ export function createPalette(win, post) {
       !win.IsWindowVisible(surface)
     )
       throw Error("Could not display the desktop palette.");
-    if (confirm) return;
+    if (confirm || !editable(mode)) return;
     if (!field) {
       field = win.CreateWindowExW(
         toolStyle,
@@ -550,22 +614,26 @@ export function createPalette(win, post) {
       field,
       0x1501,
       1,
-      voice === "off"
-        ? "输入任务点电脑操作 · Ctrl+Alt+J"
-        : "电脑操作留空开麦 · Ctrl+Alt+J 停止",
+      mode !== "control"
+        ? "输入问题，回车发送"
+        : voice === "off"
+          ? "输入电脑操作任务"
+          : voice === "cloud"
+            ? "留空开麦 · 云端转写可能计费"
+            : "留空开麦 · 本机转写",
     );
     const previous = editFont;
-    editFont = font(win, px(16));
+    editFont = font(win, px(15));
     win.SendMessageW(field, 0x30, editFont, 1); // WM_SETFONT
     if (previous) win.DeleteObject(previous);
     if (
       !win.SetWindowPos(
         field,
         -1,
-        left + px(24),
-        top + px(56),
-        px(340),
-        px(25),
+        left + px(19),
+        top + px(15),
+        px(306),
+        px(23),
         showInactive,
       ) ||
       !win.IsWindowVisible(field)
@@ -577,6 +645,7 @@ export function createPalette(win, post) {
     if (message.value === "open") {
       hide();
       id = message.id;
+      mode = "text";
       voice = "off";
     } else if (message.id !== id) return;
     if (message.value === "close") return dispose();
@@ -610,6 +679,23 @@ export function createPalette(win, post) {
           action: "decline",
           ...(approvalId && { approvalId }),
         });
+      if (message.onboarding === true) {
+        if (
+          !approvalId ||
+          message.appGrant ||
+          message.offerVisual ||
+          !["cloud", "local"].includes(message.voice)
+        ) {
+          return post({
+            type: "action",
+            id,
+            action: "decline",
+            ...(approvalId && { approvalId }),
+          });
+        }
+        onboarding = true;
+        voice = message.voice;
+      }
       offerVisual = message.offerVisual === true;
       avoidY = message.avoidY;
       confirm = text.match(/.{1,23}/gu);
@@ -624,11 +710,30 @@ export function createPalette(win, post) {
       pressed = undefined;
       voice = message.voice;
     }
-    if (message.value === "ready" && !field) return;
+    if (message.value === "ready" && (!surface || confirm)) return;
     if (!["open", "ready", "reply", "error", "draft"].includes(message.value))
       return;
     // A failing task may end while the application permission prompt is up.
     if (confirm) hide();
+    const next = message.value === "draft" ? "text" : message.mode;
+    if (next && mode !== next) {
+      if (field && message.value === "ready") return;
+      if (
+        !editable(next) &&
+        !Object.hasOwn(entries, next) &&
+        next !== "loading"
+      )
+        return;
+      hide();
+      mode = next;
+    }
+    if (
+      (message.value === "reply" || message.value === "error") &&
+      !editable(mode)
+    ) {
+      hide();
+      mode = "text";
+    }
     if (message.value === "reply" || message.value === "error") {
       note = plainText(message.text);
       reading = pressed = undefined;
@@ -681,8 +786,18 @@ export function createPalette(win, post) {
       render();
       return;
     }
-    const acceptsText = action === "send" || action === "control";
-    if (!field || (voice === "off" && !acceptsText)) return;
+    if (!field) {
+      if (
+        !Object.hasOwn(entries, mode) ||
+        entries[mode][0] !== action ||
+        voice === "off"
+      )
+        return;
+      hide();
+      post({ type: "action", id, action });
+      return;
+    }
+    if (action !== "send" && action !== "control") return;
     const buffer = Buffer.alloc(4004);
     const n = win.GetWindowTextW(field, buffer, 2002);
     const text = buffer.toString("utf16le", 0, n * 2).trim();
@@ -693,7 +808,7 @@ export function createPalette(win, post) {
       render();
       return;
     }
-    if (!text && (action === "control" || action === "unified")) {
+    if (!text && action === "control") {
       // A failed text read also returns zero. Check WM_GETTEXTLENGTH on
       // our own edit and require an explicit, visible voice prompt.
       if (
@@ -702,25 +817,19 @@ export function createPalette(win, post) {
         !cueVisible ||
         Number(win.SendMessageW(field, 0xe, 0, 0)) !== 0
       ) {
-        note =
-          action === "unified"
-            ? "请清空输入框并确认转写方式后再试。"
-            : "请输入任务，再点电脑操作。";
+        note = "请输入任务，再点「操作」。";
         isError = true;
         render();
         return;
       }
-      if (action === "control") action = "controlMic";
+      action = "controlMic";
     }
     if (
-      (text && !acceptsText) ||
       text.length > 2000 ||
       !text.isWellFormed() ||
       /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)
     ) {
-      note = acceptsText
-        ? "请移除特殊控制字符后重试"
-        : "请先执行或清空输入框中的草稿";
+      note = "请移除特殊控制字符后重试";
       isError = true;
       render();
       return;
@@ -729,6 +838,12 @@ export function createPalette(win, post) {
     post({ type: "action", id, action, ...(text ? { text } : {}) });
   }
   function hit(x, y) {
+    if (onboarding) {
+      if (y < onboardingTop || y >= onboardingTop + 36) return;
+      if (x >= 17 && x < 177) return "decline";
+      if (x >= 187 && x < 363) return "approve";
+      return;
+    }
     if (confirm) {
       const top = confirmationTop(confirm);
       if (y < top || y >= top + 35) return;
@@ -742,20 +857,23 @@ export function createPalette(win, post) {
       if (x >= 236 && x < 450) return "approve";
       return;
     }
-    if (x >= 420 && x < 454 && y >= 6 && y < 40) return "close";
-    const inside = ([left, top, w, h]) =>
-      x >= left && x < left + w && y >= top && y < top + h;
-    if (inside(realtimeButton)) return "realtime";
-    if (inside(unifiedButton)) return "unified";
-    if (x >= 372 && x < 445 && y >= 50 && y < 85) return "send";
+    const size = sizeOf(mode);
+    if (y >= 9 && y < 43) {
+      if (x >= size - 44 && x < size - 10) return "close";
+      if (editable(mode) && x >= 345 && x < 412)
+        return mode === "control" ? "control" : "send";
+      if (
+        Object.hasOwn(entries, mode) &&
+        x >= 201 &&
+        x < 300 &&
+        voice !== "off"
+      )
+        return entries[mode][0];
+    }
     if (reading?.pages > 1 && y >= reading.footer && y < reading.footer + 28) {
       if (x >= 19 && x < 107) return "previous";
       if (x >= 357 && x < 445) return "next";
     }
-    if (y >= 100 && y < 132)
-      return controls.find(
-        (_, i) => x >= controlLeft(i) && x < controlLeft(i) + controlWidth,
-      )?.[0];
   }
   function message(msg) {
     if (!surface) return false;
@@ -772,8 +890,9 @@ export function createPalette(win, post) {
       return true;
     }
     if (edit) {
-      if (type === 0x102 && key === 13) act("send");
-      else {
+      if (type === 0x102 && key === 13) {
+        if (mode === "text") act("send");
+      } else {
         win.TranslateMessage(msg);
         win.DispatchMessageW(msg);
       }
@@ -788,7 +907,7 @@ export function createPalette(win, post) {
         action === "approve" ||
         action === "approveVisual" ||
         action === "control" ||
-        action === "unified"
+        (action && entries[mode]?.[0] === action)
       ) {
         // Query the origin of this particular queued pointer event. Reject
         // posted or injected input and unknown sources on either edge.

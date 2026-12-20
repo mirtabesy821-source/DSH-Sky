@@ -225,21 +225,27 @@ test("a stopped job cannot leak text or control a new job, even inside the same 
 });
 
 test("only native controls can start realtime, and the voice route stays pinned to the job", async (t) => {
-  const { host, sent, request, action } = await fixture(t, "off");
-  const open = await action("realtime");
-  assert.equal(open.action, "open");
-  assert.equal(sent.at(-1).value, "error");
+  const muted = await fixture(t, "off");
+  const failed = await muted.action("realtime");
+  assert.equal(failed.action, "open");
+  assert.equal(muted.sent.at(-1).value, "error");
   assert.equal(
-    (await request("ready", open, null, { voice: "cloud" })).status,
-    200,
+    (await muted.request("ready", failed, null, { voice: "cloud" })).status,
+    409,
   );
+  assert.equal((await muted.action("realtime")).job, undefined);
+  const { host, request, action } = await fixture(t, "cloud");
+  const open = await request("poll");
   assert.equal((await request("realtime", open)).status, 409);
   const job = await action("realtime");
   assert.equal(job.action, "realtime");
   assert.ok(host.active(job.job));
   assert.equal(host.describe("stale"), null);
   assert.deepEqual(host.describe(job.job), { realtime: true, voice: "cloud" });
-  await request("ready", open, null, { voice: "local" });
+  assert.equal(
+    (await request("ready", open, null, { voice: "local" })).status,
+    409,
+  );
   assert.deepEqual(host.describe(job.job), { realtime: true, voice: "cloud" });
   assert.equal((await action("realtime")).job, job.job);
   await request("finish", job, { kind: "reply", text: "结束" });

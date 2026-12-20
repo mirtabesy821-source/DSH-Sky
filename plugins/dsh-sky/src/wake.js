@@ -1,6 +1,6 @@
 // The authenticated DSH desktop proxy carries only DSH-Sky events.
 // Never reconnect by replaying a capture request after losing the renderer.
-function connectWake(onAction, browser = globalThis) {
+function connectWake(onAction, browser = globalThis, onConsent) {
   const allowed =
     browser.location?.protocol === "dsh-app:" &&
     browser.location.hostname === "app";
@@ -40,6 +40,7 @@ function connectWake(onAction, browser = globalThis) {
         const changed = cursor !== "" && cursor !== data.cursor;
         cursor = data.cursor;
         state = data.state;
+        if (data.consent) onConsent?.(data.consent);
         if (changed && data.action !== "none") onAction(data);
         if (state === "conflict" || state === "unsupported") return;
       }
@@ -55,14 +56,23 @@ function connectWake(onAction, browser = globalThis) {
   return {
     getSnapshot: () => state,
     async post(method, event = {}, opts = {}) {
-      if (state !== "ready")
+      if (state !== "ready" && !(method === "revoke" && allowed))
         throw Error(
           state === "conflict"
             ? "Ctrl + Alt + J 已被占用。"
             : "后台服务未就绪，请在 Windows 桌面版检查插件。",
         );
       const headers = { "x-dsh-sky-method": method };
-      for (const key of ["id", "job", "voice", "quick", "state"]) {
+      for (const key of [
+        "id",
+        "job",
+        "voice",
+        "mode",
+        "provider",
+        "language",
+        "intent",
+        "state",
+      ]) {
         const value = (key === "id" || key === "job" ? event : opts)[key];
         if (value !== undefined) headers["x-dsh-sky-" + key] = value;
       }

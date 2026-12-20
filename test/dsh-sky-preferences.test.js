@@ -23,7 +23,7 @@ function setup(t) {
     useState: (value) => [
       value,
       (warning) => {
-        f.warning = warning;
+        if (typeof warning === "string") f.warning = warning;
       },
     ],
   };
@@ -64,12 +64,29 @@ function setup(t) {
     navigation,
     ctx,
     target: null,
-    load: () => installPreferences(ctx, React, "", () => f.target),
+    load: (revoke) =>
+      installPreferences(ctx, React, "", () => f.target, revoke),
     find: (query) =>
       find(component({ close: () => navigation.push("close") }), query),
     input: (name) =>
       f.find((node) => node.type === "input" && node.props.name === name),
     toggle: (name, checked) => f.input(name).onChange({ target: { checked } }),
+    mode: () =>
+      f.find((node) => node.type === "select" && node.props.name === "mode"),
+    choose: (value) => f.mode().onChange({ target: { value } }),
+    revoke: () =>
+      f.find(
+        (node) =>
+          node.type === "button" && node.props["aria-label"] === "撤销语音授权",
+      ),
+    text: () => {
+      const copy = [];
+      f.find((node) => {
+        for (const child of node.children.flat())
+          if (typeof child === "string") copy.push(child);
+      });
+      return copy.join("");
+    },
   };
   return f;
 }
@@ -79,7 +96,8 @@ const defaults = {
   duplex: false,
   background: true,
   direct: false,
-  quick: null,
+  mode: "unified",
+  consent: "off",
   motion: true,
 };
 const provider = { id: "voice", cloud: true, language: "zh", maxSeconds: 30 };
@@ -107,21 +125,116 @@ test("migration preserves explicit preferences and never arms recording or direc
   assert.deepEqual(f.load().getSnapshot(), expected);
 });
 
-test("automatic sending and quick capture need a confirmed runtime, stay in memory and reset together", (t) => {
+test("all launch modes persist without granting access or reviving quick capture", (t) => {
+  const f = setup(t);
+  const prefix = "dsh-plugin-dsh-sky.preferences.";
+  f.saved.set(prefix + "consent", "cloud");
+  f.saved.set(prefix + "quick", "true");
+  f.saved.set("dsh-plugin-opensky.preferences.mode", "mic");
+  assert.deepEqual(f.load().getSnapshot(), defaults);
+  assert.equal(f.input("quick"), undefined);
+  const modes = [];
+  f.find((node) => {
+    if (node.type === "option") modes.push(node.props.value);
+  });
+  assert.deepEqual(modes.sort(), [
+    "control",
+    "live",
+    "mic",
+    "realtime",
+    "text",
+    "unified",
+    "view",
+  ]);
+  for (const mode of modes) {
+    f.choose(mode);
+    assert.equal(f.mode().value, mode);
+    assert.equal(f.saved.get(prefix + "mode"), mode);
+    assert.deepEqual(f.load().getSnapshot(), { ...defaults, mode });
+  }
+  for (const invalid of ["controlMic", "constructor", "", "__proto__"]) {
+    f.saved.set(prefix + "mode", invalid);
+    assert.deepEqual(f.load().getSnapshot(), { ...defaults, mode: "text" });
+    assert.ok(f.find((node) => node.props?.role === "alert"));
+  }
+});
+
+test("unreadable launch preferences cannot silently re-enable a previously disabled microphone", (t) => {
+  const f = setup(t);
+  f.saved.set("dsh-plugin-dsh-sky.preferences.background", "malformed");
+  const store = f.load();
+  store.setConsent("cloud");
+  assert.equal(store.getSnapshot().background, false);
+  assert.equal(store.getSnapshot().mode, "text");
+  assert.match(f.text(), /跨应用继续听/);
+  assert.ok(f.find((node) => node.props?.role === "alert"));
+});
+
+test("only the host supplies remembered voice consent and revocation waits for confirmation", async (t) => {
+  const f = setup(t);
+  let release;
+  const store = f.load(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  assert.equal(f.revoke().disabled, true);
+  let changes = 0;
+  store.subscribe(() => changes++);
+  store.setConsent("local");
+  store.setConsent("local");
+  assert.equal(changes, 1);
+  assert.equal(f.revoke().disabled, false);
+  assert.match(f.text(), /本地转写/);
+  store.setConsent("cloud");
+  assert.match(f.text(), /云端转写/);
+  const result = f.revoke().onClick();
+  assert.equal(store.getSnapshot().consent, "cloud");
+  release();
+  await result;
+  assert.equal(f.revoke().disabled, true);
+  assert.equal(changes, 3);
+  assert.deepEqual(store.getSnapshot(), defaults);
+  assert.equal(f.saved.size, 0);
+});
+
+test("failed voice revocation remains visible and retryable without disclosing host errors", async (t) => {
+  const f = setup(t);
+  const store = f.load(async () => {
+    throw Error("private path");
+  });
+  store.setConsent("cloud");
+  await f.revoke().onClick();
+  assert.equal(store.getSnapshot().consent, "cloud");
+  assert.equal(f.revoke().disabled, false);
+  assert.match(f.warning, /撤销.*重试/);
+  assert.doesNotMatch(f.warning, /private path/);
+});
+
+test("unified mode explains the listening requirement without enabling it when selected", (t) => {
+  const f = setup(t);
+  const store = f.load();
+  f.toggle("background", false);
+  f.choose("text");
+  f.choose("unified");
+  assert.match(f.text(), /需.*开启「跨应用继续听」/);
+  assert.equal(store.getSnapshot().background, false);
+  assert.equal(store.getSnapshot().consent, "off");
+});
+
+test("automatic sending needs a confirmed runtime, stays in memory and resets on request", (t) => {
   const f = setup(t);
   const store = f.load();
   assert.equal(f.input("direct").disabled, true);
-  assert.equal(f.input("quick").disabled, true);
   f.toggle("direct", true);
   assert.deepEqual(store.getSnapshot(), defaults);
   f.target = { runtimeId: "one", provider };
   f.toggle("direct", true);
-  f.toggle("quick", true);
   assert.deepEqual(store.getSnapshot(), {
     ...defaults,
     direct: true,
     directId: "one",
-    quick: { runtimeId: "one", id: "voice", language: "zh", cloud: true },
   });
   assert.equal(f.saved.size, 0);
   assert.deepEqual(f.load().getSnapshot(), defaults);
@@ -172,7 +285,7 @@ test("a stale runtime or changed transcription provider cannot inherit consent",
     { runtimeId: "one", provider: { ...provider, id: "another" } },
   ]) {
     f.target = { runtimeId: "one", provider };
-    f.toggle("quick", true);
+    f.toggle("direct", true);
     const direct = f.input("direct");
     f.target = changed;
     direct.onChange({ target: { checked: true } });
@@ -181,20 +294,19 @@ test("a stale runtime or changed transcription provider cannot inherit consent",
   }
 });
 
-test("settings explain the scope and stop controls without adding a standing permission switch", (t) => {
+test("settings explain consent, data transfers and stopping without adding a standing permission switch", (t) => {
   const f = setup(t);
   f.load();
-  const text = [];
   const inputs = [];
   f.find((node) => {
     if (node.type === "input") inputs.push(node.props.name);
-    if (node.type === "p") text.push(...node.children);
   });
-  const copy = text.join("");
-  assert.match(copy, /「语音操控」.*10 分钟.*120 个语段.*共享窗口/);
+  const copy = f.text();
+  assert.match(copy, /Ctrl \+ Alt \+ J.*停止/);
+  assert.match(copy, /首次.*授权.*唤起.*开麦/);
+  assert.match(copy, /转写服务.*语言.*重新确认/);
+  assert.match(copy, /10 分钟.*120 个语段.*共享窗口/);
   assert.match(copy, /插话.*同一窗口.*普通导航.*确认/);
-  assert.match(copy, /「电脑操作」/);
-  assert.match(copy, /留空.*转写一次.*说话.*停止/);
   assert.match(copy, /4 秒.*切到.*目标窗口/);
   assert.match(
     copy,
@@ -202,7 +314,15 @@ test("settings explain the scope and stop controls without adding a standing per
   );
   assert.match(copy, /敏感操作.*逐次确认/);
   assert.match(copy, /鼠标.*键盘.*停止/);
-  assert.deepEqual(inputs.sort(), Object.keys(defaults).sort());
+  assert.deepEqual(inputs.sort(), [
+    "background",
+    "direct",
+    "duplex",
+    "motion",
+    "readOut",
+  ]);
+  f.choose("control");
+  assert.match(f.text(), /留空.*转写一次.*说话.*停止/);
 });
 
 test("the section closes its host before navigating to native voice and computer controls", (t) => {
@@ -233,9 +353,9 @@ test("an incomplete voice selection can never arm capture", (t) => {
     { language: "" },
   ]) {
     f.target = { runtimeId: "one", provider: { ...provider, ...invalid } };
-    assert.equal(f.input("quick").disabled, true);
-    f.toggle("quick", true);
-    assert.equal(store.getSnapshot().quick, null);
+    assert.equal(f.input("direct").disabled, true);
+    f.toggle("direct", true);
+    assert.deepEqual(store.getSnapshot(), defaults);
   }
 });
 
@@ -245,8 +365,14 @@ test("disabled local storage shows an explicit notice without breaking in-memory
     throw Error("access denied");
   };
   const store = f.load();
-  assert.deepEqual(store.getSnapshot(), defaults);
+  assert.deepEqual(store.getSnapshot(), {
+    ...defaults,
+    mode: "text",
+    background: false,
+  });
   f.toggle("readOut", true);
+  f.choose("control");
+  assert.equal(store.getSnapshot().mode, "control");
   assert.equal(store.getSnapshot().readOut, true);
   assert.ok(f.find((node) => node.props?.role === "alert"));
   assert.equal(f.saved.size, 0);

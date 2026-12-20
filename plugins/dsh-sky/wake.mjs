@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
+import { createVoiceConsent, voiceIdentity } from "./voice-consent.mjs";
 import { createVision } from "./vision.mjs";
 import { runControl, createVoiceGrants } from "./control.mjs";
 import { createDialogue } from "./dialogue.mjs";
@@ -26,6 +27,16 @@ const states = new Set([
   "unified",
   "unifiedChoosing",
   "unifiedSharing",
+]);
+const modes = new Set([
+  "unified",
+  "text",
+  "control",
+  "live",
+  "mic",
+  "view",
+  "realtime",
+  "blocked",
 ]);
 const voices = new Set(["off", "local", "cloud"]);
 export function isDesktop(p) {
@@ -61,7 +72,7 @@ function diagnostic(error) {
       : "未完成操作，请检查 Harness 服务和默认模型。";
 }
 
-export function createWake(worker, engine, vision, control, prepare) {
+export function createWake(worker, engine, vision, control, prepare, consent) {
   let state = worker ? "starting" : "unsupported",
     closed = false,
     desk,
@@ -70,7 +81,12 @@ export function createWake(worker, engine, vision, control, prepare) {
     approval,
     lease;
   const polls = new Set();
-  let expiry, prepared, warmExpiry;
+  let expiry, prepared, warmExpiry, handshake;
+  let saved = consent?.status() ?? "off";
+  function forgetVoice() {
+    consent?.revoke();
+    saved = "off";
+  }
   function discardPrepared() {
     clearTimeout(warmExpiry);
     // Once claimed, only the controlling task can close its connection.
@@ -118,6 +134,7 @@ export function createWake(worker, engine, vision, control, prepare) {
   }
   function close(action = "stop") {
     clearTimeout(expiry);
+    clearTimeout(handshake);
     end();
     palette("close");
     desk = null;
@@ -130,13 +147,29 @@ export function createWake(worker, engine, vision, control, prepare) {
     state = reason === "conflict" ? "conflict" : "unsupported";
     notify("suspend");
   }
-  function open(quick) {
+  function open(hotkey, intent) {
     if (state !== "ready") return false;
     if (desk) close();
     touch();
-    desk = { id: randomUUID(), voice: "off" };
-    palette("open");
-    notify("open", { id: desk.id, quick });
+    desk = {
+      id: randomUUID(),
+      voice: "off",
+      mode: "loading",
+      hotkey,
+      intent,
+      opened: Date.now(),
+    };
+    palette("open", "", { mode: "loading" });
+    notify("open", { id: desk.id, hotkey, intent });
+    // A slow or disconnected renderer must never start a delayed recording.
+    handshake = setTimeout(() => {
+      if (desk?.mode !== "loading" || job) return;
+      desk.mode = "text";
+      palette("error", "未连上语音服务。可输入问题，或关闭后重新唤起。", {
+        mode: "text",
+      });
+    }, 8000);
+    handshake.unref();
     prepared = prepare?.();
     if (prepared) {
       warmExpiry = setTimeout(discardPrepared, 25000);
@@ -174,7 +207,13 @@ export function createWake(worker, engine, vision, control, prepare) {
   function confirm(
     task,
     prompt,
-    { offerVisual = false, appGrant = false, voiceGrant = false, avoidY } = {},
+    {
+      offerVisual = false,
+      appGrant = false,
+      voiceGrant = false,
+      avoidY,
+      onboarding = false,
+    } = {},
   ) {
     if (
       job !== task ||
@@ -187,9 +226,12 @@ export function createWake(worker, engine, vision, control, prepare) {
       const approvalId = task.mode === "unified" ? randomUUID() : undefined;
       // Only a click in the worker can complete a confirmation. The web route
       // never accepts an approval, a program path or a click coordinate.
-      const timer = setTimeout(() => {
-        if (task === job) close();
-      }, 20000);
+      const timer = setTimeout(
+        () => {
+          if (task === job) close();
+        },
+        onboarding ? 60000 : 20000,
+      );
       approval = (ok) => {
         clearTimeout(timer);
         approval = null;
@@ -201,6 +243,7 @@ export function createWake(worker, engine, vision, control, prepare) {
       approval.id = approvalId;
       palette("confirm", prompt, {
         ...(approvalId ? { approvalId } : {}),
+        ...(onboarding ? { onboarding: true } : {}),
         ...(approvalId && appGrant && voiceGrant ? { voiceGrant: true } : {}),
         ...(offerVisual ? { offerVisual: true } : {}),
         ...(appGrant ? { appGrant: true } : {}),
@@ -210,13 +253,12 @@ export function createWake(worker, engine, vision, control, prepare) {
   }
   function done(task, kind, text) {
     if (job !== task) return;
+    if (!text || (task.mode === "unified" && task.ended)) return close();
     end();
-    if (!text) {
-      close();
-      return;
-    }
     touch();
-    palette(kind, String(text).slice(0, 4000).toWellFormed());
+    palette(kind, String(text).slice(0, 4000).toWellFormed(), {
+      mode: desk.mode === "control" && kind !== "draft" ? "control" : "text",
+    });
   }
   async function ask(task, { text, frames, seq, token, turn }) {
     const screen = task.visual ? vision.context(token, task.id) : null;
@@ -395,9 +437,9 @@ export function createWake(worker, engine, vision, control, prepare) {
     if (Object.keys(body).some((key) => !allowed.includes(key)))
       return reply(400);
     if (method === "voiceEdge") {
-      task.dialogue.edge(turn);
+      const paused = task.dialogue.edge(turn);
       task.latest = turn;
-      palette("caption", "正在听 · 已暂停后续动作");
+      palette("caption", paused ? "已暂停后续操作" : "");
       return reply(200);
     }
     if (turn < task.latest) return reply(200, { superseded: true });
@@ -453,19 +495,28 @@ export function createWake(worker, engine, vision, control, prepare) {
     renew();
     if (mode === "unified") {
       engine.clear();
-      const voice =
-        task.voice === "cloud"
-          ? "DeepSeek 云端转写会上传录音，可能计费。"
-          : "本机转写。";
-      void confirm(
-        task,
-        "开启语音操控？" +
-          voice +
-          "持续收音最多10分钟。口令可操作获准窗口，插话可改目标。模型可能计费。按 Ctrl+Alt+J 停止。",
-      ).then((ok) => {
-        if (task !== job) return;
-        if (!ok) return done(task, "reply", "已取消，未开始收音。");
+      const provider = desk.provider;
+      if (!provider || !consent)
+        return done(task, "error", "无法确认转写服务，请检查语音输入设置。");
+      if (consent.matches(provider)) {
         setupDialogue(task);
+        return;
+      }
+      // The native worker renders the matching fixed disclosure, never model text.
+      const prompt =
+        task.voice === "cloud"
+          ? "DeepSeek 云端转写会上传录音，转写和模型可能计费。"
+          : "录音在本机转写，文字交给模型，模型可能计费。";
+      void confirm(task, prompt, { onboarding: true }).then((ok) => {
+        if (task !== job) return;
+        if (!ok) return close();
+        try {
+          consent.remember(provider);
+          saved = task.voice;
+          setupDialogue(task);
+        } catch (error) {
+          done(task, "error", diagnostic(error));
+        }
       });
     } else if (mode === "send" || mode === "control") {
       void status(task, mode === "control" ? "operating" : "working")
@@ -516,7 +567,6 @@ export function createWake(worker, engine, vision, control, prepare) {
         "realtime",
         "control",
         "controlMic",
-        "unified",
       ].includes(action)
     )
       return;
@@ -545,13 +595,16 @@ export function createWake(worker, engine, vision, control, prepare) {
         return reply(403);
       if (closed) return reply(503);
       if (req.method === "GET") {
+        const snapshot = () => ({ ...event, consent: saved });
         const since = req.headers["x-dsh-sky-since"] ?? "";
         if (typeof since !== "string" || since.length > 40) return reply(400);
         // A freshly connected renderer can never replay a microphone start.
         if (!since || since !== event.cursor)
           return reply(
             200,
-            since ? event : { cursor: event.cursor, action: "none" },
+            since
+              ? snapshot()
+              : { cursor: event.cursor, action: "none", consent: saved },
           );
         if (polls.size >= 3) return reply(429);
         renew();
@@ -560,7 +613,7 @@ export function createWake(worker, engine, vision, control, prepare) {
           polls.delete(finish);
           res.off("close", finish);
           peer.signal.removeEventListener("abort", finish);
-          reply(closed || peer.signal.aborted ? 503 : 200, event);
+          reply(closed || peer.signal.aborted ? 503 : 200, snapshot());
         };
         const timer = setTimeout(finish, 5000);
         polls.add(finish);
@@ -569,27 +622,82 @@ export function createWake(worker, engine, vision, control, prepare) {
         return;
       }
       if (req.method !== "POST") return reply(405);
-      if (state !== "ready") return reply(503);
       const method = req.headers["x-dsh-sky-method"];
+      if (method === "revoke") {
+        try {
+          forgetVoice();
+          return reply(200);
+        } catch (error) {
+          return reply(422, { message: diagnostic(error) });
+        } finally {
+          if (desk) close();
+          else notify("none");
+        }
+      }
+      if (state !== "ready") return reply(503);
       if (method === "open") {
         if (job) return reply(409);
-        open(false);
+        const intent = req.headers["x-dsh-sky-intent"];
+        if (
+          intent !== undefined &&
+          (typeof intent !== "string" ||
+            !/^[0-9a-f]{8}-(?:[0-9a-f]{4})-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+              intent,
+            ))
+        )
+          return reply(400);
+        open(false, intent);
         return reply(200);
       }
       if (!desk || req.headers["x-dsh-sky-id"] !== desk.id) return reply(409);
       if (method === "ready") {
+        if (desk.mode !== "loading" || job || event.action !== "open")
+          return reply(409);
         const voice = req.headers["x-dsh-sky-voice"];
-        if (!voices.has(voice)) return reply(400);
+        const mode = req.headers["x-dsh-sky-mode"] ?? "text";
+        if (!voices.has(voice) || !modes.has(mode)) return reply(400);
+        clearTimeout(handshake);
         desk.voice = voice;
-        if (!job) palette("ready");
-        if (
-          !job &&
-          event.action === "open" &&
-          event.quick &&
-          voice !== "off" &&
-          req.headers["x-dsh-sky-quick"] === "1"
-        )
-          begin("live");
+        desk.mode = mode;
+        desk.provider = voiceIdentity(
+          voice,
+          req.headers["x-dsh-sky-provider"],
+          req.headers["x-dsh-sky-language"],
+        );
+        function explain(text) {
+          desk.mode = "text";
+          palette("error", text, { mode: "text" });
+          return reply(200);
+        }
+        if (saved !== "off" && !consent.matches(desk.provider)) {
+          try {
+            forgetVoice();
+          } catch (error) {
+            return explain(diagnostic(error));
+          }
+        }
+        if (mode === "blocked")
+          return explain(
+            "连续语音操控需要在「设置 → DSH-Sky」开启「跨应用继续听」。",
+          );
+        if (mode !== "text" && mode !== "control" && voice === "off")
+          return explain(
+            "语音未就绪。可输入问题，或在设置中检查「语音输入」。",
+          );
+        if (mode === "unified") {
+          if (
+            (!desk.hotkey &&
+              (!desk.intent ||
+                desk.intent !== req.headers["x-dsh-sky-intent"])) ||
+            Date.now() - desk.opened > 8000
+          )
+            return explain("请点击 DSH-Sky 或按 Ctrl + Alt + J 重新唤起。");
+          if (!desk.provider || !consent)
+            return explain(
+              "连续语音操控需要 DeepSeek 转写或本机转写。请检查语音输入设置。",
+            );
+          begin("unified");
+        } else palette("ready", "", { mode });
         return reply(200);
       }
       const task = job;
@@ -780,6 +888,7 @@ export function installWake(ctx) {
         vision,
         (options) => runControl(scope, options),
         prepareCuaMcp,
+        createVoiceConsent(scope),
       );
       const unregister = [];
       function dispose() {

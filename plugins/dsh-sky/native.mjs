@@ -2,7 +2,12 @@ import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { windowsLibraries } from "./capture.mjs";
 import { bindOverlay, drawLayer } from "./overlay.mjs";
-import { createPalette, fitWidth, withCaption } from "./palette.mjs";
+import {
+  createPalette,
+  fitWidth,
+  withCaption,
+  statusImage,
+} from "./palette.mjs";
 
 const hotkey = 1;
 const noRepeatCtrlAlt = 0x4000 | 2 | 1;
@@ -13,7 +18,7 @@ const labels = {
   sharing: ["窗口共享中", "Sharing"],
   seeing: ["共享中 · 正在听", "Sharing + Mic"],
   realtime: ["窗口共享 · 正在听", "Sharing window + Mic"],
-  unified: ["语音操控 · 正在听", "Voice control + Mic"],
+  unified: ["正在听", "Listening"],
   unifiedChoosing: ["请选择窗口 · 收音中", "Choose window + Mic"],
   unifiedSharing: ["窗口共享 · 正在听", "Sharing window + Mic"],
   controlling: ["电脑操作 · 正在听", "Control + Mic"],
@@ -81,162 +86,6 @@ export function bindWindows(anchor) {
   };
 }
 
-// Measure and rasterize only the two fixed labels in a private memory bitmap.
-// Grayscale antialiasing keeps Windows glyphs sharp on a per-pixel alpha surface.
-function lettering(win, label, zh, scale) {
-  const px = (n) => Math.round(n * scale);
-  const key = "Ctrl+Alt+J";
-  const height = px(40);
-  const dc = win.CreateCompatibleDC(0);
-  if (!dc) throw Error("Could not create a text surface.");
-  let font, oldFont, bitmap, oldBitmap;
-  try {
-    font = win.CreateFontW(
-      -px(14),
-      0,
-      0,
-      0,
-      500,
-      0,
-      0,
-      0,
-      1,
-      0,
-      0,
-      4,
-      0,
-      zh ? "Microsoft YaHei UI" : "Segoe UI",
-    );
-    if (!font || !(oldFont = win.SelectObject(dc, font)))
-      throw Error("Could not select the status font.");
-    const measure = (text) => {
-      const size = new Int32Array(2);
-      if (
-        !win.GetTextExtentPoint32W(dc, text, text.length, size) ||
-        size[0] <= 0 ||
-        size[1] > height
-      )
-        throw Error("Could not measure the status.");
-      return size[0];
-    };
-    const keyX = px(52) + measure(label);
-    const keyEnd = keyX + px(16) + measure(key);
-    const width = keyEnd + px(40);
-    if (width > px(340)) throw Error("The status text is too wide.");
-    const mask = Buffer.alloc(width * height * 4);
-    bitmap = win.CreateBitmap(width, height, 1, 32, mask);
-    if (
-      !bitmap ||
-      !(oldBitmap = win.SelectObject(dc, bitmap)) ||
-      !win.SetBkMode(dc, 1) ||
-      win.SetTextColor(dc, 0xffffff) === 0xffffffff
-    )
-      throw Error("Could not prepare the status text.");
-    const write = (text, x, right) =>
-      win.DrawTextW(
-        dc,
-        text,
-        text.length,
-        new Int32Array([x, 0, right, height]),
-        0x825,
-      );
-    if (!write(label, px(40), keyX - px(12)) || !write(key, keyX, keyEnd))
-      throw Error("Could not draw the status text.");
-    if (!win.SelectObject(dc, oldBitmap))
-      throw Error("Could not finish drawing.");
-    oldBitmap = undefined;
-    const header = Buffer.alloc(40);
-    header.writeUInt32LE(40);
-    header.writeInt32LE(width, 4);
-    header.writeInt32LE(-height, 8);
-    header.writeUInt16LE(1, 12);
-    header.writeUInt16LE(32, 14);
-    if (win.GetDIBits(dc, bitmap, 0, height, mask, header, 0) !== height)
-      throw Error("Could not read the text mask.");
-    return { width, height, keyX, keyEnd, mask };
-  } finally {
-    if (oldBitmap) win.SelectObject(dc, oldBitmap);
-    if (oldFont) win.SelectObject(dc, oldFont);
-    win.DeleteDC(dc);
-    if (bitmap) win.DeleteObject(bitmap);
-    if (font) win.DeleteObject(font);
-  }
-}
-
-function mix(a, b, amount) {
-  if (amount <= 0) return a;
-  if (amount >= 1) return b;
-  const channel = (shift) =>
-    Math.round(
-      ((a >> shift) & 255) * (1 - amount) + ((b >> shift) & 255) * amount,
-    ) << shift;
-  return channel(16) | channel(8) | channel(0);
-}
-
-function pill(win, value, label, zh, scale) {
-  const { width, height, keyX, keyEnd, mask } = lettering(
-    win,
-    label,
-    zh,
-    scale,
-  );
-  const pixels = new Uint32Array(width * height);
-  const peaks = [6, 14, 20, 12, 6];
-  const accent = [
-    "sharing",
-    "seeing",
-    "sharingDuplex",
-    "realtime",
-    "unified",
-    "unifiedChoosing",
-    "unifiedSharing",
-    "controlling",
-  ].includes(value)
-    ? 0xffc881
-    : 0x66d7ff;
-  const radius = height / 2;
-  for (let row = 0; row < height; row++) {
-    const y = Math.abs(row + 0.5 - radius);
-    const surface = mix(0x22365f, 0x101c3a, row / height);
-    for (let col = 0; col < width; col++) {
-      const x = col + 0.5;
-      const i = row * width + col;
-      const edge =
-        radius - Math.hypot(Math.max(radius - x, x - width + radius, 0), y);
-      if (edge <= -0.5) continue;
-      const alpha = Math.min(1, edge + 0.5);
-      let color = mix(surface, 0x536687, 1.5 - edge);
-      if (x < keyX) {
-        const bar = Math.round((x / scale - 13) / 4);
-        if (bar >= 0 && bar < peaks.length) {
-          const d = Math.hypot(
-            x - (13 + bar * 4) * scale,
-            Math.max(0, y - ((peaks[bar] - 2.6) * scale) / 2),
-          );
-          color = mix(color, accent, 1.3 * scale - d + 0.5);
-        }
-      } else if (x < keyEnd) {
-        const d = Math.hypot(
-          Math.max(0, 7 * scale - Math.min(x - keyX, keyEnd - x)),
-          Math.max(0, y - 5 * scale),
-        );
-        color = mix(color, 0x34496e, 7 * scale - d + 0.5);
-      } else {
-        const dx = Math.abs(width - x - 20 * scale);
-        color = mix(color, 0xffffff, 12 * scale - Math.hypot(dx, y) + 0.5);
-        const d = Math.hypot(
-          Math.max(0, dx - 2.5 * scale),
-          Math.max(0, y - 2.5 * scale),
-        );
-        color = mix(color, 0x122448, 2 * scale - d + 0.5);
-      }
-      color = mix(color, x < keyX ? 0xffffff : 0xd9e7ff, mask[4 * i] / 255);
-      pixels[i] = (Math.round(alpha * 255) << 24) | mix(0, color, alpha);
-    }
-  }
-  return { width, height, pixels };
-}
-
 function show(win, hwnd, value, caption) {
   if (value === "idle") {
     win.ShowWindow(hwnd, 0);
@@ -256,7 +105,7 @@ function show(win, hwnd, value, caption) {
   const image = withCaption(
     win,
     scale,
-    pill(win, value, label, zh, scale),
+    statusImage(win, scale, label, zh, /shar|seeing|realtime/i.test(value)),
     caption,
   );
   const { width, height } = image;

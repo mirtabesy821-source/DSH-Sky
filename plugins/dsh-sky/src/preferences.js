@@ -1,9 +1,31 @@
 const defaults = {
+  mode: "unified",
   readOut: false,
   duplex: false,
   background: true,
   motion: true,
 };
+const modes = {
+  unified: [
+    "连续语音操控",
+    "首次授权后，主动唤起即开麦。可随时插话、追加指令或更换目标。",
+  ],
+  text: ["文字问答", "输入问题后提交，在浮窗查看回复。"],
+  mic: ["单次语音输入", "点「语音输入」说一句话。默认先检查转写，再提交问题。"],
+  live: ["连续问答", "点「连续问答」后逐句提问。"],
+  view: ["边看边聊", "在浮窗发起共享，确认目标窗口后逐句提问。"],
+  realtime: [
+    "实时音视频",
+    "确认共享和收音后可随时插话。此模式只看画面，不操作电脑。",
+  ],
+  control: [
+    "单次电脑操作",
+    "输入任务后点「操作」。留空点击会开麦转写一次，再次说话会停止任务。",
+  ],
+};
+function validMode(mode) {
+  return typeof mode === "string" && Object.hasOwn(modes, mode);
+}
 const prefix = "dsh-plugin-dsh-sky.preferences.";
 // Upgrade only the four persistent display and audio preferences from v0.5.
 const legacyPrefix = "dsh-plugin-opensky.preferences.";
@@ -20,14 +42,22 @@ function sameTarget(a, b) {
   );
 }
 
-function installPreferences(ctx, React, css, active) {
+function installPreferences(ctx, React, css, active, revoke) {
   const h = React.createElement;
   const listeners = new Set();
-  const initial = { ...defaults, direct: false, quick: null };
+  const initial = { ...defaults, direct: false, consent: "off" };
   let notice = "";
   for (const key of Object.keys(defaults)) {
     try {
       const saved = globalThis.localStorage.getItem(prefix + key);
+      if (key === "mode") {
+        if (validMode(saved)) initial.mode = saved;
+        else if (saved !== null) {
+          initial.mode = "text";
+          notice = "默认入口无效，请重新选择。当前使用文字问答。";
+        }
+        continue;
+      }
       const value =
         saved ?? globalThis.localStorage.getItem(legacyPrefix + key);
       if (value === "true" || value === "false") {
@@ -39,9 +69,16 @@ function installPreferences(ctx, React, css, active) {
             notice = temporary;
           }
         }
-      } else if (value !== null) notice = "部分偏好值无效，已使用默认设置。";
+      } else if (value !== null) {
+        initial[key] = false;
+        if (key === "background") initial.mode = "text";
+        notice = "部分偏好值无效，已关闭对应选项。请重新设置。";
+      }
     } catch {
-      notice = temporary;
+      // The host may remember a grant even if the renderer cannot read a later opt-out.
+      initial.mode = "text";
+      initial.background = false;
+      notice = "无法读取本机偏好。已切换到文字问答并关闭跨应用收音。";
       break;
     }
   }
@@ -69,13 +106,17 @@ function installPreferences(ctx, React, css, active) {
     for (const listener of listeners) listener();
   }
   function save(key, value) {
-    if (!Object.hasOwn(defaults, key)) throw Error("未知的本机偏好。");
+    if (
+      !Object.hasOwn(defaults, key) ||
+      (key === "mode" ? !validMode(value) : typeof value !== "boolean")
+    )
+      throw Error("无效的本机偏好。");
     if (key === "duplex" && !state.readOut) return;
     const changes = { [key]: value };
     if (key === "readOut" && !value && state.duplex) changes.duplex = false;
     try {
-      for (const [flag, enabled] of Object.entries(changes))
-        globalThis.localStorage.setItem(prefix + flag, String(enabled));
+      for (const [name, next] of Object.entries(changes))
+        globalThis.localStorage.setItem(prefix + name, String(next));
     } catch {
       notice = temporary;
     }
@@ -87,10 +128,16 @@ function installPreferences(ctx, React, css, active) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    // The desktop host alone grants access. Never restore this status from localStorage.
+    setConsent(consent) {
+      if (!["off", "cloud", "local"].includes(consent))
+        throw Error("无效的语音授权状态。");
+      if (consent !== state.consent) publish({ ...state, consent });
+    },
     resetQuick() {
       bound = null;
-      if (!state.direct && !state.quick) return;
-      const next = { ...state, direct: false, quick: null };
+      if (!state.direct) return;
+      const next = { ...state, direct: false };
       delete next.directId;
       publish(next);
     },
@@ -101,8 +148,23 @@ function installPreferences(ctx, React, css, active) {
       store.getSnapshot,
     );
     const [warning, warn] = React.useState("");
+    const [revoking, setRevoking] = React.useState(false);
     const shown = target();
     const matches = sameTarget(shown, bound);
+    const blocked = prefs.mode === "unified" && !prefs.background;
+    async function forget() {
+      if (revoking || state.consent === "off") return;
+      setRevoking(true);
+      warn("");
+      try {
+        await revoke();
+        store.setConsent("off");
+      } catch {
+        warn("未能确认撤销语音授权。请检查后台服务后重试。");
+      } finally {
+        setRevoking(false);
+      }
+    }
     function navigate(voice) {
       const navigation = ctx.get("pluginNavigation");
       if (typeof navigation?.[voice ? "openBundle" : "openItem"] !== "function")
@@ -141,20 +203,16 @@ function installPreferences(ctx, React, css, active) {
           }),
         ),
       );
-    function temporaryChoice(key, enabled) {
+    function directChoice(enabled) {
       const now = target();
       if (enabled && !sameTarget(shown, now)) {
         store.resetQuick();
         return warn("语音设置已改变，请重新打开 DSH-Sky 后再启用。");
       }
-      if (bound && !sameTarget(bound, now)) store.resetQuick();
-      const next = { ...state };
-      if (key === "direct") {
-        next.direct = enabled;
-        if (enabled) next.directId = now.runtimeId;
-        else delete next.directId;
-      } else next.quick = enabled ? now : null;
-      bound = next.direct || next.quick ? now : null;
+      const next = { ...state, direct: enabled };
+      if (enabled) next.directId = now.runtimeId;
+      else delete next.directId;
+      bound = enabled ? now : null;
       warn("");
       publish(next);
     }
@@ -178,9 +236,11 @@ function installPreferences(ctx, React, css, active) {
           onChange: (e) =>
             Object.hasOwn(defaults, key)
               ? save(key, e.target.checked)
-              : temporaryChoice(key, e.target.checked),
+              : directChoice(e.target.checked),
         }),
       );
+    const authorized = prefs.consent !== "off";
+    const service = prefs.consent === "cloud" ? "云端转写" : "本地转写";
     return h(
       "div",
       { className: "dsh-sky-preferences" },
@@ -189,142 +249,152 @@ function installPreferences(ctx, React, css, active) {
         "div",
         { className: "dsh-sky-pref-links" },
         h("h2", null, "DSH-Sky"),
-        h(
-          "span",
-          { "data-cloud": shown?.cloud },
-          !shown ? "尚未确认转写服务" : shown.cloud ? "云端转写" : "本地转写",
-        ),
         button("语音输入", true),
         button("电脑操作", false),
-      ),
-      h(
-        "p",
-        null,
-        shown?.cloud === false
-          ? "录音在本机转写，问题交给 Harness 默认模型。"
-          : "选择云端转写时，录音会上传到所选服务，可能产生费用。",
       ),
       notice && h("p", { role: "alert" }, notice),
       warning && h("p", { role: "alert" }, warning),
       h(
         "section",
-        null,
-        h("h3", null, "语音操控", h("span", null, "Ctrl + Alt + J 停止")),
+        { "aria-label": "唤起与授权" },
         h(
-          "p",
-          null,
-          "开启「跨应用继续听」，保持浮窗输入框为空，点「语音操控」并确认。持续收音最多 10 分钟或 120 个语段。说「暂停」「继续」「然后向下滚动」或直接说新目标。需要看画面时说「共享窗口」。",
-        ),
-        h(
-          "p",
-          null,
-          "插话会暂停后续操作并打断朗读。每次授权只在本会话、同一窗口内复用普通导航权限。敏感操作与坐标点击仍需单独确认。云端转写会上传录音，模型和转写可能计费。",
-        ),
-      ),
-      h(
-        "section",
-        null,
-        h("h3", null, "电脑操作", h("span", null, "Ctrl + Alt + J 停止")),
-        h(
-          "p",
-          null,
-          "在浮窗输入任务，点「电脑操作」。留空点击会开麦，按当前设置转写一次。之后只在本机检测人声，再说话就会停止任务。",
-        ),
-        h(
-          "p",
-          null,
-          "自动定位已打开的窗口。找不到唯一目标时，请在 4 秒内切到目标窗口。核对应用、标题与任务后再授权。明确的简单操作由本机处理，复杂操作用默认模型提供的快速推理选项。",
+          "label",
+          { className: "dsh-sky-pref-row" },
+          h(
+            "span",
+            null,
+            h("strong", null, "默认入口"),
+            h("small", null, "Ctrl + Alt + J 唤起或停止"),
+          ),
+          h(
+            "select",
+            {
+              name: "mode",
+              "aria-label": "默认入口",
+              value: prefs.mode,
+              onChange: (e) => save("mode", e.target.value),
+            },
+            Object.entries(modes).map(([id, [label]]) =>
+              h("option", { key: id, value: id }, label),
+            ),
+          ),
         ),
         h(
           "p",
-          null,
-          "模型会收到任务文字、应用名、步骤与控件名。选「仅控件」不发送图片。支持视觉时，选「控件＋画面」会将目标窗口截图一同交给 DeepSeek。画面可能含隐私并被缓存，模型调用可能计费。",
+          {
+            role: blocked ? "alert" : "status",
+            className: "dsh-sky-pref-hint",
+          },
+          blocked
+            ? "连续语音操控需要开启「跨应用继续听」。也可以改用文字问答。"
+            : modes[prefs.mode][1],
         ),
         h(
-          "p",
-          { style: { marginBottom: 12 } },
-          "授权仅限本次任务，敏感操作和按画面定位的单击会逐次确认。请先核对蓝框位置。执行中移动鼠标、使用键盘或切换窗口会停止任务，已发出的操作无法撤销。",
-        ),
-      ),
-      h(
-        "section",
-        null,
-        h("h3", null, "语音对话"),
-        row(
-          "readOut",
-          "朗读回复",
-          "使用本机中文语音朗读连续对话和语音操控的回复。",
-        ),
-        row(
-          "duplex",
-          "双工打断",
-          (prefs.readOut ? "" : "请先开启朗读。") +
-            "朗读时麦克风保持开启，说话即可打断。回声可能触发指令，建议佩戴耳机。",
-          !prefs.readOut,
+          "div",
+          { className: "dsh-sky-pref-row" },
+          h(
+            "span",
+            { role: "status" },
+            h(
+              "strong",
+              null,
+              authorized ? "连续收音已授权 · " + service : "连续收音未授权",
+            ),
+            h(
+              "small",
+              null,
+              authorized
+                ? "撤销会结束当前任务，下次唤起时再询问。"
+                : "首次进入连续语音操控时确认。启动 Harness 不会开麦。",
+            ),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              "aria-label": "撤销语音授权",
+              disabled: !authorized || revoking,
+              onClick: forget,
+            },
+            revoking ? "正在撤销…" : "撤销语音授权",
+          ),
         ),
         row(
           "background",
           "跨应用继续听",
-          "允许在 Harness 主窗口外收音。关闭后请先将主窗口切到前台。",
-        ),
-      ),
-      h(
-        "section",
-        null,
-        h(
-          "h3",
-          null,
-          "仅本次运行",
-          h("span", null, "重启或切换转写服务后重置"),
-        ),
-        !shown &&
-          h(
-            "p",
-            null,
-            "请先按 Ctrl + Alt + J 打开浮窗，确认转写服务后再启用。",
-          ),
-        row(
-          "direct",
-          "说完直接处理",
-          "单次录音且输入框为空时，转写完成后直接在后台处理。",
-          !shown,
-        ),
-        row(
-          "quick",
-          "快捷键开启连续对话",
-          "按 Ctrl + Alt + J 直接开麦，逐句在后台处理。再次按下即可结束。",
-          !shown,
-        ),
-      ),
-      h(
-        "section",
-        null,
-        h("h3", null, "窗口共享", h("span", null, "2 分钟内最多 8 轮")),
-        h(
-          "p",
-          null,
-          "发起共享后，在 4 秒内切到目标窗口，再在系统提示中确认。只共享这一个窗口。",
-        ),
-        h(
-          "p",
-          null,
-          "「边看边聊」和「实时音视频」只在收到你的语音转写后，才会随问题发送窗口关键帧。画面变化只在本机处理。",
-        ),
-        h(
-          "p",
-          null,
-          "「实时音视频」使用现有 DeepSeek 视觉模型。确认后持续收音，回答时可随时插话。建议戴耳机。",
-        ),
-        row(
-          "motion",
-          "标记画面变化",
-          "即时框出变化区域。关闭后仍会标出模型提示的位置。",
+          "允许切到其他应用时收音。关闭会停止连续语音操控。",
         ),
       ),
       h(
         "p",
         null,
-        "普通问答在后台使用默认模型，不写入聊天。问答中打开应用、共享时单击标注仍需逐次确认。关闭浮窗会清除上下文，图片可能留在本机附件缓存。",
+        "更换转写服务或语言后需重新确认。云端转写会上传录音，转写和模型调用可能计费。",
+      ),
+      h(
+        "section",
+        { "aria-label": "语音与画面" },
+        row(
+          "readOut",
+          "朗读回复",
+          "用本机中文语音朗读回答。连续语音操控时可直接插话。",
+        ),
+        row(
+          "duplex",
+          "双工打断",
+          (prefs.readOut ? "" : "请先开启朗读。") +
+            "连续问答和边看边聊时，朗读中也能开口打断。建议戴耳机。",
+          !prefs.readOut,
+        ),
+        row(
+          "direct",
+          "单次语音输入后直接处理",
+          shown
+            ? (shown.cloud ? "云端转写" : "本地转写") +
+                "后跳过检查。重启或切换服务时重置。"
+            : "先唤起浮窗确认转写服务。仅本次运行有效。",
+          !shown,
+        ),
+        row(
+          "motion",
+          "标记画面变化",
+          "共享时框出变化区域。关闭后仍会标出模型提示的位置。",
+        ),
+      ),
+      h(
+        "details",
+        null,
+        h("summary", null, "语音指令和操作权限"),
+        h(
+          "p",
+          null,
+          "连续收音最多 10 分钟或 120 个语段，也可能录入旁人的声音。说「暂停」会保留收音，说「停止」结束会话。插话可打断朗读并暂停后续操作。",
+        ),
+        h(
+          "p",
+          null,
+          "说「共享窗口」后，在 4 秒内切到目标窗口并确认。每次最多共享 2 分钟或提问 8 轮，只有提问时才向模型发送画面。说「结束共享」即可停止共享。",
+        ),
+        h("h3", null, "电脑操作"),
+        h(
+          "p",
+          null,
+          "自动定位已打开的窗口。若目标不明确，请在 4 秒内切到目标窗口。授权前核对应用、标题和任务。",
+        ),
+        h(
+          "p",
+          null,
+          "模型可收到任务文字、应用名、步骤和控件名。「仅控件」不发送图片。「控件＋画面」可将窗口截图发给 DeepSeek，画面可能含隐私并被缓存。",
+        ),
+        h(
+          "p",
+          null,
+          "仅在本次语音会话的同一窗口复用已授权的普通导航权限。敏感操作和坐标点击逐次确认。请先核对标注位置。",
+        ),
+        h(
+          "p",
+          null,
+          "执行中移动鼠标、使用键盘或切换窗口会停止任务，已发出的操作无法撤销。普通问答不写入聊天，关闭浮窗会清除上下文。",
+        ),
       ),
     );
   }

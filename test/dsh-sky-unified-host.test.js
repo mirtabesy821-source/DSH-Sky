@@ -1,6 +1,11 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const { randomUUID } = require("node:crypto");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { createVoiceConsent } = require("../plugins/dsh-sky/voice-consent.mjs");
 const { createWake } = require("../plugins/dsh-sky/wake.mjs");
 const { runUnified } = require("../plugins/dsh-sky/src/unified");
 
@@ -14,7 +19,23 @@ const frame = (turn) => ({
   frames: [{ data: "synthetic" }],
 });
 
-async function fixture(t, { voice = "local", run, ask } = {}) {
+function profile(t) {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-sky-host-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { get: (key) => (key === "profileContext" ? { dir } : null) };
+}
+
+async function fixture(
+  t,
+  {
+    voice = "local",
+    mode = "unified",
+    run,
+    ask,
+    idle = false,
+    scope = profile(t),
+  } = {},
+) {
   const worker = new EventEmitter();
   const sent = [],
     controls = [],
@@ -47,6 +68,8 @@ async function fixture(t, { voice = "local", run, ask } = {}) {
       controls.push(options);
       return run ? run(options) : "动作已完成。";
     },
+    undefined,
+    createVoiceConsent(scope),
   );
   t.after(() => host.dispose());
   let id, job;
@@ -56,9 +79,15 @@ async function fixture(t, { voice = "local", run, ask } = {}) {
       headers: {
         "x-dsh-sky-since": options.since ?? "previous",
         "x-dsh-sky-method": method,
-        "x-dsh-sky-id": id,
+        "x-dsh-sky-id": options.id ?? id,
         "x-dsh-sky-job": options.job ?? job,
-        "x-dsh-sky-voice": voice,
+        "x-dsh-sky-voice": options.voice ?? voice,
+        "x-dsh-sky-mode": options.mode ?? mode,
+        "x-dsh-sky-language": options.language ?? "auto",
+        "x-dsh-sky-provider":
+          options.provider ??
+          (voice === "cloud" ? "deepseek-asr" : "sensevoice-local"),
+        "x-dsh-sky-intent": options.intent,
         "x-dsh-sky-state": options.state,
       },
       async *[Symbol.asyncIterator]() {
@@ -66,42 +95,62 @@ async function fixture(t, { voice = "local", run, ask } = {}) {
         if (data) yield Buffer.from(JSON.stringify(data));
       },
     };
-    let status, body;
-    await host.route.handler(
-      req,
-      {
-        writeHead(code) {
-          status = code;
-        },
-        end(json) {
-          body = JSON.parse(json);
-        },
+    let status;
+    const result = Promise.withResolvers();
+    const res = Object.assign(new EventEmitter(), {
+      writeHead(code) {
+        status = code;
       },
-      {
-        principal: { kind: options.principal ?? "owner" },
-        signal: options.signal ?? new AbortController().signal,
+      end(json) {
+        result.resolve({ status, ...JSON.parse(json) });
       },
-    );
-    return { status, ...body };
+    });
+    await host.route.handler(req, res, {
+      principal: { kind: options.principal ?? "owner" },
+      signal: options.signal ?? new AbortController().signal,
+    });
+    return result.promise;
   }
   const action = (action, approvalId) =>
     emit("action", { action, id, approvalId });
   const approval = () =>
-    sent.findLast((m) => m.type === "palette" && m.value === "confirm");
+    sent.findLast(
+      (m) => m.type === "palette" && m.id === id && m.value === "confirm",
+    );
   const shown = (value) => emit("shown", { value });
   async function status(state) {
     const response = request("status", null, { state });
     shown(state);
     return response;
   }
+  async function open({ toolbar = false, intent } = {}) {
+    job = undefined;
+    if (toolbar) {
+      assert.equal((await request("open", null, { intent })).status, 200);
+    } else emit("wake");
+    const event = await request("poll");
+    assert.equal(event.action, "open");
+    assert.equal(event.hotkey, !toolbar);
+    assert.equal(event.intent, intent);
+    assert.match(event.id, uuid);
+    id = event.id;
+    return id;
+  }
+  async function ready(options) {
+    assert.equal((await request("ready", null, options)).status, 200);
+  }
   async function start() {
-    action("unified");
     const grant = approval();
+    assert.equal(grant.onboarding, true);
     assert.match(grant.approvalId, uuid);
     action("approve", grant.approvalId);
     await tick();
+    return session();
+  }
+  async function session() {
     const event = await request("poll");
     assert.equal(event.action, "unified");
+    assert.equal(event.id, id);
     job = event.job;
     assert.match(job, uuid);
     return job;
@@ -118,9 +167,10 @@ async function fixture(t, { voice = "local", run, ask } = {}) {
     return key;
   }
   emit("ready");
-  emit("wake");
-  id = (await request("poll")).id;
-  assert.equal((await request("ready")).status, 200);
+  if (!idle) {
+    await open();
+    await ready();
+  }
   return {
     host,
     sent,
@@ -132,6 +182,9 @@ async function fixture(t, { voice = "local", run, ask } = {}) {
     approval,
     status,
     shown,
+    open,
+    ready,
+    session,
     start,
     begin,
     edge,
@@ -211,7 +264,6 @@ test("a single listening loop can ask, share twice, mark and return to navigatio
 
 test("only a native consent for the current prompt and a visible listening bar enable voice turns", async (t) => {
   const h = await fixture(t, { voice: "cloud" });
-  h.action("unified");
   const prompt = h.approval();
   assert.match(prompt.approvalId, uuid);
   assert.match(prompt.text, /云端/);
@@ -227,6 +279,9 @@ test("only a native consent for the current prompt and a visible listening bar e
   h.action("decline", prompt.approvalId);
   await tick();
   assert.equal((await h.request("poll")).job, undefined);
+  assert.equal((await h.request("poll")).consent, "off");
+  await h.open();
+  await h.ready();
   const job = await h.start();
   assert.notEqual(h.approval().approvalId, prompt.approvalId);
   assert.equal((await h.request("poll", null, { since: "" })).action, "none");
@@ -265,12 +320,217 @@ test("only a native consent for the current prompt and a visible listening bar e
   assert.equal(h.questions.length, 0);
 });
 
+test("only a fresh wake uses remembered consent, including after Harness restarts", async (t) => {
+  const scope = profile(t);
+  const first = await fixture(t, { scope, idle: true, voice: "cloud" });
+  const intent = randomUUID();
+  await first.open({ toolbar: true, intent });
+  await first.ready({ intent });
+  assert.equal(first.approval().voice, "cloud");
+  assert.equal((await first.request("poll")).consent, "off");
+  assert.equal((await first.request("ready", null, { intent })).status, 409);
+  const old = await first.begin();
+  first.host.dispose();
+
+  const h = await fixture(t, { scope, idle: true, voice: "cloud" });
+  const startup = await h.request("poll", null, { since: "" });
+  assert.equal(startup.action, "none");
+  assert.equal(startup.consent, "cloud");
+  assert.equal(h.sent.length, 0);
+  assert.equal((await h.request("ready", null, { intent })).status, 409);
+  await h.open();
+  await h.ready();
+  assert.equal(h.approval(), undefined);
+  const job = await h.session();
+  assert.notEqual(job, old);
+  assert.equal((await h.request("ready")).status, 409);
+  assert.equal((await h.request("poll", null, { since: "" })).action, "none");
+  assert.equal((await h.edge(1)).status, 409);
+  assert.equal((await h.status("unified")).status, 200);
+  assert.equal((await h.edge(1)).status, 200);
+  assert.equal((await h.request("stop")).status, 200);
+  assert.equal((await h.request("poll")).consent, "cloud");
+});
+
+test("toolbar wake requires a matching gesture, even with a saved grant", async (t) => {
+  const h = await fixture(t);
+  await h.begin();
+  h.action("close");
+  for (const intent of ["forged", "-".repeat(36), "0".repeat(36)]) {
+    assert.equal((await h.request("open", null, { intent })).status, 400);
+  }
+  for (const [sent, returned] of [
+    [undefined, undefined],
+    [randomUUID(), undefined],
+    [randomUUID(), randomUUID()],
+  ]) {
+    await h.open({ toolbar: true, intent: sent });
+    await h.ready({ intent: returned });
+    assert.equal(h.sent.at(-1).value, "error");
+    assert.equal(h.approval(), undefined);
+    assert.equal((await h.request("poll")).job, undefined);
+    assert.equal(
+      (await h.request("ready", null, { intent: sent })).status,
+      409,
+    );
+    h.action("close");
+  }
+  const intent = randomUUID();
+  await h.open({ toolbar: true, intent });
+  await h.ready({ intent });
+  assert.equal(h.approval(), undefined);
+  await h.session();
+});
+
+test("revoking stops the session, refreshes pending polls and retires the native prompt", async (t) => {
+  const scope = profile(t);
+  const h = await fixture(t, { scope });
+  const oldPrompt = h.approval();
+  const job = await h.begin();
+  assert.equal(
+    (await h.request("revoke", null, { principal: "guest" })).status,
+    403,
+  );
+  const { cursor, consent } = await h.request("poll");
+  assert.equal(consent, "local");
+  const waiting = h.request("poll", null, { since: cursor });
+  assert.equal((await h.request("revoke")).status, 200);
+  const update = await waiting;
+  assert.equal(update.action, "stop");
+  assert.equal(update.consent, "off");
+  assert.equal(h.host.describe(job), null);
+  assert.equal(h.visible.at(-1), "idle");
+  assert.equal((await h.edge(1)).status, 409);
+  assert.equal(createVoiceConsent(scope).status(), "off");
+  await h.open();
+  await h.ready();
+  const next = h.approval();
+  assert.notEqual(next.approvalId, oldPrompt.approvalId);
+  h.action("approve", oldPrompt.approvalId);
+  await tick();
+  assert.equal((await h.request("poll")).job, undefined);
+  assert.equal((await h.request("revoke")).status, 200);
+  h.action("approve", next.approvalId);
+  await tick();
+  assert.equal(createVoiceConsent(scope).status(), "off");
+});
+
+test("changing language or transcription location invalidates the old grant before asking again", async (t) => {
+  for (const options of [
+    { language: "zh" },
+    { voice: "cloud", provider: "deepseek-asr" },
+  ]) {
+    const scope = profile(t);
+    const h = await fixture(t, { scope });
+    await h.start();
+    h.action("close");
+    await h.open();
+    await h.ready(options);
+    const prompt = h.approval();
+    assert.equal(prompt.onboarding, true);
+    assert.equal(prompt.voice, options.voice ?? "local");
+    assert.match(prompt.text, options.voice ? /云端/ : /本机/);
+    assert.equal(createVoiceConsent(scope).status(), "off");
+    h.action("decline", prompt.approvalId);
+    await tick();
+    await h.open();
+    await h.ready();
+    assert.equal(h.approval().onboarding, true);
+    assert.equal((await h.request("poll")).job, undefined);
+  }
+});
+
+test("blocking background listening and selecting other modes never auto-start with a grant", async (t) => {
+  const h = await fixture(t);
+  await h.start();
+  h.action("close");
+  for (const mode of [
+    "blocked",
+    "text",
+    "mic",
+    "control",
+    "live",
+    "view",
+    "realtime",
+  ]) {
+    await h.open();
+    await h.ready({ mode });
+    const palette = h.sent.at(-1);
+    if (mode === "blocked") {
+      assert.equal(palette.value, "error");
+      assert.match(palette.text, /跨应用继续听/);
+    } else {
+      assert.equal(palette.value, "ready");
+      assert.equal(palette.mode, mode);
+    }
+    h.action("unified");
+    assert.equal(h.approval(), undefined);
+    const event = await h.request("poll");
+    assert.equal(event.job, undefined);
+    assert.equal(event.consent, "local");
+    h.action("close");
+  }
+  const { cursor } = await h.request("poll");
+  const waiting = h.request("poll", null, { since: cursor });
+  assert.equal((await h.request("revoke")).status, 200);
+  assert.equal((await waiting).consent, "off");
+});
+
+test("rejected, stale or delayed handshakes cannot start a session", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const h = await fixture(t, { idle: true });
+  const id = await h.open();
+  assert.equal((await h.request("ready", null, { mode: "bad" })).status, 400);
+  assert.equal((await h.request("ready", null, { voice: "bad" })).status, 400);
+  assert.equal(
+    (await h.request("ready", null, { principal: "guest" })).status,
+    403,
+  );
+  h.action("close");
+  await h.open();
+  assert.equal((await h.request("ready", null, { id })).status, 409);
+  await h.ready({ provider: "deepseek-asr", voice: "local" });
+  assert.equal(h.sent.at(-1).value, "error");
+  assert.equal(h.approval(), undefined);
+  h.action("close");
+  await h.open();
+  await h.ready();
+  await h.start();
+  h.action("close");
+  await h.open();
+  t.mock.timers.tick(8001);
+  assert.equal((await h.request("ready")).status, 409);
+  assert.equal(h.sent.at(-1).value, "error");
+  assert.equal((await h.request("poll")).job, undefined);
+  h.action("close");
+  await h.open();
+  // The machine may have slept before the handshake timer could run.
+  t.mock.timers.setTime(Date.now() + 8001);
+  await h.ready();
+  assert.equal(h.sent.at(-1).value, "error");
+  assert.equal((await h.request("poll")).job, undefined);
+});
+
+test("a visual approval can never stand in for first-use voice consent", async (t) => {
+  const h = await fixture(t);
+  const prompt = h.approval();
+  assert.equal(prompt.offerVisual, undefined);
+  assert.equal(prompt.appGrant, undefined);
+  h.action("approveVisual", prompt.approvalId);
+  await tick();
+  const event = await h.request("poll");
+  assert.equal(event.job, undefined);
+  assert.equal(event.consent, "off");
+});
+
 test("voice control cannot start without a provider or from an ordinary voice job", async (t) => {
   const muted = await fixture(t, { voice: "off" });
   muted.action("unified");
   assert.equal(muted.approval(), undefined);
   assert.equal((await muted.request("poll")).job, undefined);
-  const h = await fixture(t);
+  const h = await fixture(t, { mode: "live" });
+  h.action("unified");
+  assert.equal(h.approval(), undefined);
   h.action("live");
   const { job } = await h.request("poll");
   assert.ok(job);
@@ -321,6 +581,7 @@ test("a new voice edge holds the old dispatch until a replacement cancels it", a
   await tick();
   assert.equal(h.controls.length, 1);
   assert.equal((await h.edge(2)).status, 200);
+  assert.equal(h.sent.at(-1).text, "已暂停后续操作");
   gate.resolve();
   await tick();
   assert.deepEqual(dispatched, []);
@@ -523,7 +784,12 @@ test("stopping retires the job and a new session gets new grants", async (t) => 
   assert.ok((await h.edge(3)).status >= 400);
   assert.equal((await h.request("finish", { kind: "reply" })).status, 200);
   assert.equal(h.host.describe(job), null);
-  const next = await h.begin();
+  assert.equal(h.sent.at(-1).value, "close");
+  await h.open();
+  await h.ready();
+  assert.equal(h.approval(), undefined);
+  const next = await h.session();
+  assert.equal((await h.status("unified")).status, 200);
   assert.notEqual(next, job);
   assert.equal(
     (await h.request("voiceEdge", { turn: 1 }, { job })).status,

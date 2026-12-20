@@ -205,7 +205,11 @@ test("a fixed non-activating status bar can stop a task and hides on idle", (t) 
       bar.pixels[Math.floor(bar.height / 2) * bar.width + 2] >>> 24,
       255,
     );
-    assert.ok(bar.drawn.at(-1).includes("Ctrl+Alt+J"));
+    assert.ok(!bar.drawn.at(-1).includes("Ctrl+Alt+J"));
+    assert.ok(bar.text.includes(bar.drawn.at(-1)));
+    const center = Math.floor(bar.height / 2) * bar.width;
+    assert.equal(bar.pixels[center + bar.width - 21] & 0xffffff, 0x151a26);
+    assert.equal(bar.pixels[center + bar.width - 30] & 0xffffff, 0xf6f8ff);
     assert.match(bar.text, /DSH-Sky.*Ctrl\+Alt\+J/);
     labels.add(bar.text);
     assert.deepEqual(events.at(-1), { type: "shown", value });
@@ -341,7 +345,7 @@ test("realtime captions preserve the window and microphone warning, click stop a
   assert.ok(bar.visible);
   assert.ok(bar.flags & 0x10);
   assert.ok(bar.style & 0x08000000);
-  const warning = bar.drawn.at(-2);
+  const warning = bar.drawn.at(-1);
   assert.match(warning, /窗口共享.*正在听|Sharing.*Mic/);
   assert.match(bar.text, /Ctrl\+Alt\+J/);
   const small = bar.height;
@@ -349,7 +353,7 @@ test("realtime captions preserve the window and microphone warning, click stop a
   palette("caption", "联机字幕".repeat(80) + "结尾");
   assert.ok(bar.height > small);
   assert.ok(bar.drawn.includes(warning));
-  assert.ok(bar.drawn.includes("Ctrl+Alt+J"));
+  assert.ok(!bar.drawn.includes("Ctrl+Alt+J"));
   assert.ok(bar.drawn.at(-1).endsWith("结尾"));
   assert.ok(Math.abs(bar.x + bar.width / 2 - 600) <= 0.5);
   deliver([0x201, 0, 7]);
@@ -370,7 +374,7 @@ test("continuous voice keeps its microphone and stop indicator while a stale pro
     post({ type: "palette", id, value, text, approvalId, voice: "cloud" });
   palette("open");
   for (const [value, warning] of [
-    ["unified", /语音操控.*正在听|Voice control.*Mic/],
+    ["unified", /正在听|Listening/],
     ["unifiedChoosing", /请选择窗口.*收音中|Choose window.*Mic/],
     ["unifiedSharing", /窗口共享.*正在听|Sharing.*Mic/],
   ]) {

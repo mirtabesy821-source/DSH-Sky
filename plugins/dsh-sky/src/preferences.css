@@ -26,37 +26,30 @@
 .dsh-sky-preferences h2 {
   font-size: 18px;
   line-height: 28px;
+  margin-right: auto;
 }
 .dsh-sky-pref-links,
-.dsh-sky-preferences h3,
 .dsh-sky-pref-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.dsh-sky-pref-links,
-.dsh-sky-preferences h3 {
+.dsh-sky-pref-links {
   flex-wrap: wrap;
 }
-.dsh-sky-pref-links span {
-  margin-right: auto;
-  font-size: 12px;
-  color: var(--pref-muted);
-}
-.dsh-sky-pref-links span[data-cloud="false"] {
-  color: var(--pref-accent);
-}
-.dsh-sky-pref-links span[data-cloud="true"],
 .dsh-sky-preferences p[role="alert"] {
   color: var(--pref-warning);
 }
-.dsh-sky-pref-links button {
+.dsh-sky-preferences button,
+.dsh-sky-preferences select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 30px;
-  padding: 4px 9px;
+  min-height: 32px;
+  padding: 5px 10px;
+  flex-shrink: 0;
+  max-width: 100%;
   border: 1px solid var(--pref-line);
   border-radius: var(--dsw-radius-md, 8px);
   background: transparent;
@@ -65,27 +58,41 @@
   font-family: inherit;
   font-size: 13px;
 }
-.dsh-sky-pref-links button:hover {
-  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));
+.dsh-sky-preferences select {
+  appearance: auto;
+  background: var(--pref-fill);
+  padding-right: 6px;
 }
-.dsh-sky-preferences :is(p, small, h3 span) {
+.dsh-sky-preferences option {
+  color: var(--pref-ink);
+  background: var(--pref-fill);
+}
+.dsh-sky-preferences :is(button, select):enabled:hover {
+  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));
+  border-color: var(--pref-muted);
+}
+.dsh-sky-preferences :is(p, small) {
   color: var(--pref-muted);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
-  line-height: 18px;
+  line-height: 19px;
 }
 .dsh-sky-preferences p {
   margin: 8px 0 0;
 }
+.dsh-sky-preferences p.dsh-sky-pref-hint {
+  margin: -4px 0 0;
+  padding-bottom: 12px;
+}
 .dsh-sky-preferences section {
-  margin: 18px 0 0;
-  padding: 12px 16px 0;
+  margin: 16px 0 0;
+  padding: 0 16px;
   border: 1px solid var(--pref-line);
   border-radius: var(--dsw-radius-xl, 14px);
   background: var(--pref-fill);
 }
 .dsh-sky-preferences h3 {
-  justify-content: space-between;
+  margin-top: 16px;
   font-size: 14px;
   line-height: 22px;
 }
@@ -93,9 +100,12 @@
   justify-content: space-between;
   padding: 12px 0;
   gap: 20px;
+}
+.dsh-sky-preferences label,
+.dsh-sky-preferences summary {
   cursor: pointer;
 }
-.dsh-sky-pref-row + .dsh-sky-pref-row {
+.dsh-sky-pref-row:not(:first-child) {
   border-top: 1px solid var(--pref-line);
 }
 .dsh-sky-pref-row strong {
@@ -105,6 +115,17 @@
 .dsh-sky-pref-row small {
   display: block;
   margin-top: 3px;
+}
+.dsh-sky-preferences details {
+  margin: 10px 0;
+}
+.dsh-sky-preferences summary {
+  display: list-item;
+  padding: 8px 0;
+  font-weight: 500;
+}
+.dsh-sky-preferences summary::marker {
+  color: var(--pref-muted);
 }
 .dsh-sky-pref-row input {
   appearance: none;
@@ -134,25 +155,36 @@
   transform: translateX(14px);
 }
 .dsh-sky-pref-row:has(input:disabled),
-.dsh-sky-pref-row input:disabled {
+.dsh-sky-preferences :is(button, input):disabled {
   cursor: not-allowed;
+}
+.dsh-sky-preferences button:disabled {
+  color: var(--pref-muted);
+  border-color: transparent;
 }
 .dsh-sky-pref-row input:disabled {
   opacity: 0.45;
 }
-.dsh-sky-preferences :is(input, button):focus-visible {
+.dsh-sky-preferences :is(input, button, select, summary):focus-visible {
   outline: 2px solid var(--pref-accent);
   outline-offset: 3px;
 }
 @container (width < 390px) {
-  .dsh-sky-pref-links span {
-    width: calc(100% - 102px);
-  }
   .dsh-sky-preferences section {
-    padding: 10px 12px 0;
+    padding: 0 12px;
   }
   .dsh-sky-pref-row {
     gap: 12px;
+  }
+  .dsh-sky-pref-row:has(select, button) {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+}
+@container (width < 300px) {
+  .dsh-sky-preferences h2 {
+    width: 100%;
   }
 }
 @media (prefers-color-scheme: dark) {

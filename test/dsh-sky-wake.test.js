@@ -116,7 +116,7 @@ async function openControl(t, control, voice = "local") {
   f.emit("wake");
   await flush();
   const open = events.at(-1);
-  await channel.post("ready", open, { voice, quick: "0" });
+  await channel.post("ready", open, { voice });
   return {
     f,
     channel,
@@ -316,21 +316,19 @@ test("opening from the OS requests only the palette, no focus or chat interface"
   await flush();
   const open = events.at(-1);
   assert.equal(open.action, "open");
-  assert.equal(open.quick, true);
+  assert.equal(open.hotkey, true);
   assert.deepEqual(
     f.sent.map((e) => e.value),
     ["open"],
   );
-  await channel.post("ready", open, { voice: "cloud", quick: "0" });
+  await channel.post("ready", open, { voice: "cloud" });
   assert.equal(f.sent.at(-1).value, "ready");
   assert.equal(events.length, 1);
   f.emit("wake");
   await flush();
   assert.equal(f.cleared(), 1);
   assert.equal(events.at(-1).action, "stop");
-  await assert.rejects(
-    channel.post("ready", open, { voice: "cloud", quick: "1" }),
-  );
+  await assert.rejects(channel.post("ready", open, { voice: "cloud" }));
 });
 test("typed invocation works without a renderer or any chat, approvals only via current native controls", async (t) => {
   const f = start(t, async ({ confirm, text, onText }) => {
@@ -374,8 +372,8 @@ test("owner-bound media operations require a native job and matching identity", 
   await channel.post("open");
   await flush();
   const open = events[0];
-  assert.equal(open.quick, false);
-  await channel.post("ready", open, { voice: "local", quick: "1" });
+  assert.equal(open.hotkey, false);
+  await channel.post("ready", open, { voice: "local" });
   await assert.rejects(channel.post("ask", open, { data: { text: "no" } }));
   f.emit("action", { action: "live", id: open.id });
   await flush();
@@ -416,7 +414,8 @@ test("connecting after capture began never replays it, session lock always close
   await flush();
   f.emit("wake");
   await flush();
-  await channel.post("ready", events[0], { voice: "cloud", quick: "1" });
+  await channel.post("ready", events[0], { voice: "cloud", mode: "live" });
+  f.emit("action", { action: "live", id: events[0].id });
   await flush();
   assert.equal(events.at(-1).action, "live");
   const next = [];

@@ -26,41 +26,59 @@ function makePlugin(
       captureVoice({ signal, maxSeconds, handsFree: true, onVoice, duplex });
     const controlJobs = new Set();
     let current,
+      gesture,
+      voiceEntry,
       paletteId,
       provider,
       runtimeId,
       lookup,
       closed = false;
-    const preferences = installPreferences(ctx, React, preferencesCSS, () =>
-      provider ? { runtimeId, provider } : null,
-    );
-    const wake = connectWake((event) => {
-      if (closed) return;
-      if (["stop", "suspend", "open"].includes(event.action)) {
-        current?.abort();
-        current = null;
+    const preferences = installPreferences(
+      ctx,
+      React,
+      preferencesCSS,
+      () => (provider ? { runtimeId, provider } : null),
+      async () => {
+        gesture = voiceEntry = paletteId = undefined;
         lookup?.abort();
-        paletteId = undefined;
-        controlJobs.clear();
-        if (event.action === "open") void ready(event);
-        return;
-      }
-      if (current) return;
-      if (event.action === "controlMic" || event.action === "unified") {
-        // Only a fresh job for a palette with a known speech service may start capture.
-        if (
-          !paletteId ||
-          event.id !== paletteId ||
-          typeof event.job !== "string" ||
-          !event.job ||
-          controlJobs.has(event.job)
-        )
+        current?.abort();
+        await wake.post("revoke");
+      },
+    );
+    const wake = connectWake(
+      (event) => {
+        if (closed) return;
+        if (["stop", "suspend", "open"].includes(event.action)) {
+          current?.abort();
+          current = null;
+          lookup?.abort();
+          paletteId = voiceEntry = undefined;
+          controlJobs.clear();
+          if (event.action === "open") void ready(event);
+          if (event.action === "suspend") gesture = undefined;
           return;
-        controlJobs.add(event.job);
-      } else if (!["mic", "live", "chat", "realtime"].includes(event.action))
-        return;
-      void run(event);
-    });
+        }
+        if (current) return;
+        if (event.action === "controlMic" || event.action === "unified") {
+          // Only a fresh job for a palette with a known speech service may start capture.
+          if (
+            !paletteId ||
+            event.id !== paletteId ||
+            (event.action === "unified" && event.id !== voiceEntry) ||
+            typeof event.job !== "string" ||
+            !event.job ||
+            controlJobs.has(event.job)
+          )
+            return;
+          controlJobs.add(event.job);
+          if (event.action === "unified") voiceEntry = undefined;
+        } else if (!["mic", "live", "chat", "realtime"].includes(event.action))
+          return;
+        void run(event);
+      },
+      globalThis,
+      (value) => preferences.setConsent(value),
+    );
     function same(a, b) {
       return (
         a &&
@@ -72,6 +90,12 @@ function makePlugin(
     }
     async function ready(event) {
       const ctl = (lookup = new AbortController());
+      // A proxy /open request alone carries no right to start listening.
+      const intent =
+        gesture && event.intent === gesture.id && Date.now() <= gesture.until
+          ? gesture.id
+          : undefined;
+      gesture = undefined;
       let next;
       try {
         next = await speech.voice(ctl.signal);
@@ -87,16 +111,17 @@ function makePlugin(
       provider = next;
       paletteId = provider && event.id;
       const prefs = preferences.getSnapshot();
+      const mode =
+        prefs.mode === "unified" && !prefs.background ? "blocked" : prefs.mode;
+      if (mode === "unified" && (event.hotkey === true || intent))
+        voiceEntry = paletteId;
       try {
         await wake.post("ready", event, {
           voice: !provider ? "off" : provider.cloud ? "cloud" : "local",
-          quick:
-            provider &&
-            prefs.quick?.runtimeId === runtimeId &&
-            same(prefs.quick, provider) &&
-            (prefs.background || document.hasFocus())
-              ? "1"
-              : "0",
+          provider: provider?.id,
+          language: provider?.language,
+          intent,
+          mode,
           signal: ctl.signal,
         });
       } catch {
@@ -205,6 +230,8 @@ function makePlugin(
         check();
         if (unified && !prefs.background)
           throw Error("请先在 DSH-Sky 设置开启「跨应用继续听」。");
+        if (unified && prefs.mode !== "unified")
+          throw Error("默认入口已更改，请重新唤起 DSH-Sky。");
         if (!prefs.background) globalThis.addEventListener("blur", blur);
         else if (control || unified)
           unsubscribe = preferences.subscribe(() => {
@@ -363,9 +390,15 @@ function makePlugin(
           type: "button",
           "aria-label": "打开 DSH-Sky",
           title: error || "DSH-Sky · Ctrl + Alt + J",
-          onClick: () => {
+          onClick: (event) => {
+            if (!event.isTrusted) return;
             setError("");
-            wake.post("open").catch((e) => setError(e.message));
+            const intent = globalThis.crypto.randomUUID();
+            gesture = { id: intent, until: Date.now() + 8000 };
+            wake.post("open", {}, { intent }).catch((e) => {
+              if (gesture?.id === intent) gesture = undefined;
+              setError(e.message);
+            });
           },
         },
         React.createElement("style", null, css),

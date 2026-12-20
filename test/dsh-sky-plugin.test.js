@@ -97,6 +97,7 @@ async function loadClient(t) {
     json: async () => ({ state: "ready", ...value }),
   });
   const browser = {
+    crypto: globalThis.crypto,
     AbortSignal,
     AbortController,
     setTimeout,
@@ -177,9 +178,9 @@ async function loadClient(t) {
     slots,
     dispose,
     pending: () => poll.signal,
-    async event(action, id = "palette") {
+    async event(action, id = "palette", data = {}) {
       const before = poll;
-      poll.send({ id, action });
+      poll.send({ id, action, ...data });
       await flush();
       assert.notEqual(poll, before);
     },
@@ -205,7 +206,16 @@ test("the desktop listener works without rendering the toolbar, even when voice 
     assert.equal(headers["x-dsh-sky-method"], "ready");
     assert.equal(headers["x-dsh-sky-id"], "palette");
     assert.equal(headers["x-dsh-sky-voice"], voice);
-    assert.equal(headers["x-dsh-sky-quick"], "0");
+    assert.equal(headers["x-dsh-sky-mode"], "unified");
+    assert.equal(
+      headers["x-dsh-sky-provider"],
+      service?.catalog && f.catalog.selection.providerId,
+    );
+    assert.equal(
+      headers["x-dsh-sky-language"],
+      service?.catalog && f.catalog.selection.language,
+    );
+    assert.equal(headers["x-dsh-sky-intent"], undefined);
     assert.equal(body, undefined);
   }
   assert.equal(f.posts.length, 3);
@@ -215,33 +225,34 @@ test("the desktop listener works without rendering the toolbar, even when voice 
   assert.ok(signal.aborted);
 });
 
-test("quick capture survives reopening the palette but never crosses a change of recognizer", async (t) => {
+test("a trusted click supplies a single-use toolbar intent, and changes of service are forwarded", async (t) => {
   const f = await loadClient(t);
-  function findQuick(node) {
-    if (node?.props?.name === "quick") return node.props;
-    for (const child of node?.children ?? []) {
-      const input = findQuick(child);
-      if (input) return input;
-    }
-  }
-  const toggle = () => findQuick(f.slots.get("settings.section")({}));
-  assert.equal(toggle().disabled, true);
-  await f.event("open");
-  assert.equal(toggle().disabled, false);
-  toggle().onChange({ target: { checked: true } });
-  await f.event("open", "again");
-  assert.equal(f.posts.at(-1).headers["x-dsh-sky-quick"], "1");
+  const button = f.slots.get("conversation.input.right")();
+  button.props.onClick({ isTrusted: false });
+  await flush();
+  assert.deepEqual(f.posts, []);
+  button.props.onClick({ isTrusted: true });
+  await flush();
+  const intent = f.posts[0].headers["x-dsh-sky-intent"];
+  assert.match(intent, /^[a-f0-9-]{36}$/);
+  await f.event("open", "requested", { intent });
+  assert.equal(f.posts.at(-1).headers["x-dsh-sky-intent"], intent);
+  await f.event("open", "replay", { intent });
+  assert.equal(f.posts.at(-1).headers["x-dsh-sky-intent"], undefined);
   f.catalog.selection.providerId = "deepseek-asr";
-  await f.event("open", "changed");
-  assert.equal(f.posts.at(-1).headers["x-dsh-sky-voice"], "cloud");
-  assert.equal(f.posts.at(-1).headers["x-dsh-sky-quick"], "0");
-  assert.equal(toggle().checked, false);
-  f.catalog.selection.providerId = "sensevoice-local";
-  await f.event("open", "restored");
-  assert.equal(f.posts.at(-1).headers["x-dsh-sky-quick"], "0");
+  await f.event("open", "changed", { hotkey: true });
+  assert.equal(f.posts.at(-1).headers["x-dsh-sky-provider"], "deepseek-asr");
+  assert.equal(f.posts.at(-1).headers["x-dsh-sky-mode"], "unified");
   assert.deepEqual(f.uploads, []);
 });
-
+test("a proxy open with no matching toolbar gesture cannot authorize a unified media job", async (t) => {
+  const f = await loadClient(t);
+  await f.event("open", "unknown", { intent: crypto.randomUUID() });
+  await f.event("unified", "unknown", { job: "forged" });
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.posts[0].headers["x-dsh-sky-intent"], undefined);
+  assert.deepEqual(f.uploads, []);
+});
 test("the toolbar button only asks the native palette to open", async (t) => {
   const f = await loadClient(t);
   assert.deepEqual([...f.slots.keys()].sort(), [
@@ -250,7 +261,7 @@ test("the toolbar button only asks the native palette to open", async (t) => {
   ]);
   const button = f.slots.get("conversation.input.right")();
   assert.equal(button.type, "button");
-  button.props.onClick();
+  button.props.onClick({ isTrusted: true });
   await flush();
   assert.deepEqual(
     f.posts.map((p) => [p.headers["x-dsh-sky-method"], p.body]),
