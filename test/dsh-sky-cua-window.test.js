@@ -247,11 +247,11 @@ test("two adapters sharing one task keep independent native handles", async () =
 const background = { invokeOnly: true },
   nextButton = { kind: "click", id: "1/2/-3" };
 const ribbon = { ribbon: true };
-function office() {
+function office(app = "EXCEL.EXE") {
   const h = fixture({
     ...target,
-    app: "EXCEL.EXE",
-    path: "C:\\Office\\EXCEL.EXE",
+    app,
+    path: "C:\\Office\\" + app,
   });
   h.state.rows = [
     '- [8/2] Tab "功能区" bounds=[0,0,300,30]',
@@ -275,6 +275,375 @@ function office() {
   h.window.listActions = async () => ["SelectionItem.Select"];
   return h;
 }
+const tabs = [
+  { id: "1/2/-3", name: "数据", rect: [2, 3, 12, 14] },
+  { id: "1/3/-3", name: "开始", rect: [18, 3, 12, 14] },
+];
+function nativeOffice(app) {
+  const h = office(app);
+  h.reads = [];
+  h.selections = [];
+  h.observe = (
+    nativeRead = async (snapshot) => {
+      h.reads.push(snapshot);
+      return { selected: "数据", focused: "数据" };
+    },
+  ) => h.client.observe(signal, target.title, { ribbon: true, nativeRead });
+  h.select = (
+    nativeSelect = async (snapshot, id) => {
+      h.selections.push([snapshot, id]);
+      return { dispatched: true };
+    },
+    cancel = signal,
+  ) => h.client.act(nextButton, cancel, { invokeOnly: true, nativeSelect });
+  return h;
+}
+test("Office seeds native tabs with one full CUA tree and rechecks app access on every read and Select", async () => {
+  for (const app of ["EXCEL.EXE", "WINWORD.EXE", "POWERPNT.EXE"]) {
+    const h = nativeOffice(app);
+    const first = await h.observe();
+    assert.deepEqual(first.nativeTabs, tabs);
+    assert.equal(first.selectedTab, "开始");
+    assert.deepEqual(first.unselectedTabs, ["数据"]);
+    assert.equal(first.conflictingSelection, false);
+    assert.equal(h.reads.length, 0);
+    assert.equal(Object.hasOwn(first.nodes[0], "rect"), false);
+    assert.ok(Object.isFrozen(first.nativeTabs));
+    assert.ok(Object.isFrozen(first.nativeTabs[0]));
+    assert.ok(Object.isFrozen(first.nativeTabs[0].rect));
+    first.nodes[0].name = "文件";
+    assert.deepEqual(await h.select(), { dispatched: true });
+    assert.deepEqual(h.selections, [[tabs, nextButton.id]]);
+    await assert.rejects(h.select());
+    const second = await h.observe();
+    assert.deepEqual(second.nativeTabs, tabs);
+    assert.deepEqual(h.reads, [tabs]);
+    assert.equal(second.selectedTab, "数据");
+    assert.deepEqual(second.unselectedTabs, ["开始"]);
+    assert.equal(second.nodes[0].focused, true);
+    assert.deepEqual(h.client.buttonCenter(nextButton), { x: 8, y: 10 });
+    const unknown = await h.observe(async () => ({ selected: "" }));
+    assert.equal(unknown.selectedTab, undefined);
+    assert.deepEqual(unknown.unselectedTabs, []);
+    assert.ok(unknown.nodes.every((n) => !n.focused));
+    assert.deepEqual(h.limits, [10000]);
+    assert.equal(h.state.reads.capabilities, 4);
+    assert.equal(h.state.reads.open, 1);
+    assert.equal(h.state.reads.windows, 5);
+    assert.equal(h.state.captures, 0);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("native access stays bound to the exact window title, action and callback", async () => {
+  for (const act of [
+    (h) => h.client.observe(signal, target.title, ribbon),
+    (h) => {
+      h.state.windows[0].title = "不同的工作簿";
+      return h.client.observe(signal, h.state.windows[0].title, {
+        ribbon: true,
+        nativeRead: assert.fail,
+      });
+    },
+    (h) => h.client.act(nextButton, signal, background),
+    ...[
+      point,
+      { kind: "click", id: "8/2" },
+      { ...nextButton, x: 5 },
+      { kind: "type", id: nextButton.id, text: "text" },
+    ].map(
+      (action) => (h) =>
+        h.client.act(action, signal, { nativeSelect: assert.fail }),
+    ),
+  ]) {
+    const h = nativeOffice();
+    await h.observe();
+    await assert.rejects(act(h));
+    await assert.rejects(h.select());
+    assert.deepEqual(h.limits, [10000]);
+    assert.equal(h.state.commands.length, 1);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("native selection checks cancellation at the MCP boundary and blocks reentrant observation and replay", async () => {
+  for (const during of ["mcp", "select"]) {
+    const h = nativeOffice();
+    const cancel = new AbortController();
+    await h.observe();
+    const { run } = h.mcp;
+    h.mcp.run = async (...args) => {
+      const blocks = await run(...args);
+      if (during === "mcp") cancel.abort();
+      return blocks;
+    };
+    let attempts = 0;
+    await assert.rejects(
+      h.client.act(nextButton, cancel.signal, {
+        nativeSelect: async (snapshot, id) => {
+          attempts++;
+          assert.deepEqual(snapshot, tabs);
+          assert.equal(id, nextButton.id);
+          await assert.rejects(h.observe(), /等待/);
+          await assert.rejects(h.select());
+          cancel.abort();
+          return { dispatched: true };
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(attempts, during === "mcp" ? 0 : 1);
+    await assert.rejects(h.select());
+    assert.deepEqual(h.limits, [10000]);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("native callbacks never bypass a lost session, revoked app, changed handle, ambiguous or moved window", async () => {
+  for (const mutate of [
+    (h) => h.mcp.reset(),
+    ({ state }) => {
+      state.revoked = true;
+    },
+    ({ state }) => {
+      state.capabilities.sessionLocked = true;
+    },
+    ({ state }) => {
+      state.capabilities.permissions.accessibility = false;
+    },
+    ({ state }) => {
+      state.bound.appHandle = "changed";
+    },
+    ({ state }) => {
+      state.windows[0].windowId = "999";
+    },
+    ({ state }) => {
+      state.windows[0].isOnScreen = false;
+    },
+    ({ state }) => {
+      state.windows[0].onCurrentSpace = false;
+    },
+    ({ state }) => {
+      state.windows[0].bounds.width++;
+    },
+    ({ state }) => {
+      state.windows.push(state.windows[0]);
+    },
+    ({ mcp }) => {
+      mcp.run = async () => [
+        { type: "text", text: 'DSHSKY:{"dispatched":true}:END' },
+      ];
+    },
+  ]) {
+    for (const action of ["observe", "select"]) {
+      const h = nativeOffice();
+      await h.observe();
+      mutate(h);
+      await assert.rejects(h[action]());
+      await assert.rejects(h.select());
+      assert.deepEqual(h.reads, []);
+      assert.deepEqual(h.selections, []);
+      assert.deepEqual(h.limits, [10000]);
+      assert.equal(h.state.reads.open, 1);
+      assert.deepEqual(h.state.calls, []);
+    }
+  }
+});
+test("incomplete or ambiguous tabs cannot seed a native capability", async () => {
+  for (const mutate of [
+    (rows) => rows.push("[truncated: maxElements=10000, maxDepth=100]"),
+    (rows) => rows.push("[Child list incomplete.]"),
+    (rows) => rows.push(rows[1].replace("1/2/-3", "3/4")),
+    (rows) => {
+      rows[1] = rows[1].replace("SelectionItem", "Invoke");
+    },
+    (rows) => {
+      rows[1] = rows[1].replace("[2,3,", "[2.5,3,");
+    },
+    (rows) => {
+      rows[1] = rows[1].replace("selected=false", "selected=true");
+    },
+  ]) {
+    const h = nativeOffice();
+    mutate(h.state.rows);
+    assert.equal((await h.observe()).nativeTabs, undefined);
+    assert.deepEqual(h.reads, []);
+  }
+});
+test("the original authorized application must survive the entire initial tree read", async () => {
+  const h = nativeOffice();
+  const read = h.window.getAccessibilityTree;
+  h.window.getAccessibilityTree = async (options) => {
+    h.state.bound.appHandle = "replacement";
+    return read(options);
+  };
+  await assert.rejects(h.observe());
+  await assert.rejects(h.select());
+  assert.deepEqual(h.selections, []);
+  assert.equal(h.state.reads.open, 1);
+});
+test("a permission change during MCP revalidation prevents either native dispatch", async () => {
+  for (const ribbon of [true, false]) {
+    const h = ribbon ? nativeOffice() : fixture();
+    let allowed = true,
+      attempts = 0;
+    await h.client.observe(signal, target.title, {
+      ribbon,
+      nativeRead: assert.fail,
+      useNative: () => allowed,
+    });
+    const { run } = h.mcp;
+    h.mcp.run = async (...args) => {
+      const result = await run(...args);
+      allowed = false;
+      return result;
+    };
+    const dispatch = async () => {
+      attempts++;
+      return { dispatched: true };
+    };
+    await assert.rejects(
+      h.client.act(nextButton, signal, {
+        nativeAction: dispatch,
+        nativeSelect: dispatch,
+      }),
+    );
+    assert.equal(attempts, 0);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("non-ribbon, visual grants and non-native observations retain the original MCP action path", async () => {
+  for (const mode of ["visualGrant", "ordinary", "mcp"]) {
+    const h = nativeOffice();
+    const result = await h.client.observe(signal, target.title, {
+      ribbon: mode !== "ordinary",
+      nativeRead: mode === "mcp" ? undefined : assert.fail,
+      useNative: () => {
+        assert.ok(h.state.reads.open);
+        return mode !== "visualGrant";
+      },
+    });
+    assert.equal(result.nativeTabs, undefined);
+    if (mode === "ordinary") await assert.rejects(h.select());
+    else {
+      await h.select();
+      assert.deepEqual(h.state.calls, [
+        ["performAction", "1/2/-3", "SelectionItem.Select"],
+      ]);
+    }
+    assert.deepEqual(h.selections, []);
+  }
+});
+const genericTab =
+  '- [1/2/-3] TabItem "一般" patterns=["SelectionItem"] bounds=[2,3,12,14]';
+test("any application can use one verified foreground Invoke or Select without granting background authority", async () => {
+  for (const row of [button, genericTab]) {
+    const h = fixture();
+    h.state.rows = [row];
+    const view = await h.client.observe(signal);
+    assert.equal(Object.hasOwn(view, "nativeTabs"), false);
+    assert.equal(h.client.buttonCenter(nextButton), undefined);
+    assert.deepEqual(h.client.nativeCenter(nextButton), { x: 8, y: 10 });
+    await assert.rejects(
+      h.client.act(nextButton, signal, {
+        invokeOnly: true,
+        nativeAction: assert.fail,
+      }),
+    );
+    await h.client.observe(signal);
+    let calls = 0;
+    const result = await h.client.act(nextButton, signal, {
+      nativeAction: async (control) => {
+        calls++;
+        const { role, id, name } = view.nodes[0];
+        assert.deepEqual(control, { role, id, name, rect: [2, 3, 12, 14] });
+        return { dispatched: true };
+      },
+    });
+    assert.deepEqual(result, { dispatched: true });
+    assert.equal(calls, 1);
+    assert.equal(h.client.nativeCenter(nextButton), undefined);
+    assert.equal(h.state.reads.tree, 2);
+    assert.equal(h.state.reads.windows, 5);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("generic native controls require an unambiguous complete tree, controls-only grant and whole visible integer bounds", async () => {
+  for (const [rows, options] of [
+    [[button, button.replace("1/2/-3", "1/4/-3")]],
+    [[button, "[Child list incomplete.]"]],
+    [[button, "[truncated: maxElements=600, maxDepth=28]"]],
+    [[button.replace("Invoke", "Toggle")]],
+    [[genericTab.replace("SelectionItem", "Invoke")]],
+    [[button.replace("[2,3,", "[2.5,3,")]],
+    [[button.replace("[2,3,", "[-1,3,")]],
+    [[button.replace("选项", "支付")]],
+    [[button], visual],
+    [[button], { useNative: () => false }],
+  ]) {
+    const h = fixture();
+    h.state.rows = rows;
+    await h.client.observe(signal, target.title, options);
+    assert.equal(h.client.nativeCenter(nextButton), undefined);
+    await h.client.act(nextButton, signal, { nativeAction: assert.fail });
+    assert.equal(h.state.reads.tree, 2);
+    assert.equal(h.state.calls.length, 1);
+  }
+});
+test("background navigation can use native Invoke exactly once after revalidation and never fall back on failure", async () => {
+  for (const mode of ["ok", "failed", "revoked", "cancelled"]) {
+    const h = navigationFixture();
+    await h.client.observe(signal);
+    assert.deepEqual(h.client.nativeCenter(nextButton), { x: 8, y: 10 });
+    let calls = 0;
+    const opts = {
+      invokeOnly: true,
+      nativeAction: async () => {
+        calls++;
+        return { dispatched: mode === "ok" };
+      },
+    };
+    if (mode === "revoked") h.state.revoked = true;
+    const task = h.client.act(
+      nextButton,
+      mode === "cancelled" ? AbortSignal.abort() : signal,
+      opts,
+    );
+    if (mode === "ok") assert.deepEqual(await task, { dispatched: true });
+    else await assert.rejects(task);
+    await assert.rejects(h.client.act(nextButton, signal, opts));
+    assert.equal(calls, ["ok", "failed"].includes(mode) ? 1 : 0);
+    assert.equal(h.state.reads.tree, 1);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
+test("invalid native state or uncertain Select consumes the observation without a retry or MCP fallback", async () => {
+  for (const result of [
+    undefined,
+    {},
+    { selected: "文件" },
+    { selected: "1/2/-3" },
+    { selected: "数据", focused: true },
+  ]) {
+    const h = nativeOffice();
+    await h.observe();
+    await assert.rejects(h.observe(async () => result));
+    await assert.rejects(h.select());
+    assert.deepEqual(h.selections, []);
+    assert.deepEqual(h.limits, [10000]);
+  }
+  for (const select of [
+    async () => ({ dispatched: false }),
+    async () => undefined,
+    async () => {
+      throw Error("uncertain");
+    },
+  ]) {
+    const h = nativeOffice();
+    await h.observe();
+    await assert.rejects(h.select(select));
+    await assert.rejects(h.select());
+    assert.deepEqual(h.limits, [10000]);
+    assert.deepEqual(h.state.calls, []);
+  }
+});
 test("a scoped Office route refreshes the ribbon prefix but authorizes Select only on a new complete tree", async () => {
   const h = office();
   const a = await h.client.observe(signal, target.title, ribbon);

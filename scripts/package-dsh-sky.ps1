@@ -27,6 +27,7 @@ $files = @(
   'locale/en.json', 'locale/zh.json',
   'control.mjs', 'backend.mjs', 'cua-mcp.mjs', 'cua-window.mjs', 'dsh-sky.exe',
   'backend/Cargo.toml', 'backend/Cargo.lock', 'backend/src/main.rs', 'backend/src/task.rs',
+  'backend/src/uia.rs', 'backend/src/handoff.rs',
   'THIRD-PARTY.txt', 'src/control-voice.js',
   'palette.mjs', 'actions.mjs', 'engine.mjs', 'inference.mjs', 'pointer.mjs',
   'index.mjs', 'native.mjs', 'package.json', 'wake.mjs',

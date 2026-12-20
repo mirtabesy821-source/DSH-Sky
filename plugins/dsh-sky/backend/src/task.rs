@@ -14,7 +14,56 @@ enum Phase {
     Approval,
     Executing,
     Switching,
+    Done,
     Stopped,
+}
+
+// Only the trusted host's post-grant CUA observation can establish a
+// binding. Never expose these local window and runtime ids to the model.
+struct Ribbon {
+    target: Value,
+    tabs: Value,
+}
+
+#[derive(Clone, Copy)]
+pub struct NativePermit {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub selecting: bool,
+    pub ribbon: bool,
+    pub background: bool,
+}
+
+impl NativePermit {
+    fn new(
+        target: &Value,
+        selecting: bool,
+        ribbon: bool,
+        background: bool,
+    ) -> Result<Self, &'static str> {
+        let hwnd = target["hwnd"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or(INVALID)?;
+        let pid = target["pid"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or(INVALID)?;
+        Ok(Self {
+            hwnd,
+            pid,
+            selecting,
+            ribbon,
+            background,
+        })
+    }
+}
+
+struct NativeAction {
+    control: Value,
+    background: bool,
 }
 
 pub struct Task {
@@ -32,6 +81,10 @@ pub struct Task {
     route: Vec<Destination>,
     cursor: usize,
     reconsidering: bool,
+    ribbons: Vec<Ribbon>,
+    native_seen: bool,
+    action_target: Option<Value>,
+    native_action: Option<NativeAction>,
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -564,6 +617,10 @@ impl Task {
             route: vec![],
             cursor: 0,
             reconsidering: false,
+            ribbons: Vec::new(),
+            native_seen: false,
+            action_target: None,
+            native_action: None,
         }
     }
     // The Windows CUA host may activate an application while binding it
@@ -590,6 +647,167 @@ impl Task {
     }
     pub fn selecting_tab(&self) -> bool {
         self.ordered_click() && self.route[self.cursor].choice == Choice::Tab
+    }
+    fn expects_ribbon(&self, app: &str) -> bool {
+        self.route
+            .get(self.cursor)
+            .or_else(|| self.route.last())
+            .is_some_and(|step| {
+                step.choice == Choice::Tab
+                    && step
+                        .app
+                        .as_deref()
+                        .unwrap_or(&self.app)
+                        .eq_ignore_ascii_case(app)
+            })
+    }
+    fn bind_native(&mut self, req: &Value) -> Result<(), &'static str> {
+        self.native_seen = false;
+        self.action_target = None;
+        self.native_action = None;
+        if req.get("nativeTarget").is_none() && req.get("nativeTabs").is_none() {
+            return Ok(());
+        }
+        let target = &req["nativeTarget"];
+        if self.visual || target["app"] != self.app {
+            return Err(UNSAFE);
+        }
+        if req.get("nativeTabs").is_none() {
+            // A generic binding is valid for this one observation only.
+            // It cannot admit a read or broaden a saved ribbon grant.
+            self.action_target = Some(target.clone());
+            return Ok(());
+        }
+        let tabs = req["nativeTabs"].as_array().ok_or(INVALID)?;
+        if !self.expects_ribbon(&self.app)
+            || !office_app(&self.app)
+            || tabs.is_empty()
+            || tabs.len() > 12
+        {
+            return Err(UNSAFE);
+        }
+        let mut names = HashSet::new();
+        for tab in tabs {
+            let name = small(&tab["name"], 12)?;
+            if !ribbon_tab(name)
+                || !names.insert(name)
+                || !self
+                    .nodes
+                    .iter()
+                    .any(|n| n["id"] == tab["id"] && n["role"] == "TabItem" && n["name"] == name)
+            {
+                return Err(UNSAFE);
+            }
+        }
+        if let Some(bound) = self.ribbons.iter_mut().find(|r| {
+            r.target["app"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.app))
+        }) {
+            if bound.target != *target || (self.reconsidering && bound.tabs != req["nativeTabs"]) {
+                return Err(UNSAFE);
+            }
+            bound.tabs = req["nativeTabs"].clone();
+        } else {
+            if self.cursor == self.route.len() || self.reconsidering {
+                return Err(UNSAFE);
+            }
+            self.ribbons.push(Ribbon {
+                target: target.clone(),
+                tabs: req["nativeTabs"].clone(),
+            });
+        }
+        self.native_seen = true;
+        Ok(())
+    }
+    pub fn native_action_pending(&self) -> bool {
+        self.phase == Phase::Executing && self.native_action.is_some()
+    }
+    fn execute(&mut self, action: Value) -> Reply {
+        self.phase = Phase::Executing;
+        if self.native_seen && self.selecting_tab() {
+            self.pending = action.clone();
+        }
+        let mut reply = json!({"kind":"execute","action":action});
+        if self.native_action_pending() {
+            reply["nativeAction"] = json!(true);
+        }
+        Ok(reply)
+    }
+    pub fn authorize_native(&mut self, req: &Value) -> Result<NativePermit, &'static str> {
+        let fields = req.as_object().ok_or(INVALID)?.len();
+        if req["op"] == "nativeAction" {
+            if fields != 4
+                || self.visual
+                || !self.native_action_pending()
+                || self.action_target.as_ref() != Some(&req["target"])
+            {
+                return Err(UNSAFE);
+            }
+            let chosen = self.native_action.take().ok_or(UNSAFE)?;
+            let control = &req["control"];
+            if control.as_object().is_none_or(|map| map.len() != 4)
+                || req["id"] != chosen.control["id"]
+                || ["id", "role", "name"]
+                    .iter()
+                    .any(|key| control[*key] != chosen.control[*key])
+                || control["rect"].as_array().is_none_or(|r| {
+                    r.len() != 4
+                        || r.iter().any(|n| n.as_i64().is_none())
+                        || r[2].as_i64().is_none_or(|n| n <= 0)
+                        || r[3].as_i64().is_none_or(|n| n <= 0)
+                })
+            {
+                return Err(UNSAFE);
+            }
+            return NativePermit::new(&req["target"], true, false, chosen.background);
+        }
+        let bound = self
+            .ribbons
+            .iter()
+            .find(|r| r.target == req["target"] && r.tabs == req["tabs"])
+            .ok_or(UNSAFE)?;
+        let app = small(&bound.target["app"], 128)?;
+        let selecting = match req["op"].as_str() {
+            Some("nativeRead")
+                if fields == 3
+                    && !self.visual
+                    && ((self.phase == Phase::Observe && self.expects_ribbon(app))
+                        || (self.phase == Phase::Done && self.cursor == self.route.len())) =>
+            {
+                false
+            }
+            Some("nativeSelect")
+                if fields == 4
+                    && self.selecting_tab()
+                    && self.native_seen
+                    && !self.visual
+                    && self.app == app =>
+            {
+                // Consumed before the worker starts. Even an uncertain COM
+                // dispatch can never issue a second selection for this step.
+                let chosen = self.pending.take();
+                let name = self.route[self.cursor].requested_tab().ok_or(UNSAFE)?;
+                if chosen["kind"] != "click"
+                    || chosen["id"] != req["id"]
+                    || !bound
+                        .tabs
+                        .as_array()
+                        .ok_or(INVALID)?
+                        .iter()
+                        .any(|tab| tab["id"] == chosen["id"] && tab["name"] == name)
+                {
+                    return Err(UNSAFE);
+                }
+                true
+            }
+            _ => return Err(UNSAFE),
+        };
+        let named = self
+            .route
+            .get(self.cursor)
+            .is_some_and(|step| step.app.is_some());
+        NativePermit::new(&bound.target, selecting, true, named)
     }
     pub fn step(&mut self, req: Value) -> Reply {
         let result = self.advance(req);
@@ -621,10 +839,13 @@ impl Task {
             (Phase::Observe, Some("seen")) => self.observe(&req),
             (Phase::Plan, Some("propose")) => self.propose(&req),
             (Phase::Approval, Some("approve")) => {
-                self.phase = Phase::Executing;
-                Ok(json!({"kind":"execute","action":self.pending.take()}))
+                let action = self.pending.take();
+                self.execute(action)
             }
             (Phase::Executing, Some("acted")) | (Phase::Switching, Some("switched")) => {
+                self.pending = Value::Null;
+                self.action_target = None;
+                self.native_action = None;
                 self.history.push(self.last.clone());
                 if self.phase == Phase::Executing && !self.route.is_empty() {
                     let previous = self.route[self.cursor].app.as_deref();
@@ -706,6 +927,7 @@ impl Task {
             menu.push(record);
             self.nodes.push(item.clone());
         }
+        self.bind_native(req)?;
         if !self.route.is_empty() {
             let Some(Destination { label, choice, .. }) = self.route.get(self.cursor) else {
                 return self.validate(&json!({"action":"done","message":format!("已投递 {} 次点击，请核对窗口中的结果。",self.cursor)}));
@@ -862,7 +1084,7 @@ impl Task {
         let kind = small(&obj["action"], 16)?;
         if kind == "done" && fields == 2 {
             let message = small(&obj["message"], 400)?;
-            self.phase = Phase::Stopped;
+            self.phase = Phase::Done;
             let count = if self.route.is_empty() {
                 self.history.len()
             } else {
@@ -1019,6 +1241,23 @@ impl Task {
             return Err("操作结果不明确，已阻止重复输入。");
         }
         self.last = last;
+        // Only a validated model proposal can mint a generic native click.
+        // A risky proposal remains unusable until the normal approve step.
+        if self.phase == Phase::Plan
+            && kind == "click"
+            && self.action_target.is_some()
+            && matches!(target["role"].as_str(), Some("Button" | "TabItem"))
+        {
+            self.native_action = Some(NativeAction {
+                control: target.clone(),
+                background: target["role"] == "Button"
+                    && prompt.is_none()
+                    && self
+                        .route
+                        .get(self.cursor)
+                        .is_some_and(|step| step.app.is_some() && step.choice == Choice::Button),
+            });
+        }
         self.nodes.clear();
         if let Some(message) = prompt {
             if message.encode_utf16().count() > 90 {
@@ -1028,8 +1267,7 @@ impl Task {
             self.pending = action;
             Ok(json!({"kind":"confirm","prompt":message}))
         } else {
-            self.phase = Phase::Executing;
-            Ok(json!({"kind":"execute","action":action}))
+            self.execute(action)
         }
     }
 }
@@ -1038,6 +1276,237 @@ impl Task {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn native_view() -> Value {
+        json!({"op":"seen","app":"EXCEL.EXE","nodes":[
+            {"id":"1/2","role":"TabItem","name":"公式"},
+            {"id":"1/3","role":"TabItem","name":"视图"}],
+            "nativeTarget":{"app":"EXCEL.EXE","hwnd":42,"pid":567,"started":"133210001234567890",
+                "path":"C:\\Office\\EXCEL.EXE","title":"Book","klass":"XLMAIN",
+                "x":10,"y":10,"width":800,"height":600},
+            "nativeTabs":[{"id":"1/2","name":"公式","rect":[50,45,40,20]},
+                          {"id":"1/3","name":"视图","rect":[95,45,40,20]}]})
+    }
+
+    fn native_request(view: &Value, id: Option<&str>) -> Value {
+        let mut req =
+            json!({"op":"nativeRead","target":view["nativeTarget"],"tabs":view["nativeTabs"]});
+        if let Some(id) = id {
+            req["op"] = json!("nativeSelect");
+            req["id"] = json!(id);
+        }
+        req
+    }
+
+    #[test]
+    fn native_action_is_the_authorized_model_click_even_for_an_unlisted_app() {
+        let mut view = native_view();
+        view.as_object_mut().unwrap().remove("nativeTabs");
+        view["app"] = json!("Example.exe");
+        view["nativeTarget"]["app"] = json!("Example.exe");
+        view["nativeTarget"]["path"] = json!("C:\\Local\\Example.exe");
+        let control = json!({"id":"4/6","name":"发送","role":"Button","rect":[80,100,80,30]});
+        view["nodes"] = json!([{"id":"4/6","name":"发送","role":"Button"}]);
+        let action =
+            json!({"op":"nativeAction","target":view["nativeTarget"],"control":control,"id":"4/6"});
+        for mutation in ["name", "role", "id", "owner", "valid"] {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":"帮我发送已准备好的内容"}))
+                .unwrap();
+            task.step(view.clone()).unwrap();
+            let question = task
+                .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+                .unwrap();
+            assert_eq!(question["kind"], "confirm");
+            assert!(task.authorize_native(&action).is_err());
+            let reply = task.step(json!({"op":"approve"})).unwrap();
+            assert_eq!(reply["nativeAction"], true);
+            let mut request = action.clone();
+            match mutation {
+                "name" => request["control"]["name"] = json!("下一页"),
+                "role" => request["control"]["role"] = json!("TabItem"),
+                "id" => request["control"]["id"] = json!("4/5"),
+                "owner" => request["target"]["hwnd"] = json!(43),
+                _ => {
+                    let permit = task.authorize_native(&request).unwrap();
+                    assert!(permit.selecting && !permit.background);
+                }
+            }
+            assert!(task.authorize_native(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn generic_native_controls_require_a_nonvisual_model_decision_for_each_step() {
+        for mode in [
+            "model",
+            "shortcut",
+            "visual",
+            "no binding",
+            "ordered",
+            "tab",
+        ] {
+            let mut task = Task::new();
+            let mut view = native_view();
+            view.as_object_mut().unwrap().remove("nativeTabs");
+            let mut goal = "向后浏览内容";
+            let mut name = "下一页";
+            let mut role = "Button";
+            match mode {
+                "visual" => view["visual"] = json!(true),
+                "no binding" => {
+                    view.as_object_mut().unwrap().remove("nativeTarget");
+                }
+                "ordered" => {
+                    goal =
+                        "在 EXCEL.EXE 点击表示下一页的按钮，然后在 WINWORD.EXE 点击表示上一页的按钮"
+                }
+                "shortcut" => {
+                    goal = "下一页";
+                    view["fast"] = json!(true);
+                }
+                "tab" => {
+                    name = "视图";
+                    role = "TabItem";
+                }
+                _ => {}
+            }
+            let control = json!({"id":"1/2","name":name,"role":role,"rect":[50,45,40,20]});
+            view["nodes"] = json!([{"id":"1/2","name":name,"role":role}]);
+            let req = json!({"op":"nativeAction","target":view["nativeTarget"],"control":control,"id":"1/2"});
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            if mode == "ordered" {
+                task.step(json!({"op":"switched"})).unwrap();
+            }
+            let seen = task.step(view);
+            if mode == "visual" {
+                assert!(seen.is_err());
+                continue;
+            }
+            let mut reply = seen.unwrap();
+            if mode != "shortcut" {
+                reply = task
+                    .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+                    .unwrap();
+            }
+            assert_eq!(reply["kind"], "execute", "{mode}");
+            if matches!(mode, "shortcut" | "no binding") {
+                assert!(reply.get("nativeAction").is_none());
+                assert!(task.authorize_native(&req).is_err());
+            } else {
+                assert_eq!(reply["nativeAction"], true, "{mode}");
+                let permit = task.authorize_native(&req).unwrap();
+                assert!(!permit.ribbon && permit.selecting);
+                assert_eq!(permit.background, mode == "ordered");
+            }
+            task.step(json!({"op":"acted"})).unwrap();
+            assert!(task.authorize_native(&req).is_err());
+        }
+    }
+
+    #[test]
+    fn native_selection_is_single_use_and_requires_this_steps_model_choice() {
+        let mut task = Task::new();
+        let view = native_view();
+        let select = native_request(&view, Some("1/2"));
+        let read = native_request(&view, None);
+        task.step(json!({"op":"start","goal":"在当前窗口，依次点击公式、视图选项卡"}))
+            .unwrap();
+        assert!(task.authorize_native(&read).is_err());
+        let plan = task.step(view.clone()).unwrap();
+        assert!(!plan["input"].as_str().unwrap().contains("XLMAIN"));
+        assert!(task.authorize_native(&select).is_err());
+        task.step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+            .unwrap();
+        let allowed = task.authorize_native(&select).unwrap();
+        assert!(allowed.selecting);
+        assert_eq!((allowed.hwnd, allowed.pid), (42, 567));
+        assert!(task.authorize_native(&select).is_err());
+        task.step(json!({"op":"acted"})).unwrap();
+        assert!(!task.authorize_native(&read).unwrap().selecting);
+        task.step(view.clone()).unwrap();
+        task.step(json!({"op":"propose","reply":r#"{"action":"click","node":1}"#}))
+            .unwrap();
+        assert!(task.authorize_native(&select).is_err());
+    }
+
+    #[test]
+    fn native_ribbons_keep_the_cua_binding_and_scope_reads_to_the_current_step() {
+        let mut task = Task::new();
+        let excel = native_view();
+        let mut word = excel.clone();
+        word["app"] = json!("WINWORD.EXE");
+        word["nativeTarget"] = json!({"app":"WINWORD.EXE","hwnd":43,"pid":568,
+            "started":"133210001234567891","path":"C:\\Office\\WINWORD.EXE","title":"Guide",
+            "klass":"OpusApp","x":840,"y":10,"width":800,"height":600});
+        word["nativeTabs"][0]["rect"][0] = json!(880);
+        word["nativeTabs"][1]["rect"][0] = json!(925);
+        let read_excel = native_request(&excel, None);
+        let read_word = native_request(&word, None);
+        task.step(json!({"op":"start","goal":"在 EXCEL.EXE 点击表示公式的选项卡；然后在 WINWORD.EXE 点击表示视图的选项卡"})).unwrap();
+        for (i, view) in [&excel, &word].into_iter().enumerate() {
+            task.step(json!({"op":"switched"})).unwrap();
+            assert!(task.authorize_native(&read_excel).is_err());
+            assert!(task.authorize_native(&read_word).is_err());
+            task.step(view.clone()).unwrap();
+            let choice = json!({"action":"click","node":i});
+            task.step(json!({"op":"propose","reply":choice.to_string()}))
+                .unwrap();
+            let select = native_request(view, Some(if i == 0 { "1/2" } else { "1/3" }));
+            let mut moved = select.clone();
+            moved["tabs"][0]["rect"][0] = json!(111);
+            assert!(task.authorize_native(&moved).is_err());
+            let mut replaced = select.clone();
+            replaced["target"]["started"] = json!("133210001234567899");
+            assert!(task.authorize_native(&replaced).is_err());
+            assert!(task.authorize_native(&select).unwrap().selecting);
+            task.step(json!({"op":"acted"})).unwrap();
+        }
+        assert!(task.authorize_native(&read_excel).is_err());
+        assert!(task.authorize_native(&read_word).is_ok());
+        assert_eq!(task.step(word).unwrap()["kind"], "done");
+        assert!(task.authorize_native(&read_excel).is_ok());
+        assert!(task
+            .authorize_native(&native_request(&excel, Some("1/2")))
+            .is_err());
+        let mut foreign = read_excel;
+        foreign["target"]["hwnd"] = json!(47);
+        assert!(task.authorize_native(&foreign).is_err());
+    }
+
+    #[test]
+    fn a_visual_general_or_forged_observation_cannot_authorize_native_office() {
+        for change in [
+            "general",
+            "visual",
+            "file",
+            "wrong role",
+            "missing",
+            "other",
+            "duplicate",
+            "wrong id",
+        ] {
+            let mut task = Task::new();
+            let mut view = native_view();
+            let mut goal = "在当前窗口，依次点击公式、视图选项卡";
+            match change {
+                "general" => goal = "选择公式",
+                "visual" => view["visual"] = json!(true),
+                "file" => view["nativeTabs"][1]["name"] = json!("文件"),
+                "wrong role" => view["nodes"][1]["role"] = json!("Button"),
+                "missing" => view["nativeTabs"] = Value::Null,
+                "other" => {
+                    view["app"] = json!("Other.exe");
+                    view["nativeTarget"]["app"] = view["app"].clone();
+                }
+                "duplicate" => view["nativeTabs"][1] = view["nativeTabs"][0].clone(),
+                _ => view["nativeTabs"][0]["id"] = json!("9/9"),
+            }
+            task.step(json!({"op":"start","goal":goal})).unwrap();
+            assert!(task.step(view.clone()).is_err(), "{change}");
+            assert!(task.authorize_native(&native_request(&view, None)).is_err());
+        }
+    }
 
     #[test]
     fn office_routes_only_advance_on_the_requested_tab_receipt() {

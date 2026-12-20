@@ -803,6 +803,55 @@ const click = { action: "click", node: 1 },
   type = { action: "type", node: 0, text: "天气" },
   done = { action: "done", message: "请核对结果" };
 test(
+  "a non-Office model click rechecks the grant after MCP and requires its normal review",
+  windows,
+  async (t) => {
+    for (const revoke of [true, false]) {
+      const f = harness(t);
+      f.outputs.push(click, done);
+      let calls = 0;
+      const backend = f.deps.backend,
+        window = f.deps.window;
+      f.deps.backend = (opts) => {
+        const rust = backend(opts);
+        return {
+          ...rust,
+          async request(data) {
+            if (data.op !== "nativeAction") return rust.request(data);
+            assert.equal(f.reviews.length, 2);
+            assert.equal(data.target.path, example.path);
+            assert.equal(data.target.started, "11");
+            assert.equal(data.id, "ok");
+            calls++;
+            return { kind: "selected", dispatched: true };
+          },
+        };
+      };
+      f.deps.window = (client, target) => ({
+        ...window(client, target),
+        nativeCenter: () => ({ x: 51, y: 65 }),
+        async act(a, signal, options) {
+          assert.equal(options.invokeOnly, false);
+          await client.beforeRun();
+          f.denied = revoke;
+          return options.nativeAction({
+            id: a.id,
+            name: "发送",
+            role: "Button",
+            rect: [41, 55, 20, 20],
+          });
+        },
+      });
+      if (revoke) await assert.rejects(f.run(), /拒绝/);
+      else assert.match(await f.run(), /请核对/);
+      assert.equal(calls, revoke ? 0 : 1);
+      assert.match(f.reviews[0], /原生 UIA/);
+      assert.match(f.reviews[1], /发送/);
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
   "one application grant, multiple observations, a distinct send review, one MCP connection",
   windows,
   async (t) => {

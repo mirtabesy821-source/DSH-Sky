@@ -32,6 +32,24 @@ function compact(value, size) {
     ? value
     : value.slice(0, size - 1).toWellFormed() + "…";
 }
+// Keep native identifiers on the private pipe. Only the planner's compact
+// candidate list is ever passed to inference.
+function nativeTarget(target, title) {
+  const { app, hwnd, pid, started, path, klass, x, y, width, height } = target;
+  return {
+    app,
+    hwnd: Number(hwnd),
+    pid,
+    started: String(started),
+    path,
+    klass,
+    title,
+    x,
+    y,
+    width,
+    height,
+  };
+}
 function validGoal(text) {
   return (
     typeof text === "string" &&
@@ -128,7 +146,13 @@ export async function runControl(
     120000,
   );
   const stopped = Promise.withResolvers();
-  const onAbort = () => stopped.reject(signal.reason);
+  let nativeInFlight = false;
+  const onAbort = () =>
+    stopped.reject(
+      nativeInFlight && outer.aborted
+        ? Error("任务已停止。上一步可能已经执行，请检查窗口，不会重试。")
+        : signal.reason,
+    );
   signal.addEventListener("abort", onAbort, { once: true });
   let rust,
     client,
@@ -138,6 +162,7 @@ export async function runControl(
     ordered = false,
     foregroundGuard,
     invokePoint,
+    nativeDispatch,
     reviewing = false;
   const apps = [];
   const needsImage = visualGoal.test(text);
@@ -302,11 +327,11 @@ export async function runControl(
     const offerVisual = model.vision === true && !foregroundGuard;
     const suffix =
       (foregroundGuard
-        ? "仅本任务允许后台选择已指定的普通 Office 选项卡，不截图。"
+        ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
         : ordered
-          ? "限本任务，可后台调用已授权窗口的指定普通导航按钮和 Office 选项卡。"
+          ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
           : "仅本任务允许按需启动、连续操作。") +
-      "任务和控件名可交给 DeepSeek，可能计费。" +
+      "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
       (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
     const header = "授权「" + who + "」";
     const room = 165 - header.length - suffix.length - 7;
@@ -468,11 +493,47 @@ export async function runControl(
     if (
       last.title !== title ||
       screen.conflictingSelection ||
+      (last.native && screen.selectedTab !== last.name) ||
       screen.unselectedTabs?.includes(last.name) ||
       (screen.selectedTab !== undefined && screen.selectedTab !== last.name)
     )
       throw Error("窗口中选中的 Office 选项卡与上次操作不符，已停止。");
     current.lastTab = undefined;
+  }
+  function useNative() {
+    return (
+      current.granted && !current.visualGrant && !current.visual && !needsImage
+    );
+  }
+  async function nativeRead(tabs) {
+    if (!useNative() || !current.nativeTarget || current.nativeTabs !== tabs)
+      throw Error(changed);
+    await verify();
+    const state = await request({
+      op: "nativeRead",
+      target: current.nativeTarget,
+      tabs,
+    });
+    if (state.kind !== "ribbon") throw Error(changed);
+    return state;
+  }
+  async function dispatchNative(data) {
+    if (!useNative() || !current.nativeTarget || !invokePoint)
+      throw Error(changed);
+    await verify();
+    // Arm only after the MCP binding round trip so its latency cannot
+    // consume the one-use handoff window.
+    await request({ op: "arm", hwnd: Number(current.target.hwnd) });
+    nativeInFlight = true;
+    let receipt;
+    try {
+      receipt = await request({ ...data, target: current.nativeTarget });
+    } finally {
+      nativeInFlight = false;
+    }
+    if (receipt.kind !== "selected" || receipt.dispatched !== true)
+      throw Error("原生控件操作结果不明，请核对窗口。");
+    return { dispatched: true };
   }
   async function verifyRemainingTabs() {
     // The final application is checked by observe(). Revisit any other
@@ -497,6 +558,8 @@ export async function runControl(
         visual: false,
         allowEmpty: false,
         ribbon: true,
+        nativeRead,
+        useNative,
       });
       if (result.frame) throw Error("未请求画面，已停止。");
       await verify();
@@ -523,7 +586,10 @@ export async function runControl(
         allowEmpty:
           !visual &&
           (current.visualGrant || (!current.granted && model.vision === true)),
-        ...(!visual && ribbon ? { ribbon: true } : {}),
+        useNative,
+        ...(!visual && ribbon
+          ? { ribbon: true, ...(!current.visualGrant ? { nativeRead } : {}) }
+          : {}),
       });
       if (!current.granted) throw Error("未能核验本次应用授权，已停止。");
       if (current.ribbonGrant && foregroundGuard) {
@@ -568,12 +634,21 @@ export async function runControl(
     }
     if (!current.visual && !screen.nodes.length)
       throw Error("没有可用控件，请换用支持画面的模型并选择「控件＋画面」。");
+    current.nativeTarget =
+      useNative() && (!ribbon || screen.nativeTabs)
+        ? nativeTarget(current.target, title)
+        : undefined;
+    current.nativeTabs = screen.nativeTabs;
+    if (current.nativeTabs && (!current.nativeTarget || !ribbon))
+      throw Error(changed);
     const next = await request({
       op: "seen",
       app: current.target.app,
       nodes: screen.nodes,
       fast: true,
       visual: current.visual,
+      nativeTarget: current.nativeTarget,
+      nativeTabs: current.nativeTabs,
     });
     if (ribbon && !current.visual && next.kind === "plan") {
       // Rust scopes a parsed step to one selection, even in a current-window
@@ -592,7 +667,7 @@ export async function runControl(
       confirm: grant,
       async beforeRun() {
         await verify();
-        if (invokePoint)
+        if (invokePoint && !nativeDispatch)
           await request({ op: "arm", hwnd: Number(current.target.hwnd) });
       },
     };
@@ -655,6 +730,11 @@ export async function runControl(
           const tab = ribbonNodes?.find(
             (n) => n.id === next.action.id && n.role === "TabItem",
           );
+          const id = next.action.id;
+          const nativePoint =
+            next.nativeAction &&
+            useNative() &&
+            current.view.nativeCenter?.(next.action);
           let result;
           try {
             if (foregroundGuard) {
@@ -663,6 +743,8 @@ export async function runControl(
               invokePoint = current.view.buttonCenter(next.action);
               if (!invokePoint) throw Error("无法核对后台导航控件，已停止。");
               await verify();
+            } else if (nativePoint) {
+              invokePoint = nativePoint;
             } else if (
               (ordered || tab) &&
               !current.visual &&
@@ -671,16 +753,43 @@ export async function runControl(
               // A foreground invocation can briefly focus the button or tab.
               invokePoint = current.view.buttonCenter?.(next.action);
             }
+            nativeDispatch = !!((tab && current.nativeTabs) || nativePoint);
             result = await current.view.act(next.action, signal, {
               invokeOnly: !!foregroundGuard,
+              ...(tab && current.nativeTabs
+                ? {
+                    nativeSelect(tabs, chosen) {
+                      if (tabs !== current.nativeTabs || chosen !== id)
+                        throw Error(changed);
+                      return dispatchNative({ op: "nativeSelect", tabs, id });
+                    },
+                  }
+                : {}),
+              ...(nativePoint
+                ? {
+                    nativeAction(control) {
+                      if (control.id !== id) throw Error(changed);
+                      return dispatchNative({
+                        op: "nativeAction",
+                        control,
+                        id,
+                      });
+                    },
+                  }
+                : {}),
             });
           } finally {
             invokePoint = undefined;
+            nativeDispatch = false;
           }
           if (result?.dispatched !== true)
             throw Error("无法确认操作已投递，请检查窗口。");
           if (tab)
-            current.lastTab = { title: current.observedTitle, name: tab.name };
+            current.lastTab = {
+              title: current.observedTitle,
+              name: tab.name,
+              native: !!current.nativeTabs,
+            };
           if (foregroundGuard) {
             // Some UIA implementations focus the invoked owner. End the
             // one-way transfer as soon as the dispatch returns.
