@@ -577,6 +577,79 @@ test("ordinary questions stay read-only, even when a reply contains a command", 
   assert.equal(h.questions.at(-1).text, "打开记事本");
 });
 
+test("launch Chrome then open GitHub on the same confirmed voice job without searching for github.exe", async (t) => {
+  const { createEngine } = require("../plugins/dsh-sky/engine.mjs");
+  const { launch, parseLaunch } = require("../plugins/dsh-sky/actions.mjs");
+  const file = "C:\\Apps\\chrome.exe";
+  const scope = {
+    get: () => ({
+      applications: async () => ({
+        blockedApps: [],
+        allowedApps: [],
+        persistentAvailable: true,
+      }),
+    }),
+  };
+  const launched = [];
+  let allowed;
+  const host = {
+    current: () => ({
+      app: "chrome.exe",
+      path: file,
+      hwnd: 22n,
+      pid: 23,
+      tid: 24,
+      started: 25n,
+      title: "New Tab",
+      klass: "Chrome_WidgetWin_1",
+    }),
+    resolve: async () => [
+      { path: file, publisher: "Google LLC", original: "chrome.exe" },
+    ],
+    dispatch: async (path, args = []) => launched.push([path, args]),
+  };
+  const engine = createEngine(scope, {
+    appGrants: {
+      identify: (path) => ({ path, id: path }),
+      allows: (id) => id.path === allowed,
+      remember: (id) => {
+        allowed = id.path;
+      },
+    },
+    launch: (scope, intent, signal, _, access) =>
+      launch(scope, intent, signal, host, access),
+    parseLaunch,
+    infer: assert.fail,
+    resolveModel: assert.fail,
+  });
+  const h = await fixture(t, { ask: engine.ask });
+  const job = await h.begin();
+  const first = h.say(1, "打开谷歌浏览器");
+  await tick();
+  const grant = h.approval();
+  assert.equal(grant.rememberApp, true);
+  h.action("approve", grant.approvalId);
+  assert.equal((await first).status, 200);
+  const offset = h.sent.length;
+  const next = await h.say(2, "打开 GitHub。");
+  assert.match(next.answer, /已请求.*GitHub/);
+  assert.deepEqual(launched, [
+    [file, []],
+    [file, ["https://github.com/"]],
+  ]);
+  assert.equal(h.controls.length, 0);
+  assert.equal((await h.say(3, "点击 GitHub")).status, 200);
+  assert.deepEqual(
+    h.controls.map((c) => c.text),
+    ["点击 GitHub"],
+  );
+  assert.equal(
+    h.sent.slice(offset).some((m) => m.value === "confirm"),
+    false,
+  );
+  assert.equal((await h.request("poll")).job, job);
+});
+
 test("Chrome approval and a missing link stay on the same voice job without opening the text panel", async (t) => {
   let allowed = false;
   const h = await fixture(t, {

@@ -4,6 +4,7 @@ const {
   parseLaunch,
   launch,
   checkTarget,
+  windowSelector,
 } = require("../plugins/dsh-sky/actions.mjs");
 
 function permissions(blockedApps = []) {
@@ -231,4 +232,133 @@ test("only complete requests for a known app produce immutable local launch inte
   ]) {
     assert.equal(parseLaunch(text), null);
   }
+});
+
+test("open GitHub is a fixed destination, never a process name or a generic URL launcher", () => {
+  const { voiceIntent } = require("../plugins/dsh-sky/dialogue.mjs");
+  for (const text of [
+    "打开GitHub",
+    "请帮我打开 Git Hub。",
+    "Open GitHub!",
+    "打开 GitHub 官网",
+  ]) {
+    const intent = parseLaunch(text);
+    assert.equal(intent?.id, "github", text);
+    assert.ok(Object.isFrozen(intent));
+    assert.equal(voiceIntent(text).kind, "launch");
+    assert.equal(windowSelector(text).kind, "current");
+  }
+  assert.equal(voiceIntent("然后打开 GitHub。").kind, "launch");
+  assert.equal(voiceIntent("操作电脑，打开 GitHub").kind, "launch");
+  assert.equal(voiceIntent("点击 GitHub").kind, "control");
+  assert.equal(windowSelector("打开 github.exe").name, "github.exe");
+  for (const text of [
+    "点击 GitHub",
+    "不要打开 GitHub",
+    "如何打开 GitHub？",
+    "打开 GitHub Desktop",
+    "启动 github.exe",
+    "打开 github.com",
+    "打开 https://github.com/",
+    "打开 GitHub/evil",
+    "打开 GitHub --profile-directory=Other",
+    "打开 GitHub\n",
+    "打开 GitHub 然后登录",
+    "打开 GitHub 并授权",
+    "打开 GitHub.com.evil.example",
+    "网页显示打开 GitHub",
+  ])
+    assert.equal(parseLaunch(text), null, text);
+});
+
+function browserFixture(app = "chrome.exe") {
+  const f = fixture();
+  const path = "C:\\Apps\\" + app;
+  const publisher =
+    app === "chrome.exe" ? "Google LLC" : "Microsoft Corporation";
+  const front = {
+    app,
+    path,
+    hwnd: 21n,
+    started: 99n,
+    pid: 321,
+    tid: 45,
+    klass: "Chrome_WidgetWin_1",
+    title: "New Tab",
+    appUserModelId: undefined,
+  };
+  f.host.current = () => ({ ...front });
+  f.host.resolve = async () => [{ path, publisher, original: app }];
+  f.host.dispatch = async (...args) => f.calls.push(args);
+  const access = {
+    appGrants: {
+      identify: (path) => ({ path, id: path }),
+      allows: (id) => id.path === path,
+    },
+    confirm: assert.fail,
+  };
+  const open = (intent = parseLaunch("打开 GitHub")) =>
+    launch(f.scope, intent, f.controller.signal, f.host, access);
+  return { ...f, access, front, open };
+}
+
+test("only the verified, authorized foreground browser receives the literal GitHub homepage once", async () => {
+  for (const app of ["chrome.exe", "msedge.exe"]) {
+    const f = browserFixture(app);
+    const intent = parseLaunch("打开 GitHub");
+    await assert.rejects(f.open({ ...intent }), /确认/);
+    assert.match(await f.open(intent), /已请求.*GitHub/);
+    await assert.rejects(f.open(intent), /确认/);
+    assert.deepEqual(f.calls, [[f.front.path, ["https://github.com/"]]]);
+  }
+});
+
+test("GitHub navigation rechecks policy, grant and foreground after lookup without retry", async () => {
+  for (const issue of [
+    "blocked",
+    "switched",
+    "profile",
+    "revoked",
+    "aborted",
+    "publisher",
+    "path",
+    "failed",
+  ]) {
+    const f = browserFixture();
+    const resolve = f.host.resolve;
+    f.host.resolve = async (id) => {
+      const [candidate] = await resolve(id);
+      if (issue === "blocked")
+        f.scope.status.blockedApps.push({
+          id: "b",
+          name: "Chrome",
+          executablePath: f.front.path,
+        });
+      if (issue === "switched") f.front.hwnd++;
+      if (issue === "profile") f.front.appUserModelId = "Chrome.Other";
+      if (issue === "revoked") f.access.appGrants.allows = () => false;
+      if (issue === "aborted") f.controller.abort();
+      if (issue === "publisher") candidate.publisher = "Wrong";
+      if (issue === "path") candidate.path = "D:\\Other\\chrome.exe";
+      return [candidate];
+    };
+    if (issue === "failed")
+      f.host.dispatch = async () => {
+        f.calls.push("attempt");
+        throw Error("private");
+      };
+    await assert.rejects(
+      f.open(),
+      (error) => !error.message.includes("private"),
+      issue,
+    );
+    assert.deepEqual(f.calls, issue === "failed" ? ["attempt"] : [], issue);
+  }
+  const other = browserFixture("github.exe");
+  assert.match(await other.open(), /前台/);
+  assert.deepEqual(other.calls, []);
+  const unapproved = browserFixture();
+  unapproved.access.appGrants.allows = () => false;
+  assert.match(await unapproved.open(), /授权/);
+  assert.deepEqual(unapproved.calls, []);
 });

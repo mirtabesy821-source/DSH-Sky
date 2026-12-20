@@ -1,6 +1,6 @@
 import { win32 } from "node:path";
 import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
 const catalog = [
   {
@@ -35,6 +35,7 @@ const catalog = [
   },
 ];
 const pending = new WeakSet();
+const githubHome = Object.freeze(["https://github.com/"]);
 const unknownAccess =
   "无法确认 Harness 的应用授权状态，请检查自动电脑操作设置。";
 const denied = "Harness 已拒绝此应用的访问，未执行操作。";
@@ -76,6 +77,18 @@ const aliases = [
   .map(normalize)
   .sort((a, b) => b.length - a.length);
 const manual = (reason) => ({ kind: "manual", reason });
+// Reserve only a complete spoken destination. Leave "click GitHub" to
+// the control planner and "github.exe" to explicit process selection.
+export function opensGitHub(text) {
+  return (
+    typeof text === "string" &&
+    text.length <= 64 &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text) &&
+    /^(?:(?:请 *)?(?:帮我 *)?打开(?:一下)? *|open +)git *hub(?: *官网)?[。.!！]?$/i.test(
+      text.trim(),
+    )
+  );
+}
 const targetPrefix =
   /^(?:(?:切换到|切换至|切到|进入|打开|转到|使用|切至|回到|返回|在|用|去|到)\s*|(?:go to|switch to|open|in|on)\s+)/i;
 const targetSuffix =
@@ -146,6 +159,7 @@ export function windowSelector(goal, name) {
   )
     return manual("unknown");
   const command = goal.trim().replace(/^(?:请\s*)?(?:帮我\s*)?(?:先\s*)?/, "");
+  if (opensGitHub(command)) return { kind: "current" };
   if (name !== undefined)
     return namedSwitch(command, name)
       ? { kind: "app", name }
@@ -222,7 +236,9 @@ export function parseLaunch(text) {
     /^(?:(?:请(?:帮我)?|帮我)?(?:打开|启动)(?:一下)? *|(?:open|launch|start) )(.+?)[。.!]?$/.exec(
       normalize(text),
     );
-  const app = match && byName(match[1]);
+  const app = opensGitHub(text)
+    ? { id: "github", label: "GitHub" }
+    : match && byName(match[1]);
   if (!app) return null;
   const intent = Object.freeze({ id: app.id, label: app.label });
   pending.add(intent);
@@ -319,7 +335,8 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -Compress -InputObject @($results)
 `;
 
 async function windows() {
-  const { windowsLibraries } = await import("./capture.mjs");
+  const { windowsLibraries, controlDesktop } = await import("./capture.mjs");
+  let desktop;
   const { systemDirectory } = windowsLibraries(process.argv[1]);
   const powershell = win32.join(systemDirectory, "WindowsPowerShell", "v1.0");
   const env = {};
@@ -342,6 +359,10 @@ async function windows() {
   }
   return {
     systemDirectory,
+    current() {
+      desktop ??= controlDesktop();
+      return desktop.current();
+    },
     async resolve(id, signal) {
       const { stdout } = await promisify(execFile)(
         win32.join(powershell, "powershell.exe"),
@@ -362,9 +383,11 @@ async function windows() {
       );
       return JSON.parse(stdout);
     },
-    dispatch(file) {
+    dispatch(file, args) {
+      if (args !== undefined && args !== githubHome)
+        throw Error("不支持此启动参数。");
       return new Promise((resolve, reject) => {
-        const child = spawn(file, [], {
+        const child = spawn(file, args ?? [], {
           shell: false,
           env,
           cwd: win32.dirname(file),
@@ -397,11 +420,60 @@ async function selectFile(host, entry, signal) {
     return path;
 }
 
+// A browser owns its tab/profile selection. Never type into an address bar
+// or let page, model or transcript text supply a command-line argument.
+async function openGitHub(scope, signal, host, grants) {
+  const needsGrant =
+    "请先通过 DSH-Sky 打开并授权 Chrome 或 Edge，再说「打开 GitHub」。";
+  if (!grants) return needsGrant;
+  host ??= await windows();
+  signal.throwIfAborted();
+  const front = host.current();
+  const browser = catalog.find(
+    (entry) =>
+      (entry.id === "chrome" || entry.id === "edge") &&
+      entry.files.includes(front.app.toLowerCase()),
+  );
+  if (!browser) return "请先将 Chrome 或 Edge 切到前台，再说「打开 GitHub」。";
+  await checkTarget(scope, front.app);
+  signal.throwIfAborted();
+  const identity = grants.identify(front.path);
+  if (!grants.allows(identity)) return needsGrant;
+  let file;
+  try {
+    file = await selectFile(host, browser, signal);
+  } catch {
+    signal.throwIfAborted();
+    throw Error("无法核实浏览器安装信息，请检查 Windows 设置。");
+  }
+  signal.throwIfAborted();
+  if (
+    !file ||
+    file.toLowerCase() !== front.path.toLowerCase() ||
+    grants.identify(file).id !== identity.id
+  )
+    throw Error("无法确认前台浏览器的安装位置和发布者，未打开 GitHub。");
+  await checkTarget(scope, front.app);
+  signal.throwIfAborted();
+  if (!grants.allows(identity)) throw Error("应用授权已撤销或程序已更改。");
+  if (!isDeepStrictEqual(front, host.current()))
+    throw Error("前台应用或窗口已改变，任务已停止。");
+  signal.throwIfAborted();
+  try {
+    await host.dispatch(file, githubHome);
+  } catch {
+    throw Error("Windows 未能打开GitHub，请检查应用安装状态。");
+  }
+  return "已请求 " + browser.label + " 打开 GitHub。";
+}
+
 // The desktop checks the installed program before offering to remember it.
 // A submitted JSON object cannot substitute for a local launch intent.
 export async function launch(scope, intent, signal, host, access) {
   if (!pending.delete(intent)) throw Error("请重新输入并确认打开应用的指令。");
   signal.throwIfAborted();
+  if (intent.id === "github")
+    return openGitHub(scope, signal, host, access?.appGrants);
   const entry = catalog.find((app) => app.id === intent.id);
   await checkTarget(scope, entry.files[0]);
   signal.throwIfAborted();

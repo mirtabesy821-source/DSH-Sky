@@ -4,7 +4,7 @@
 
 **Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.11.0-beta.2` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.11.0-beta.3` · [MIT](LICENSE)
 
 > **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges on the white consent card. Select **允许并开始** (Allow and start). Speak when the bar shows “Listening”. Each time you open continuous voice control, the microphone starts immediately if the provider and language still match your saved consent.
 
@@ -43,7 +43,9 @@ Open a long test document with a visible search button and no private content. T
 
 **If transcription fails, the microphone stays on.** The bar shows the reason and interrupted tasks stay paused. For temporary errors such as timeouts or rate limits, the plugin makes up to two more attempts with the same recognizer. Each cloud attempt may incur a charge. Speaking again or stopping cancels pending retries. Retrying transcription never repeats a model prompt or desktop action.
 
-**Try Chrome navigation.** Say `打开 Chrome` (open Chrome) and review the first app prompt. On a page with a link or button named GitHub, say `点击 GitHub` (click GitHub). A unique match that qualifies as ordinary navigation can proceed directly. If the window is temporarily unreadable or a named control is missing or ambiguous, voice control ends the task, clears queued instructions and keeps listening. Check the page and give a fresh command.
+**Open the GitHub home page.** Say `打开谷歌浏览器` (open Chrome) and review the first app prompt. Once Chrome is in the foreground, say `打开 GitHub` (open GitHub) as a separate command. The plugin checks the identity and authorization of the foreground Chrome or Edge browser before asking it to open `https://github.com/`. This command accepts no other URL and does not sign you in. The browser chooses the profile and tab. Check the browser to confirm the page loaded.
+
+**Click a link on the page.** Say `点击 GitHub` (click GitHub) to look for a link or button named GitHub on the current page. A unique match that qualifies as ordinary navigation can proceed directly. If the window is temporarily unreadable or a named control is missing or ambiguous, voice control ends the task, clears queued instructions and keeps listening. Check the page and give a fresh command.
 
 | Intent | Say or press | Result |
 | --- | --- | --- |
@@ -81,6 +83,10 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 ```
 
 ## Validation and benchmarks
+
+### Floating panels and browser navigation in 0.11.0-beta.3
+
+This version fixes a bug that could crash Harness if Windows unloaded a graphics library before a panel redrew after idle time. The [offscreen check](scripts/smoke-dsh-sky-text.mjs) triggers garbage collection in a worker and checks the loaded libraries before the first draw, a redraw and shutdown. Offline checks for `打开 GitHub` cover command handling and the request to the browser. They do not test live page loading.
 
 ### Activation and consent in 0.10.0-beta.2
 
@@ -158,7 +164,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 This compares documented behavior from [OpenAI’s Skydive guide](https://learn.chatgpt.com/docs/features/skydive) and [technical overview](https://openai.com/index/meet-skydive/). We have no head-to-head timing test on the same hardware.
 
-| Experience | DSH-Sky 0.11.0-beta.2 | OpenAI Skydive |
+| Experience | DSH-Sky 0.11.0-beta.3 | OpenAI Skydive |
 | --- | --- | --- |
 | Access | Background plugin for DeepSeek Harness on Windows x64 | ChatGPT desktop app on macOS and Windows |
 | Screen | Controls-only tasks skip screenshots. Visual actions use an on-demand window image. Live Q&A takes up to three frames per turn. | Continuous desktop video, including while actions are running |

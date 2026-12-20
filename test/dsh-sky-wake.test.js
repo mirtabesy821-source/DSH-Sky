@@ -260,6 +260,10 @@ test("typed native control is independent of speech and the ordinary ask route",
   await flush();
   assert.equal(f.sent.at(-1).text, "问题");
   assert.equal(calls.length, 0);
+  action("control", "打开 GitHub");
+  await flush();
+  assert.equal(f.sent.at(-1).text, "打开 GitHub");
+  assert.equal(calls.length, 0);
   action("control", "查看下一页");
   await flush();
   assert.deepEqual(calls, ["查看下一页"]);

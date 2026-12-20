@@ -1,4 +1,4 @@
-import { parseLaunch } from "./actions.mjs";
+import { opensGitHub, parseLaunch } from "./actions.mjs";
 import { clickIndex } from "./engine.mjs";
 
 const lead = /^(?:(?:请|麻烦|帮我|给我|先|再)\s*)+/u;
@@ -85,6 +85,7 @@ export function voiceIntent(raw, previous = "") {
   )
     return { kind: "ask", text: raw.trim() };
   if (force) text = text.replace(explicit, "");
+  if (force && opensGitHub(text)) return { kind: "launch", text, append };
   if (!text) return clarify;
   if (!force && !command.test(text)) {
     if (!replace) return { kind: "ask", text: raw.trim() };
@@ -124,6 +125,11 @@ function taskFailure(plan, error) {
   if (error.code !== undefined) return;
   if (plan.kind === "launch") {
     const app = parseLaunch(plan.text);
+    if (
+      app?.id === "github" &&
+      error.message === "请切换到一个可共享的普通应用窗口后重试。"
+    )
+      return "请将已授权的 Chrome 或 Edge 切到前台";
     if (
       app &&
       error.message ===

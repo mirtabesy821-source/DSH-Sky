@@ -185,6 +185,12 @@ test("ambiguous and missing targets report a safe hint without replay", async (t
 
 test("ordinary control and launch failures end only their task", async (t) => {
   for (const [goal, message, hint] of [
+    ["打开 GitHub", "请切换到一个可共享的普通应用窗口后重试。", /前台.*仍在听/],
+    [
+      "打开 GitHub",
+      "Windows 未能打开GitHub，请检查应用安装状态。",
+      /打开.*仍在听/,
+    ],
     [
       "打开 Chrome",
       "Windows 未能打开Google Chrome，请检查应用安装状态。",

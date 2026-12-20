@@ -7,7 +7,7 @@ import { createVision } from "./vision.mjs";
 import { runControl, createVoiceGrants } from "./control.mjs";
 import { createDialogue } from "./dialogue.mjs";
 import { prepareCuaMcp } from "./cua-mcp.mjs";
-import { parseLaunch, launch, checkTarget } from "./actions.mjs";
+import { parseLaunch, launch, checkTarget, opensGitHub } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
 import { infer, resolveModel } from "./inference.mjs";
 import { labels, captureStates } from "./status.mjs";
@@ -360,6 +360,7 @@ export function createWake(
   }
   async function operate(task, text) {
     task.ctl.signal.throwIfAborted();
+    if (opensGitHub(text)) return ask(task, { text });
     let count = 0,
       total = 0,
       reasoning = 0;

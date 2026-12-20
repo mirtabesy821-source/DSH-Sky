@@ -78,6 +78,9 @@ export function createTextRenderer(koffi, systemDirectory, win) {
     .func(
       "int32_t __stdcall D2D1CreateFactory(uint32_t,const void *,const void *,_Out_ void **)",
     );
+  // Koffi keeps each DLL loaded through its exported function. The raw COM
+  // pointers below cannot keep the DLLs alive across idle worker GC cycles.
+  const libraryOwners = [write, d2d];
   const gdi = koffi.load(path.join(systemDirectory, "gdi32.dll"));
   const readBitmap = gdi.func(
     "int __stdcall GetDIBits(uintptr_t,uintptr_t,uint32_t,uint32_t,_Out_ void *,_Inout_ void *,uint32_t)",
@@ -93,6 +96,7 @@ export function createTextRenderer(koffi, systemDirectory, win) {
     formats.clear();
     if (graphics) com.release(graphics);
     if (factory) com.release(factory);
+    libraryOwners.length = 0;
   }
   try {
     factory = acquire(write, 0, writeId);
