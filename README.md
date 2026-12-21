@@ -30,7 +30,7 @@ Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · 插件 `0.14.0-beta.2` �
 
 ## 快速开始
 
-1. 在 [DeepSeek Harness 桌面版](https://www.deepseek.com/harness/zh/) 配好 DeepSeek 账号模型或官方 API 模型。共享画面需要支持图片的模型。当前版本在私有仓库验证。
+1. 在 [DeepSeek Harness 桌面版](https://www.deepseek.com/harness/zh/) 配好 DeepSeek 账号模型或官方 API 模型。共享画面需要支持图片的模型。当前版本仍在测试。
 2. 解压仓库 ZIP 或使用本地源码。在「插件」页安装第三方插件，选择 [`plugins/dsh-sky`](plugins/dsh-sky) 的绝对路径。该目录应包含 `package.json`、`cordis.patch.yml` 和 `dsh-sky.exe`。Harness 通过链接加载，请保留目录。使用随附程序无需安装 Rust。
 3. 启用 **DSH-Sky** 和内置的「语音输入」「自动电脑操作」，按提示重启。准备支持回声消除的麦克风，建议佩戴耳机。
 4. 在 **设置 → DSH-Sky** 保留默认入口「连续语音操控」，开启「跨应用继续听」。关闭它会阻止连续语音操控。需要语音回复时，打开「朗读回复」并安装本机中文语音包。
@@ -221,7 +221,7 @@ OpenAI 的响应测试从画面出现新信息计到点击。本项目测量指�
 
 ## 参与开发
 
-在仓库根目录使用 Node.js 24 运行插件测试，无需安装独立客户端的依赖。
+在仓库根目录使用 Node.js 24 运行插件测试，无需安装 npm 依赖。
 
 ```sh
 node scripts/test-dsh-sky.js
@@ -231,6 +231,5 @@ node scripts/test-dsh-sky.js
 
 欢迎补充不同应用、系统缩放和窗口遮挡下的复现案例。请附上 Harness 版本、控件类型、操作步骤与预期结果，移除个人文档、录音和密钥。下一步优先验证首次读取提速、非 Office 应用的可靠性，以及从语音结束到界面实际变化的延迟。
 
-<a name="download"></a><a name="build-from-source"></a><a name="choose-a-connection"></a><a name="local-commands"></a><a name="opensky-vs-openai-skydive"></a><a name="frequently-asked-questions"></a>
 
-**上游与许可**　基于 [Saad Kamal 和贡献者的 Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2)，保留 [MIT 许可与原作者版权](LICENSE)。独立客户端的[下载](OPENSKY.md#download)、[构建](OPENSKY.md#build-from-source)、[连接方式](OPENSKY.md#choose-a-connection)、[本地命令](OPENSKY.md#local-commands)、[对比](OPENSKY.md#opensky-vs-openai-skydive)和[常见问题](OPENSKY.md#frequently-asked-questions)见 [Opensky 原版说明](OPENSKY.md)。
+**上游与许可**　基于 [Saad Kamal 和贡献者的 Opensky v0.9.2](https://github.com/saadkamal/opensky/tree/v0.9.2)，保留 [MIT 许可与原作者版权](LICENSE)。

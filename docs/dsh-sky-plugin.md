@@ -1,6 +1,6 @@
 # 开发与验证 DSH-Sky 0.14.0-beta.2
 
-Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。仓库还保留了独立客户端，插件不启动该客户端。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
+Windows x64 插件随源码按 [MIT 许可证](../LICENSE) 分发。本仓库只包含 DSH-Sky 插件源码。运行时使用 Harness 提供的 React、模型、语音、应用拒绝策略和 Windows 版内置的 Koffi。开发插件不需要另装 npm 包。桌面宿主版本为 0.3.0-rc.4，内部扩展接口可能随升级变化。
 
 ## 从源码构建
 

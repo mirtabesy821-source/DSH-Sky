@@ -30,7 +30,7 @@ Open a long test document with a visible search button and no private content. T
 
 ## Quick start
 
-1. Configure a DeepSeek account model or an official DeepSeek API model in [DeepSeek Harness Desktop](https://www.deepseek.com/harness/en/). Window sharing requires a model that accepts images. This build is in private testing.
+1. Configure a DeepSeek account model or an official DeepSeek API model in [DeepSeek Harness Desktop](https://www.deepseek.com/harness/en/). Window sharing requires a model that accepts images. This build is still in testing.
 2. Extract the repository ZIP or use a local checkout. In **Plugins**, install a third-party plugin from the absolute path to [`plugins/dsh-sky`](plugins/dsh-sky). Look for `package.json`, `cordis.patch.yml` and `dsh-sky.exe`. Harness links to this directory, so keep it in place. The bundled binary runs without a Rust installation.
 3. Enable **DSH-Sky**, **语音输入** (Voice input) and **自动电脑操作** (Computer use). Restart if prompted. Use a microphone with echo cancellation. Headphones help prevent feedback.
 4. In **Settings → DSH-Sky**, keep **连续语音操控** (Continuous voice control) as the default mode. It requires **跨应用继续听** (Keep listening across apps). For spoken replies, enable **朗读回复** and install a local Chinese voice.
@@ -221,7 +221,7 @@ OpenAI measures the response from new visual information to a click. This projec
 
 ## Contributing
 
-Run the plugin checks from the repository root with Node.js 24. This command runs without the standalone client’s dependencies.
+Run the plugin checks from the repository root with Node.js 24. This command runs without npm dependencies.
 
 ```sh
 node scripts/test-dsh-sky.js
@@ -231,4 +231,4 @@ node scripts/test-dsh-sky.js
 
 Reports from other apps, display scales and overlapping windows are welcome. Include the Harness version, control type, steps and expected result. Remove personal documents, recordings and secrets. Next priorities are faster initial reads, reliability outside Office and measuring the delay from the end of speech to a visible UI change.
 
-**Credits and license**　Based on [Opensky v0.9.2 by Saad Kamal and contributors](https://github.com/saadkamal/opensky/tree/v0.9.2), with the [MIT license and original copyright](LICENSE). The [original Opensky guide](OPENSKY.md) covers the standalone client, its downloads and demos.
+**Credits and license**　Based on [Opensky v0.9.2 by Saad Kamal and contributors](https://github.com/saadkamal/opensky/tree/v0.9.2), with the [MIT license and original copyright](LICENSE).

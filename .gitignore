@@ -14,3 +14,4 @@ vendor/
 *.key
 coverage/
 preferences.json
+target/
