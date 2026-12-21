@@ -42,6 +42,21 @@ const clarify = {
 // Recognize the request to act, not a sequence of button names. Leave the
 // object, destination and any visual description together for the planner.
 function desktopGoal(text) {
+  const monitored = /^持续观察[，,：:\s]+(.+)$/u.exec(text);
+  if (monitored) {
+    const goal = monitored[1];
+    if (goal.startsWith("持续观察") || readOnlyRequest.test(goal)) return false;
+    return (
+      command.test(goal.replace(/^在当前窗口[，,：:\s]*/u, "")) ||
+      desktopGoal(goal)
+    );
+  }
+  if (
+    /^(?:(?:在)?当前窗口[，,：:\s]*)?(?:右键|双击|按下|长按|拖动|(?:把|将).+拖(?:动到|到|至))/u.test(
+      text,
+    )
+  )
+    return true;
   if (isResultClick(text)) return true;
   if (/^(?:点一下|点选|按一下|往[上下]翻|向[上下]翻).+/u.test(text))
     return true;

@@ -74,22 +74,28 @@ function makePlugin(
       runtimeId,
       lookup,
       closed = false;
+    function stopForSettings() {
+      gesture = voiceEntry = paletteId = undefined;
+      lookup?.abort();
+      current?.abort();
+    }
     const preferences = installPreferences(
       ctx,
       React,
       preferencesCSS,
       () => (provider ? { runtimeId, provider } : null),
       async () => {
-        gesture = voiceEntry = paletteId = undefined;
-        lookup?.abort();
-        current?.abort();
+        stopForSettings();
         await wake.post("revoke");
       },
       async (id) => {
-        gesture = voiceEntry = paletteId = undefined;
-        lookup?.abort();
-        current?.abort();
+        stopForSettings();
         return (await wake.post("revokeApp", {}, { data: { id } })).apps;
+      },
+      async (mode) => {
+        stopForSettings();
+        return (await wake.post("setControlMode", {}, { data: { mode } }))
+          .controlMode;
       },
     );
     const wake = connectWake(
@@ -126,6 +132,7 @@ function makePlugin(
       globalThis,
       (value) => preferences.setConsent(value),
       (apps) => preferences.setApps(apps),
+      (mode) => preferences.setControlMode(mode),
     );
     function same(a, b) {
       return (

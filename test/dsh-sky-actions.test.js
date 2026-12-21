@@ -661,6 +661,45 @@ function fixture() {
   };
 }
 
+test("mode grants cover only the verified executable, manual asks on each launch", async () => {
+  for (const mode of ["auto", "full", "manual"]) {
+    const f = fixture(),
+      prompts = [];
+    let granted;
+    const access = {
+      appGrants: {
+        identify: (path) => ({ path, id: path }),
+        controlMode: () => mode,
+        allows: () => true,
+        allowsControl: (identity, m) => mode === m && granted === identity.id,
+        rememberControl: (identity, m) => {
+          assert.equal(m, mode);
+          assert.notEqual(mode, "manual");
+          granted = identity.id;
+        },
+      },
+      confirm(msg) {
+        prompts.push(msg);
+        return true;
+      },
+    };
+    for (let i = 0; i < 2; i++)
+      await launch(
+        f.scope,
+        parseLaunch("打开微信"),
+        f.controller.signal,
+        f.host,
+        access,
+      );
+    assert.equal(prompts.length, mode === "manual" ? 2 : 1);
+    assert.match(
+      prompts[0],
+      new RegExp(
+        { auto: "自动审查", manual: "无授权", full: "全部权限" }[mode],
+      ),
+    );
+  }
+});
 test("a remembered launch uses one explicit application grant and still honors a later DSH denial", async () => {
   const f = fixture(),
     prompts = [];

@@ -18,24 +18,27 @@ Windows x64 · Built for DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.14.0
 
 > 在 Chrome 中向下滚动一屏
 
-Check the target window and approve access to the controls. Scrolling does not require screenshots. Any button that includes **记住** (remember) also saves ordinary access to this app. Switch back to **连续语音操控** (continuous voice control) when you want to speak.
+The default is **自动审查** (automatic review). The first time you use Chrome, check the program and permissions in the native prompt. Scrolling needs no screenshots. If offered, choose **记住 · 仅控件** (remember, controls only). Switch back to **连续语音操控** (continuous voice control) when you want to speak.
 
 [Installation and upgrades](plugins/dsh-sky/README.md#安装) · [Troubleshooting](plugins/dsh-sky/README.md#排查) · [All modes](plugins/dsh-sky/README.md#在浮窗里能做什么) *(in Chinese)*
 
 ## Autonomous control
 
-Type a task in single computer task mode or say it during continuous voice control. **Start with `自主操控` to approve routine actions once for the task.** Open each app first and leave only one matching window per app. Check the task and the list of apps on the approval card. If the model accepts images, you have two options.
+Type a task in single computer task mode or say it during continuous voice control. Open each app first and leave only one matching window per app. Start with `自主操控` to have the model plan around the specified windows. **The prefix grants no extra permissions.**
 
-| What the plugin can inspect | Choose | Useful for |
+Choose a mode under **Settings → DSH-Sky → 电脑操作权限** (computer control permissions). It applies to launching supported apps and operating their controls. The first time you use each app in a mode, review the scope in the native prompt.
+
+| Mode | After approval | Window screenshots |
 | --- | --- | --- |
-| Control names, roles and states | 仅控件 (controls only) | Finding a named button, switching tabs, scrolling |
-| Controls and screenshots of the target window | 控件＋画面 (controls and images) | Locating an icon, choosing a result by position, checking page changes |
+| 自动审查 (automatic review, default) | Runs verified low-risk actions automatically. Blocks high-risk actions such as sending or deleting, and actions with unclear risk such as a click inferred from coordinates alone. | Choose **记住＋本次画面** or allow images when prompted. Image access expires with the task. |
+| 全部权限 (full access) | Remembers approval for the app. Supported actions run without further prompts, **including high-risk actions such as sending or deleting**. | The initial grant covers necessary screenshots in future tasks. DeepSeek may receive them. Caching and charges may apply. |
+| 无授权 (manual approval) | Confirm each step, including launches, window switches, clicks and typing. The plugin neither saves nor reuses app permissions. | Choose **控件＋画面** for the current task only. |
 
-Approval covers only the confirmed windows and expires when the task ends. **Sending, paying, deleting, clicking by coordinates and actions with unclear consequences still require separate review or are blocked.** Omit `自主操控` for per-app permissions. The model can still plan one step at a time.
+Switching modes ends the current task and clears grants for the previous mode. Older app records remain without gaining additional permissions. **Even with full access, the plugin checks targets, enforces restrictions and stops when you take over.** Microphone access, read-only research, window sharing and clicking a shared highlight each require separate approval.
 
 ### Browser tasks
 
-In Chrome or Edge, open a site with one empty search field and a single button labeled “搜索” or “Search”. This command asks Chrome to search for “keyboard shortcuts”, click Search, open the first result and scroll down one screen. Choose **控件＋画面**.
+In Chrome or Edge, open a site with one empty search field and a single button labeled “搜索” or “Search”. This command asks Chrome to search for “keyboard shortcuts”, click Search, open the first result and scroll down one screen. Choosing a result by position requires a model that accepts images and permission to view the window.
 
 > 自主操控，在 Chrome 搜索「快捷键」，然后点击搜索按钮，点击第一条搜索结果，再向下滚动一屏
 
@@ -49,13 +52,24 @@ This command asks the plugin to read a project name in Chrome and enter it in No
 
 Click inside an empty Notepad editor first, then return to Chrome with the project name in view. The plugin reads the source twice independently. With controls only, the source text must also appear in a control label.
 
-If both readings agree and there is one identifiable, focused, empty field, task approval can cover one verbatim transfer of up to 48 characters of non-sensitive text.
+If both readings agree and there is one identifiable, focused, empty field, the plugin can enter the text verbatim once under the selected mode. Automatic review allows only verified, non-sensitive text of up to 48 characters.
 
-**Fill several fields.** If the source shows static labels such as 项目名：Atlas and 项目编号：P-42, open a form with empty editors bearing the same names. Try “把 Chrome 里的项目名、项目编号分别填入 Form.exe 的同名字段” with the actual destination app. The plugin reads the source twice locally, asks before each write and checks the resulting values.
+**Fill several fields.** If the source shows static labels such as 项目名：Atlas and 项目编号：P-42, open a form with empty editors bearing the same names. Try “把 Chrome 里的项目名、项目编号分别填入 Form.exe 的同名字段” with the actual destination app. Choose **无授权** to review each write. The plugin reads the source twice locally and checks the values after each write. [Multi-field limits](plugins/dsh-sky/README.md#多字段填写) *(in Chinese)*
+
+### Working in the current window
+
+Bring an ordinary app to the foreground. The examples refer to the app’s own notification settings. The plugin cannot directly control the Windows Settings window.
+
+- **For a changing page**, try `持续观察，在当前窗口找到通知设置并打开` (find and open notification settings). While the model plans and verifies, the plugin reads that window’s controls about every 350 ms. With image access, it may also take repeated screenshots. If the page changes during planning, the plugin discards the pending proposal and can replan once the view settles, up to twice per task.
+- **For a gesture or key**, give one command at a time. Try `双击「项目」` (double-click an item), `把「项目」拖到「第二组」` (drag the item to the second group) or `按下 PageDown`. Use unique, visible control names. The plugin follows the selected mode and rechecks both ends of a drag. In manual mode, confirm each end separately. After dispatch, check the result in the app. [Gesture and key limits](plugins/dsh-sky/README.md#手势和按键) *(in Chinese)*
 
 ### How completion is checked
 
-Simple navigation can run locally. When a task needs planning, DeepSeek selects one action based on the current window. The plugin observes the result before asking for the next step. When the model proposes completion, the plugin checks for a dispatched action and a change in the window, then requests a separate read-only review against the original goal. If the evidence is inconclusive, the result stays unverified. The plugin does not automatically repeat clicks or typing.
+Try `电脑操作，在当前窗口开启消息提醒` (enable message notifications). If the app reports a checked, selected or expanded state for a unique target, the plugin checks it first. It skips the click if the state already matches and can recheck a slow response without clicking again.
+
+Simple navigation can run locally. Long tasks keep the latest 32 steps and a short summary of earlier actions. The plugin clears this context when the task ends.
+
+When the model proposes completion, the plugin checks for a dispatched action and a change in the window, then requests a separate read-only review against the original goal. If the evidence is inconclusive, the result stays unverified. The plugin does not automatically repeat clicks or typing.
 
 Computer tasks can continue until completion. Each acknowledged action resets a five-minute inactivity timer. The plugin can read a temporarily empty window again without repeating input. It stops on inactivity, a repeated proposal in the same view or an uncertain outcome. Long tasks may incur additional model charges. Press **Ctrl + Alt + J** to stop.
 
@@ -84,8 +98,8 @@ The spoken command `停止` takes effect after transcription. Stopping cannot un
 ## Permissions and privacy
 
 - **Audio.** Local SenseVoice transcribes on your computer. Cloud transcription sends recordings to DeepSeek and can pick up bystanders. The selected model may receive the transcript in either case.
-- **Windows.** Controls-only access takes no screenshots. The model may still receive the task, app names and control labels. Image access lasts for the current task or sharing session. The model may receive screenshots and Harness may cache them. Cloud transcription, planning and verification can incur charges.
-- **Revocation.** In **Settings → DSH-Sky**, revoke voice consent or remove a grant under **已授权应用** (authorized apps). A saved ordinary grant applies to other windows and browser profiles of the same program. Harness denials still apply.
+- **Windows.** Controls-only access takes no screenshots. The model may still receive the task, app names and control labels. With image access, the model may receive screenshots and Harness may cache them. Cloud transcription, planning and verification can incur charges.
+- **Revocation.** In **Settings → DSH-Sky**, revoke voice consent or remove a grant under **已记住的应用** (remembered apps). A grant covers all windows and browser profiles of the same executable. Changes to its path or contents require fresh approval. Harness denials still apply.
 
 [Permissions and data flow](SECURITY.md#dsh-sky-native-plugin) · [Window sharing and click limits](plugins/dsh-sky/README.md#窗口共享与点击)
 

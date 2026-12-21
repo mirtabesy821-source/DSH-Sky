@@ -1,12 +1,19 @@
 // The authenticated DSH desktop proxy carries only DSH-Sky events.
 // Never reconnect by replaying a capture request after losing the renderer.
-function connectWake(onAction, browser = globalThis, onConsent, onApps) {
+function connectWake(
+  onAction,
+  browser = globalThis,
+  onConsent,
+  onApps,
+  onControlMode,
+) {
   const allowed =
     browser.location?.protocol === "dsh-app:" &&
     browser.location.hostname === "app";
   const life = new AbortController();
   let state = allowed ? "starting" : "unsupported",
     cursor = "",
+    modeRevision = 0,
     retry;
   async function request(method, headers, timeout, body, external) {
     const signal = AbortSignal.any([
@@ -34,6 +41,7 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
   async function poll() {
     try {
       while (!life.signal.aborted) {
+        const revision = modeRevision;
         const data = await request("GET", { "x-dsh-sky-since": cursor }, 11000);
         if (typeof data.cursor !== "string" || !data.cursor)
           throw Error("后台事件无效。");
@@ -42,6 +50,8 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
         state = data.state;
         if (data.consent) onConsent?.(data.consent);
         if (data.apps !== undefined) onApps?.(data.apps);
+        // A long poll opened before a settings change may return its old mode.
+        if (revision === modeRevision) onControlMode?.(data.controlMode);
         if (changed && data.action !== "none") onAction(data);
         if (state === "conflict" || state === "unsupported") return;
       }
@@ -49,17 +59,19 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
       if (life.signal.aborted) return;
       cursor = "";
       state = "offline";
+      onControlMode?.(null);
       onAction({ action: "suspend" });
       retry = setTimeout(poll, 3500);
     }
   }
   if (allowed) void poll();
+  else onControlMode?.(null);
   return {
     getSnapshot: () => state,
     async post(method, event = {}, opts = {}) {
       if (
         state !== "ready" &&
-        !(["revoke", "revokeApp"].includes(method) && allowed)
+        !(["revoke", "revokeApp", "setControlMode"].includes(method) && allowed)
       )
         throw Error(
           state === "conflict"
@@ -88,7 +100,7 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
       }
       // A single desktop task has a host-side inactivity limit. Keep its
       // POST tied to cancellation and the connection, even on long tasks.
-      return request(
+      const response = request(
         "POST",
         headers,
         method === "level" || method === "voiceNotice"
@@ -103,6 +115,12 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
         body,
         opts.signal,
       );
+      if (method !== "setControlMode") return response;
+      try {
+        return await response;
+      } finally {
+        modeRevision++;
+      }
     },
     dispose() {
       life.abort();

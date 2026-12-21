@@ -25,7 +25,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The generated client is out of date.' }
 $files = @(
   'LICENSE', 'README.md', 'client.js', 'cordis.patch.yml', 'icon.svg',
   'locale/en.json', 'locale/zh.json',
-  'control.mjs', 'backend.mjs', 'cua-mcp.mjs', 'cua-window.mjs', 'dsh-sky.exe',
+  'control.mjs', 'control-mode.mjs', 'progress.mjs', 'gestures.mjs', 'observation.mjs', 'backend.mjs', 'cua-mcp.mjs', 'cua-window.mjs', 'dsh-sky.exe',
   'backend/Cargo.toml', 'backend/Cargo.lock', 'backend/src/main.rs', 'backend/src/task.rs',
   'backend/src/uia.rs', 'backend/src/handoff.rs',
   'THIRD-PARTY.txt', 'src/control-voice.js',

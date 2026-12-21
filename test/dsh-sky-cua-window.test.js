@@ -363,6 +363,245 @@ test("a conflicting HWND in a returned observation never reaches the autonomous 
   await assert.rejects(client.observe(signal), /变化/);
 });
 
+test("monitored observations pin the native HWND before reading controls or pixels", async () => {
+  for (const options of [{ monitor: true }, { monitor: true, ...visual }]) {
+    for (const hwnd of [undefined, 42n]) {
+      const { client, state } = fixture({ ...target, hwnd });
+      await assert.rejects(client.observe(signal, target.title, options));
+      assert.equal(state.reads.tree, 0);
+      assert.equal(state.captures, 0);
+      if (!hwnd) assert.equal(state.commands.length, 0);
+    }
+    const { client, state, mcp } = fixture({ ...target, hwnd: 123n });
+    const run = mcp.run;
+    mcp.run = async (...args) => {
+      const blocks = await run(...args);
+      blocks[0].text = blocks[0].text.replace('"123"', '"456"');
+      return blocks;
+    };
+    await assert.rejects(client.observe(signal, target.title, options), /变化/);
+    await assert.rejects(client.act({ kind: "click", id: "1/2/-3" }, signal));
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("monitor keys detect exact movement even when model boxes and pixels agree", async () => {
+  for (const options of [{}, visual]) {
+    const { client, state } = fixture({ ...target, hwnd: 123n });
+    state.windows[0].bounds = { x: 0, y: 0, width: 3000, height: 1800 };
+    const normal = await client.observe(signal, target.title, options);
+    assert.ok(!("layoutKey" in normal));
+    const read = () =>
+      client.observe(signal, target.title, { ...options, monitor: true });
+    const first = await read();
+    assert.match(first.layoutKey, /^[a-f0-9]{64}$/);
+    assert.equal((await read()).layoutKey, first.layoutKey);
+    assert.deepEqual(first.nodes, normal.nodes);
+    state.rows[0] = button.replace("[2,3,", "[3,3,");
+    const moved = await read();
+    assert.deepEqual(moved.nodes, first.nodes);
+    assert.deepEqual(moved.frame, first.frame);
+    assert.notEqual(moved.layoutKey, first.layoutKey);
+    assert.equal(state.captures, options.visual ? 4 : 0);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("monitor keys include the window binding even for an empty tree", async () => {
+  async function read(x) {
+    const { client, state } = fixture({ ...target, hwnd: 123n });
+    state.windows[0].bounds.x = x;
+    state.rows = [];
+    return client.observe(signal, target.title, {
+      monitor: true,
+      allowEmpty: true,
+    });
+  }
+  assert.notEqual((await read(0)).layoutKey, (await read(1)).layoutKey);
+  const { client, state } = fixture({ ...target, hwnd: 123n });
+  await assert.rejects(
+    client.observe(signal, target.title, { monitor: "true" }),
+  );
+  assert.equal(state.commands.length, 0);
+});
+
+test("explicit control states are separate from nodes and never inferred from values or labels", async () => {
+  const { client, state } = fixture();
+  state.rows = [
+    '- [1/1] CheckBox toggleState=Off "通知" patterns=["Toggle"] bounds=[2,3,12,14]',
+    '- [1/2] ListItem selected=true "深色" bounds=[2,20,12,14]',
+    '- [1/3] ComboBox expanded=false "主题" bounds=[2,40,12,14]',
+    '- [1/4] RadioButton checked=true "自动" bounds=[2,60,12,14]',
+    '- [1/5] CheckBox toggleState=Indeterminate "未知" bounds=[2,80,12,14]',
+    '- [1/6] CheckBox "checked=true" = "toggleState=On" bounds=[2,100,12,14]',
+    '- [1/7] CheckBox checked=true "密码" bounds=[2,120,12,14]',
+    '- [1/8] CheckBox disabled checked=true "停用" bounds=[2,140,12,14]',
+    '- [1/9] Edit "备注" = "selected=true private-value" bounds=[2,160,12,14]',
+    '- [1/10] CheckBox checked=true "密 码" bounds=[2,160,12,14]',
+    '- [1/11] CheckBox checked=true "删 除" bounds=[2,160,12,14]',
+  ];
+  for (const options of [{}, visual]) {
+    const screen = await client.observe(signal, target.title, options);
+    assert.deepEqual(screen.states, [
+      { id: "1/1", checked: false },
+      { id: "1/2", selected: true },
+      { id: "1/3", expanded: false },
+      { id: "1/4", checked: true },
+    ]);
+    assert.ok(screen.nodes.every((n) => !("state" in n) && !("checked" in n)));
+    assert.doesNotMatch(
+      JSON.stringify(state.blocks),
+      /private-value|密码|停用/,
+    );
+  }
+});
+
+test("state-dependent clicks reject conflicting or changed evidence even during the capability check", async () => {
+  const { client, state, window } = fixture();
+  const toggle = button.replace("Button ", "Button toggleState=Off ");
+  state.rows = [toggle.replace("Off ", "Off checked=true ")];
+  await assert.rejects(client.observe(signal), /变化/);
+  state.rows = [toggle.replace("Off ", "Indeterminate checked=true ")];
+  await assert.rejects(client.observe(signal), /变化/);
+  state.rows = [toggle];
+  const view = await client.observe(signal);
+  view.states[0].checked = true;
+  const action = { kind: "click", id: "1/2/-3" };
+  assert.equal(client.nativeCenter(action), undefined);
+  window.listActions = async () => {
+    state.rows = [toggle.replace("Off", "On")];
+    return ["Invoke.Invoke"];
+  };
+  await assert.rejects(
+    client.act(action, signal, { nativeAction: assert.fail }),
+    /变化/,
+  );
+  assert.deepEqual(state.calls, []);
+  const { states } = await client.observe(signal);
+  assert.deepEqual(states, [{ id: "1/2/-3", checked: true }]);
+  await client.act(action, signal);
+  assert.deepEqual(state.calls, [["performAction", "1/2/-3", "Invoke.Invoke"]]);
+});
+
+test("a gesture resolves only explicit targets in request order on two fresh, complete reads without arming an action", async () => {
+  const { client, state, window } = fixture({ ...target, hwnd: 123n });
+  state.windows[0].bounds.x = -500;
+  state.rows = [
+    '- [3/1] ListItem "资料" bounds=[-420,10,30,20]',
+    '- [3/2] Text "无关内容" bounds=[-440,40,20,20]',
+    '- [3/3] Button "选项" patterns=["Invoke"] bounds=[-490,60,20,30]',
+  ];
+  const observed = await client.observe(signal);
+  assert.equal(observed.nodes.length, 3);
+  const read = window.getAccessibilityTree;
+  window.getAccessibilityTree = async (options) => {
+    assert.equal(options.maxElements, 10000);
+    assert.equal(options.maxDepth, 100);
+    return read(options);
+  };
+  const get = () =>
+    client.gestureTargets(["选项", "资料"], signal, target.title);
+  const expected = [
+    { id: "3/3", role: "Button", name: "选项", rect: [-490, 60, 20, 30] },
+    { id: "3/1", role: "ListItem", name: "资料", rect: [-420, 10, 30, 20] },
+  ];
+  assert.deepEqual(await get(), expected);
+  assert.doesNotMatch(JSON.stringify(state.blocks), /无关内容/);
+  await assert.rejects(client.act({ kind: "click", id: "3/3" }, signal));
+  assert.deepEqual(await get(), expected);
+  assert.equal(state.reads.tree, 3);
+  assert.equal(state.reads.open, 1);
+  assert.equal(state.captures, 0);
+  assert.deepEqual(state.calls, []);
+});
+
+test("gestures cannot resolve a clipped, covered, sensitive, ambiguous or partial target", async () => {
+  const other = button.replace("1/2/-3", "2/3").replace("选项", "其他");
+  const duplicate = button.replace("1/2/-3", "2/3");
+  for (const [name, ...rows] of [
+    ["选项", '- [1/2] Menu "菜单" bounds=[0,0,280,160]', "  " + button],
+    ["选项", button, other],
+    ["选项", button, other.replace("其他", "删除")],
+    ["选项", button, duplicate.replace("Button", "Button disabled")],
+    ["选项", button, duplicate.replace("选项", "选 项")],
+    ["选项", button, duplicate.replace("Button", "Button unknown=true")],
+    ["选项", button, "[Child list incomplete.]"],
+    ["选项", button, "[Tree truncated.]"],
+    ["选项", " ".repeat(198) + button],
+    ["选项", button.replace("Button", "Button disabled")],
+    ["选项", button.replace("Button", "MenuItem")],
+    ["选项", button.replace("Button", "Text")],
+    ["密码", button.replace("选项", "密码")],
+    ["删除", button.replace("选项", "删除")],
+    ["删 除", button.replace("选项", "删 除")],
+    ["密 码", button.replace("选项", "密 码")],
+    ["选项", button.replace(" patterns=", " isOffscreen=true patterns=")],
+    ["选项", button.replace(" patterns=", " enabled=false patterns=")],
+    ["选项", button.replace("[2,3", "[-2,3")],
+    ["选项", button.replace("[2,3", "[2.5,3")],
+    ["选项", '- [5/6] Document "网页" bounds=[0,10,300,100]', "  " + button],
+  ]) {
+    const { client, state } = fixture({ ...target, hwnd: 123n });
+    state.rows = rows;
+    await assert.rejects(
+      client.gestureTargets([name], signal),
+      rows.join("\n"),
+    );
+    assert.deepEqual(state.calls, []);
+    assert.equal(state.captures, 0);
+  }
+});
+
+test("empty gestures revalidate only the live application and window, never the control tree", async () => {
+  for (const revoke of ["access", "window", "grant", "position"]) {
+    const { client, state } = fixture({ ...target, hwnd: 123n });
+    assert.deepEqual(await client.gestureTargets([], signal), []);
+    assert.equal(state.reads.tree, 0);
+    assert.doesNotMatch(JSON.stringify(state.blocks), /选项|搜索|结果/);
+    if (revoke === "access")
+      state.capabilities.permissions.accessibility = false;
+    if (revoke === "window") state.windows[0].windowId = "99";
+    if (revoke === "grant") state.revoked = true;
+    if (revoke === "position") state.windows[0].bounds.x++;
+    await assert.rejects(client.gestureTargets([], signal));
+    assert.equal(state.reads.open, 1);
+    assert.equal(state.reads.capabilities, 2);
+    assert.equal(state.reads.tree, 0);
+    assert.equal(state.captures, 0);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("gestures require a valid request, a matching HWND and integer bounds inside the native window", async () => {
+  const unbound = fixture();
+  await assert.rejects(unbound.client.gestureTargets([], signal));
+  assert.equal(unbound.state.commands.length, 0);
+  const h = fixture({ ...target, hwnd: 123n });
+  for (const names of [
+    null,
+    new Array(1),
+    [" "],
+    ["x\n"],
+    ["a", "A"],
+    ["a", "b", "c"],
+  ])
+    await assert.rejects(h.client.gestureTargets(names, signal));
+  assert.equal(h.state.commands.length, 0);
+  h.state.windows[0].windowId = "456";
+  await assert.rejects(h.client.gestureTargets(["选项"], signal));
+  assert.equal(h.state.reads.tree, 0);
+  const off = fixture({
+    ...target,
+    hwnd: 123n,
+    x: 30,
+    y: 0,
+    width: 300,
+    height: 180,
+  });
+  off.state.rows = [button];
+  await assert.rejects(off.client.gestureTargets(["选项"], signal));
+});
+
 test("reuse one authorized PTC application object while refreshing windows, capabilities and UIA before every action", async () => {
   const { state, client } = fixture();
   await client.observe(signal);

@@ -87,6 +87,53 @@ function fixture(
   };
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+test("an owner mode change cancels existing work but never creates an app grant", async (t) => {
+  let current = "auto";
+  const f = fixture(undefined, undefined, undefined, {
+    list: () => [],
+    controlMode: () => current,
+    setControlMode(mode) {
+      current = mode;
+      return current;
+    },
+    rememberControl: assert.fail,
+  });
+  t.after(() => f.host.dispose());
+  f.emit("ready");
+  const post = (data, kind) =>
+    f.fetch(
+      f.host.route.path,
+      {
+        method: "POST",
+        headers: {
+          "x-dsh-sky-method": "setControlMode",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(data),
+      },
+      kind,
+    );
+  const snapshot = async () =>
+    (await f.fetch(f.host.route.path, { method: "GET", headers: {} })).json();
+  assert.equal((await snapshot()).controlMode, "auto");
+  assert.equal((await post({ mode: "full" }, "visitor")).status, 403);
+  for (const request of [
+    { mode: "invalid" },
+    { mode: ["full"] },
+    { mode: "full", approved: true },
+    { mode: "full", app: "Example.exe" },
+  ])
+    assert.equal((await post(request)).status, 400);
+  assert.equal(current, "auto");
+  f.emit("wake");
+  await flush();
+  const result = await post({ mode: "full" });
+  assert.equal((await result.json()).controlMode, "full");
+  assert.equal(f.sent.at(-1).value, "close");
+  assert.equal((await snapshot()).controlMode, "full");
+  assert.equal((await post({ mode: "manual" })).status, 200);
+  assert.equal(current, "manual");
+});
 test("only the owner can revoke a remembered app and the web bridge can never enroll it", async (t) => {
   const id = "d".repeat(64);
   const apps = [{ id, app: "chrome.exe" }];

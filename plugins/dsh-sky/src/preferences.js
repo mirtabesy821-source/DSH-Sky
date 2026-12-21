@@ -23,6 +23,17 @@ const modes = {
     "输入任务后点「操作」。留空点击会开麦转写一次，再次说话会停止任务。",
   ],
 };
+const controlModes = {
+  full: [
+    "全部权限",
+    "首次授权应用后，支持的操作无需逐步确认，包括高风险操作。授权涵盖后续必要的窗口截图，DeepSeek 可能接收、缓存这些截图并收取费用。",
+  ],
+  auto: [
+    "自动审查（默认）",
+    "授权后自动执行低风险操作。高风险或无法判定风险的操作会被直接拦截。截图须另选，仅限本次任务。",
+  ],
+  manual: ["无授权", "不沿用已记住的授权，每步操作都需手动确认。"],
+};
 function validMode(mode) {
   return typeof mode === "string" && Object.hasOwn(modes, mode);
 }
@@ -42,7 +53,15 @@ function sameTarget(a, b) {
   );
 }
 
-function installPreferences(ctx, React, css, active, revoke, revokeApp) {
+function installPreferences(
+  ctx,
+  React,
+  css,
+  active,
+  revoke,
+  revokeApp,
+  changeMode,
+) {
   const h = React.createElement;
   const listeners = new Set();
   const initial = { ...defaults, direct: false, consent: "off" };
@@ -134,6 +153,14 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
         throw Error("无效的语音授权状态。");
       if (consent !== state.consent) publish({ ...state, consent });
     },
+    setControlMode(controlMode) {
+      if (
+        typeof controlMode !== "string" ||
+        !Object.hasOwn(controlModes, controlMode)
+      )
+        controlMode = null;
+      if (controlMode !== state.controlMode) publish({ ...state, controlMode });
+    },
     setApps(apps) {
       if (
         !Array.isArray(apps) ||
@@ -168,6 +195,26 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
     const shown = target();
     const matches = sameTarget(shown, bound);
     const blocked = prefs.mode === "unified" && !prefs.background;
+    async function chooseControlMode(event, mode) {
+      if (
+        !event.isTrusted ||
+        !state.controlMode ||
+        state.changingControlMode ||
+        state.controlMode === mode
+      )
+        return;
+      publish({ ...state, changingControlMode: true });
+      warn("");
+      try {
+        store.setControlMode(await changeMode(mode));
+        if (state.controlMode && state.controlMode !== mode)
+          warn("后台未确认所选权限，请核对当前模式。");
+      } catch {
+        store.setControlMode(null);
+      } finally {
+        publish({ ...state, changingControlMode: false });
+      }
+    }
     async function removeApp(id) {
       if (revoking) return;
       setRevoking(true);
@@ -390,12 +437,46 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
       ),
       h(
         "section",
-        { "aria-label": "应用授权" },
-        h("strong", null, "已授权应用"),
+        { "aria-label": "电脑操作权限", role: "radiogroup" },
+        h("h3", null, "电脑操作权限"),
         h(
           "p",
           null,
-          "授权适用于同一程序的所有窗口，包括不同的浏览器配置。撤销会结束当前会话，下次使用时重新询问。",
+          "切换模式会停止当前任务，清除原模式的专属授权。首次使用应用或扩大授权范围时，需在原生浮窗确认。语音和窗口共享需单独授权。",
+        ),
+        prefs.controlMode === null
+          ? h("p", { role: "alert" }, "未能确认电脑操作权限，请检查后台连接。")
+          : !prefs.controlMode &&
+              h("p", { role: "status" }, "正在读取电脑操作权限…"),
+        Object.entries(controlModes).map(([mode, [title, description]]) =>
+          h(
+            "label",
+            { className: "dsh-sky-pref-row", key: mode },
+            h(
+              "span",
+              null,
+              h("strong", null, title),
+              h("small", null, description),
+            ),
+            h("input", {
+              type: "radio",
+              name: "controlMode",
+              value: mode,
+              checked: prefs.controlMode === mode,
+              disabled: !prefs.controlMode || !!prefs.changingControlMode,
+              onChange: (event) => chooseControlMode(event, mode),
+            }),
+          ),
+        ),
+      ),
+      h(
+        "section",
+        { "aria-label": "应用授权" },
+        h("h3", null, "已记住的应用"),
+        h(
+          "p",
+          null,
+          "授权按应用的可执行文件区分，适用于该程序的所有窗口，包括不同的浏览器配置。旧授权不会自动升级为全部权限。撤销会结束当前会话，下次使用时重新询问。",
         ),
         prefs.apps === null
           ? h(
@@ -407,7 +488,7 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
             ? h(
                 "small",
                 null,
-                prefs.apps ? "还没有已授权的应用。" : "正在读取应用授权…",
+                prefs.apps ? "还没有记住的应用。" : "正在读取应用授权…",
               )
             : prefs.apps.map(({ app, id }) => {
                 const duplicate = prefs.apps.some(
@@ -450,7 +531,7 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
         h(
           "p",
           null,
-          "说出或输入「自主操控，把浏览器里的项目名填进记事本」。每条任务先核对应用名单，普通操作只授权一次。高风险操作和坐标点击仍需单独确认。",
+          "说出或输入「自主操控，把浏览器里的项目名填进记事本」。每条任务都会重新核对窗口，按所选权限模式执行。",
         ),
         h(
           "p",
@@ -461,11 +542,6 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
           "p",
           null,
           "模型可收到任务文字、应用名、步骤和控件名。「仅控件」不发送图片。「控件＋画面」可将窗口截图发给 DeepSeek，画面可能含隐私并被缓存。",
-        ),
-        h(
-          "p",
-          null,
-          "每次都会重新核对窗口。同一窗口换页或再次打开已授权应用，普通导航、点击和搜索无需重新授权。敏感操作和坐标点击逐次确认。截图仅限本次任务。",
         ),
         h(
           "p",

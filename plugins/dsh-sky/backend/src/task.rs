@@ -78,6 +78,8 @@ struct Transfer {
 pub struct Task {
     phase: Phase,
     autonomous: bool,
+    review_enabled: bool,
+    pending_review: Option<Value>,
     goal: String,
     app: String,
     nodes: Vec<Value>,
@@ -89,6 +91,7 @@ pub struct Task {
     search_flow: Option<SearchFlow>,
     acted: bool,
     waits: u8,
+    refreshes: u8,
     // A single transfer value, never part of the command or an approval.
     note: Option<String>,
     transfer: Option<Transfer>,
@@ -1294,6 +1297,8 @@ impl Task {
         Self {
             phase: Phase::Idle,
             autonomous: false,
+            review_enabled: false,
+            pending_review: None,
             goal: String::new(),
             app: String::new(),
             nodes: vec![],
@@ -1305,6 +1310,7 @@ impl Task {
             search_flow: None,
             acted: false,
             waits: 0,
+            refreshes: 0,
             note: None,
             transfer: None,
             visited_tabs: vec![],
@@ -1356,8 +1362,12 @@ impl Task {
     }
 
     fn protected(&self, label: &str) -> bool {
+        Self::protected_for(label, self.autonomous)
+    }
+
+    fn protected_for(label: &str, autonomous: bool) -> bool {
         sensitive(label)
-            || (self.autonomous
+            || (autonomous
                 && contains(
                     label,
                     &[
@@ -1376,8 +1386,12 @@ impl Task {
     }
 
     fn risky(&self, label: &str) -> bool {
+        Self::risky_for(label, self.autonomous)
+    }
+
+    fn risky_for(label: &str, autonomous: bool) -> bool {
         high_risk(label)
-            || (self.autonomous
+            || (autonomous
                 && contains(
                     label,
                     &[
@@ -1435,6 +1449,196 @@ impl Task {
                     ],
                 ))
     }
+    // Review uses the stricter vocabulary for both planning modes. This is
+    // independent of the existing hard vetoes and confirmation prompts.
+    fn private_value(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        Self::protected_for(&normalized(text), true)
+            || text.chars().filter(|c| c.is_numeric()).count() >= 6
+            || contains(&lower, &["@", "sk-", "sk_", "ghp_", "github_pat_", "akia"])
+    }
+
+    fn review(&self, kind: &str, name: &str, low: bool, high: bool) -> Option<Value> {
+        if !self.review_enabled {
+            return None;
+        }
+        let key = normalized(name);
+        let private = Self::private_value(name);
+        let label = if private
+            || key.is_empty()
+            || name.encode_utf16().count() > 48
+            || name.contains(['「', '」', '“', '”'])
+        {
+            match kind {
+                "point" => "标记位置",
+                "type" => "输入框",
+                "scroll" => "滚动区域",
+                _ => "目标控件",
+            }
+        } else {
+            name
+        };
+        let risk = if private || high || Self::risky_for(&key, true) {
+            "high"
+        } else if low && (label == name || kind == "scroll") {
+            "low"
+        } else {
+            "unknown"
+        };
+        Some(json!({"kind":kind,"label":label,"risk":risk}))
+    }
+
+    // Mirror observation.mjs stateRequest. A state verb takes precedence
+    // over a generic navigation label, even if the requested flag is missing.
+    fn requested_state(&self, target: &Value) -> Option<bool> {
+        let command = self.goal.strip_suffix('。').unwrap_or(&self.goal);
+        let command = command
+            .strip_prefix('请')
+            .or_else(|| command.strip_prefix("帮我"))
+            .unwrap_or(command);
+        let command = command.strip_prefix("在当前窗口").map_or(command, |s| {
+            s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ','))
+        });
+        let (name, flag, value) = [
+            ("开启", "checked", true),
+            ("启用", "checked", true),
+            ("打开", "checked", true),
+            ("勾选", "checked", true),
+            ("关闭", "checked", false),
+            ("禁用", "checked", false),
+            ("取消勾选", "checked", false),
+            ("展开", "expanded", true),
+            ("收起", "expanded", false),
+            ("选中", "selected", true),
+        ]
+        .into_iter()
+        .find_map(|(verb, flag, value)| {
+            command
+                .strip_prefix(verb)
+                .map(|rest| (rest.trim_start(), flag, value))
+        })?;
+        let wanted = if name.starts_with(['「', '“']) {
+            literal(name)
+        } else {
+            (name.starts_with(char::is_alphanumeric)
+                && plain(name, 64)
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-')))
+            .then_some(name)
+        };
+        Some(wanted.is_some_and(|name| {
+            target["name"] == name
+                && target[flag].as_bool() == Some(!value)
+                && unique(&self.nodes, |n| n["name"] == name).is_some()
+        }))
+    }
+
+    // The host parses a single explicit gesture and verifies its real UIA
+    // endpoints. This query returns no action, coordinates or authorization.
+    fn gesture_review(&mut self, req: &Value) -> Reply {
+        if !self.review_enabled
+            || !self.app.is_empty()
+            || self.count != 0
+            || !self.route.is_empty()
+            || !self.nodes.is_empty()
+            || req.as_object().is_none_or(|o| o.len() != 3)
+        {
+            return Err(UNSAFE);
+        }
+        let count = match req["kind"].as_str() {
+            Some("key") => 0,
+            Some("drag") => 2,
+            Some("rightClick" | "doubleClick" | "hold") => 1,
+            _ => return Err(INVALID),
+        };
+        let names = req["names"]
+            .as_array()
+            .filter(|a| a.len() == count)
+            .ok_or(INVALID)?;
+        let mut seen = HashSet::new();
+        let mut high = false;
+        let mut unknown = false;
+        for value in names {
+            let name = small(value, 24)?;
+            let key = normalized(name);
+            high |= Self::private_value(name)
+                || Self::risky_for(&key, true)
+                || contains(
+                    &key,
+                    &[
+                        "回收站",
+                        "垃圾桶",
+                        "放入废纸篓",
+                        "关机",
+                        "重启",
+                        "recyclebin",
+                        "trash",
+                        "shutdown",
+                        "restart",
+                    ],
+                )
+                || name
+                    .trim_end_matches([' ', '.'])
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "exe"
+                                | "com"
+                                | "bat"
+                                | "cmd"
+                                | "ps1"
+                                | "psm1"
+                                | "psd1"
+                                | "vbs"
+                                | "vbe"
+                                | "js"
+                                | "jse"
+                                | "mjs"
+                                | "cjs"
+                                | "wsf"
+                                | "wsh"
+                                | "hta"
+                                | "py"
+                                | "pyw"
+                                | "jar"
+                                | "sh"
+                                | "lnk"
+                                | "url"
+                                | "msi"
+                                | "msp"
+                                | "msix"
+                                | "appx"
+                                | "reg"
+                                | "scr"
+                                | "cpl"
+                                | "msc"
+                                | "application"
+                                | "dll"
+                                | "docm"
+                                | "xlsm"
+                                | "pptm"
+                        )
+                    });
+            unknown |= !seen.insert(key)
+                || !name.starts_with(char::is_alphanumeric)
+                || name.trim() != name
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '.' | '+' | '-'));
+        }
+        let risk = if high {
+            "high"
+        } else if unknown {
+            "unknown"
+        } else {
+            "low"
+        };
+        self.phase = Phase::Done;
+        Ok(json!({"kind":"gestureReview","risk":risk}))
+    }
+
     // The Windows CUA host may activate an application while binding it
     // after consent, before it returns the first accessibility tree.
     pub fn opening_ribbon(&self) -> bool {
@@ -1624,7 +1828,17 @@ impl Task {
         NativePermit::new(&bound.target, selecting, true, named)
     }
     pub fn step(&mut self, req: Value) -> Reply {
-        let result = self.advance(req);
+        let starting = self.phase == Phase::Idle;
+        let result = self.advance(req).and_then(|mut reply| {
+            if self.review_enabled {
+                if starting {
+                    reply["review"] = json!(true);
+                } else if matches!(reply["kind"].as_str(), Some("confirm" | "execute")) {
+                    reply["review"] = self.pending_review.clone().ok_or(UNSAFE)?;
+                }
+            }
+            Ok(reply)
+        });
         if result.is_err() {
             self.phase = Phase::Stopped;
         }
@@ -1634,6 +1848,7 @@ impl Task {
         match (&self.phase, req["op"].as_str()) {
             (Phase::Idle, Some("start")) => {
                 self.goal = small(&req["goal"], 500)?.trim().to_owned();
+                self.review_enabled = flag(&req, "review")?;
                 // Planning policy is never part of the user's authority. A model-led
                 // task skips shortcut selection, not destination or approval checks.
                 let general = flag(&req, "general")?;
@@ -1673,9 +1888,43 @@ impl Task {
                 }
                 Ok(observation)
             }
+            (Phase::Observe, Some("gestureReview")) => self.gesture_review(&req),
             (Phase::Observe, Some("seen")) => self.observe(&req),
+            // An observation that changed during inference invalidates the
+            // unsubmitted proposal. Never replace an approval or a dispatch.
+            (Phase::Plan, Some("refresh")) => {
+                if self.refreshes >= 2
+                    || !self.route.is_empty()
+                    || self.search_flow.is_some()
+                    || self.note.is_some()
+                    || self.native_seen
+                    || req["app"] != self.app
+                    || flag(&req, "visual")? != self.visual
+                    || flag(&req, "fast")?
+                    || req.get("nativeTabs").is_some()
+                    || req.get("nativeTarget") != self.action_target.as_ref()
+                {
+                    return Err(UNSAFE);
+                }
+                self.refreshes += 1;
+                self.observe(&req)
+            }
             (Phase::Plan, Some("propose")) => self.propose(&req),
-            (Phase::Approval, Some("approve")) => {
+            (Phase::Approval, Some("approve")) if req.as_object().is_some_and(|o| o.len() == 1) => {
+                let action = self.pending.take();
+                self.execute(action)
+            }
+            // A previously granted host policy is distinct from a physical approval.
+            // Neither path accepts a replacement action or a caller's risk rating.
+            (Phase::Approval, Some("authorized"))
+                if self.review_enabled && req.as_object().is_some_and(|o| o.len() == 2) =>
+            {
+                let review = self.pending_review.as_ref().ok_or(UNSAFE)?;
+                match req["mode"].as_str() {
+                    Some("auto") if review["risk"] == "low" => (),
+                    Some("full") => (),
+                    _ => return Err(UNSAFE),
+                }
                 let action = self.pending.take();
                 self.execute(action)
             }
@@ -1684,6 +1933,7 @@ impl Task {
                     flow.acted(&self.pending)?;
                 }
                 self.pending = Value::Null;
+                self.pending_review = None;
                 self.action_target = None;
                 self.native_action = None;
                 self.count += 1;
@@ -1771,6 +2021,15 @@ impl Task {
             }
             if item["scrollable"] == true {
                 record.as_array_mut().unwrap().push(json!("scrollable"));
+            }
+            for attribute in ["checked", "selected", "expanded"] {
+                if let Some(value) = item.get(attribute) {
+                    let state = value.as_bool().ok_or(INVALID)?;
+                    record
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(format!("{attribute}={state}")));
+                }
             }
             if self.visual {
                 if let Some(rect) = item.get("box") {
@@ -2006,6 +2265,8 @@ impl Task {
             return Err(UNSAFE);
         }
         self.last = format!("{} 点击标记 {name} ({x},{y})", self.app);
+        // The visual caption is supplied by the planner, not a trusted node.
+        self.pending_review = self.review("point", "", false, false);
         self.nodes.clear();
         self.pending = json!({"kind":"point","x":x,"y":y});
         self.phase = Phase::Approval;
@@ -2174,24 +2435,15 @@ impl Task {
         }
         let mut action = json!({"kind":kind,"id":target["id"]});
         let risky = self.risky(&label);
+        let low;
+        let mut high = false;
         let mut prompt = None;
         let description = match kind {
             "click" if fields == 2 => {
                 if name.is_empty() || name.chars().count() > 48 {
                     return Err(UNSAFE);
                 }
-                let mut nav = matches!(
-                    role.as_str(),
-                    "tabitem"
-                        | "tab"
-                        | "treeitem"
-                        | "listitem"
-                        | "edit"
-                        | "combobox"
-                        | "searchbox"
-                        | "textbox"
-                        | "scrollbar"
-                ) || matches!(
+                let navigation_label = matches!(
                     label.as_str(),
                     "上一页"
                         | "下一页"
@@ -2225,6 +2477,19 @@ impl Task {
                         | "zoomin"
                         | "zoomout"
                 );
+                let mut nav = navigation_label
+                    || matches!(
+                        role.as_str(),
+                        "tabitem"
+                            | "tab"
+                            | "treeitem"
+                            | "listitem"
+                            | "edit"
+                            | "combobox"
+                            | "searchbox"
+                            | "textbox"
+                            | "scrollbar"
+                    );
                 if result_click.is_some() || stage == Some(SearchStage::Result) {
                     if (stage == Some(SearchStage::Result)
                         && (target["role"] != "Hyperlink" || target.get("box").is_none()))
@@ -2276,6 +2541,7 @@ impl Task {
                         "请核对当前窗口和操作后果。仅这一次点击「{name}」？"
                     ))
                 }
+                let mut revisit = false;
                 if role == "tabitem" && self.route.is_empty() {
                     // The next proposal requires an 'acted' receipt and a fresh
                     // observation, so an unconfirmed tab can never be replayed.
@@ -2289,10 +2555,52 @@ impl Task {
                         && visits > 0
                         && visits > requested_returns(&self.goal, name)
                     {
+                        revisit = true;
                         prompt = Some(format!("已选过「{name}」选项卡。仅这一次再次选择？"));
                     }
                     self.visited_tabs.push((self.app.clone(), name.to_string()));
                 }
+                // A caption beside an Office tab is not a second tab and
+                // cannot become a click target even if its text matches.
+                let clickable = |node: &Value| {
+                    matches!(
+                        node["role"].as_str(),
+                        Some(
+                            "Button"
+                                | "SplitButton"
+                                | "Hyperlink"
+                                | "Edit"
+                                | "MenuItem"
+                                | "TabItem"
+                                | "ComboBox"
+                                | "RadioButton"
+                                | "CheckBox"
+                                | "ListItem"
+                                | "TreeItem"
+                                | "Slider"
+                                | "ScrollBar"
+                                | "Spinner"
+                                | "DataItem"
+                                | "ToggleButton"
+                                | "Switch"
+                        )
+                    )
+                };
+                low = self.review_enabled
+                    && !revisit
+                    && unique(&self.nodes, |n| {
+                        clickable(n)
+                            && n["name"].as_str().is_some_and(|s| normalized(s) == label)
+                    }) == Some(index)
+                    && self.requested_state(target).unwrap_or_else(|| navigation_label
+                        || ordinary_destination(name)
+                        || self.navigation_target() == Some(index)
+                        || self.route.get(self.cursor).is_some_and(|s| s.choice == Choice::Literal)
+                        || self.requested_destination().is_some()
+                        || shortcuts(&self.goal, &self.app).is_some_and(|steps| {
+                            matches!(steps.get(self.count), Some(Shortcut::Click(wanted)) if *wanted == name)
+                        })
+                        || (query.is_some() && search_field(target)));
                 format!("点击 {name}")
             }
             "type" if fields == 3 => {
@@ -2353,18 +2661,32 @@ impl Task {
                 } else {
                     self.note.is_none() && self.goal.contains(text)
                 };
+                let command_field = contains(
+                    &label,
+                    &[
+                        "地址", "命令", "终端", "address", "command", "terminal", "url", "shell",
+                    ],
+                );
+                if self.review_enabled {
+                    high = command_field
+                        || Self::private_value(text)
+                        || Self::risky_for(&normalized(text), true);
+                }
+                low = self.review_enabled
+                    && !uncertain_search
+                    && self.ordinary_text(text)
+                    && unique(&self.nodes, |n| n["focused"] == true) == Some(index)
+                    && (transfer
+                        || (self.note.is_none()
+                            && (query == Some(text)
+                                || shortcut(&self.goal, &self.app, self.count, &self.nodes)
+                                    .is_some_and(|expected| expected == *obj))));
                 if risky
                     || uncertain_search
                     || review_search
                     || !requested
                     || name.is_empty()
-                    || contains(
-                        &label,
-                        &[
-                            "地址", "命令", "终端", "address", "command", "terminal", "url",
-                            "shell",
-                        ],
-                    )
+                    || command_field
                 {
                     if name.chars().count() + text.chars().count() > 49 {
                         return Err("内容过长，无法完整显示确认，请手动输入。");
@@ -2379,6 +2701,7 @@ impl Task {
                     return Err(UNSAFE);
                 }
                 action["lines"] = json!(lines);
+                low = true;
                 format!("滚动 {lines}")
             }
             _ => return Err(INVALID),
@@ -2406,6 +2729,7 @@ impl Task {
                         .is_some_and(|step| step.app.is_some() && step.choice == Choice::Button),
             });
         }
+        self.pending_review = self.review(kind, name, low, high);
         self.nodes.clear();
         if let Some(message) = prompt {
             if message.encode_utf16().count() > 90 {
@@ -2424,6 +2748,307 @@ impl Task {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn reviewed(goal: &str, nodes: Value, proposal: Value) -> Reply {
+        let mut task = Task::new();
+        let start = task.step(json!({"op":"start","goal":goal,"general":true,"review":true}))?;
+        assert_eq!(start["review"], true);
+        task.step(json!({"op":"seen","app":"reader.exe","visual":true,"nodes":nodes}))?;
+        let reply = task.step(json!({"op":"propose","reply":proposal.to_string()}))?;
+        if reply["kind"] == "confirm" {
+            let action = task.step(json!({"op":"approve"}))?;
+            assert_eq!(action["kind"], "execute");
+            assert_eq!(action["review"], reply["review"]);
+        }
+        Ok(reply)
+    }
+
+    #[test]
+    fn authorized_dispatch_checks_the_stored_review_and_never_fakes_an_approval() {
+        let pending = |review: bool, name: &str, goal: &str| {
+            let mut task = Task::new();
+            task.step(json!({"op":"start","goal":goal,"general":true,"review":review}))
+                .unwrap();
+            task.step(json!({"op":"seen","app":"reader.exe","nodes":[{"id":"x","name":name,"role":"Button"}]})).unwrap();
+            let confirm = task
+                .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+                .unwrap();
+            assert_eq!(confirm["kind"], "confirm");
+            task
+        };
+        let auto = json!({"op":"authorized","mode":"auto"});
+        let full = json!({"op":"authorized","mode":"full"});
+        for request in [
+            auto.clone(),
+            json!({"op":"authorized","mode":"all"}),
+            json!({"op":"authorized","mode":"auto","review":{"risk":"low"}}),
+            json!({"op":"approve","mode":"full"}),
+            json!({"op":"approve","review":{"risk":"low"}}),
+        ] {
+            assert!(pending(true, "发送", "点击发送").step(request).is_err());
+        }
+        assert!(pending(false, "发送", "点击发送")
+            .step(full.clone())
+            .is_err());
+        assert!(pending(true, "外观", "帮我看看")
+            .step(auto.clone())
+            .is_err());
+        let mut task = pending(true, "外观", "点击外观");
+        assert_eq!(task.step(auto.clone()).unwrap()["review"]["risk"], "low");
+        assert!(task.step(auto).is_err());
+        let action = pending(true, "发送", "点击发送").step(full).unwrap();
+        assert_eq!(action["review"]["risk"], "high");
+        assert_eq!(action["action"], json!({"kind":"click","id":"x"}));
+    }
+
+    #[test]
+    fn review_is_opt_in_and_bound_to_the_validated_action() {
+        let button = json!([{"id":"x","name":"发送","role":"Button"}]);
+        let click = json!({"action":"click","node":0});
+        let reply = reviewed("点击发送", button.clone(), click.clone()).unwrap();
+        assert_eq!(reply["kind"], "confirm");
+        assert_eq!(
+            reply["review"],
+            json!({"kind":"click","risk":"high","label":"发送"})
+        );
+        assert!(reviewed(
+            "点击发送",
+            button,
+            json!({"action":"click","node":0,"review":{"risk":"low"}})
+        )
+        .is_err());
+        for name in [
+            "删除",
+            "支付",
+            "上传",
+            "下载",
+            "登录",
+            "授权",
+            "Sign In",
+            "Permissions",
+        ] {
+            let nodes = json!([{"id":"x","name":name,"role":"TabItem"}]);
+            let reply = reviewed("查看项目", nodes, click.clone()).unwrap();
+            assert_eq!(reply["review"]["risk"], "high", "{name}");
+        }
+        let mut t = Task::new();
+        assert!(t
+            .step(json!({"op":"start","goal":"下一页","review":"true"}))
+            .is_err());
+        for enabled in [false, true] {
+            let mut t = Task::new();
+            let start = t
+                .step(json!({"op":"start","goal":"下一页","review":enabled}))
+                .unwrap();
+            assert_eq!(start.get("review").is_some(), enabled);
+            let seen = json!({"op":"seen","app":"reader.exe","fast":true,"nodes":[{"id":"x","role":"Button","name":"下一页"}]});
+            let reply = t.step(seen).unwrap();
+            assert_eq!(reply["kind"], "execute");
+            assert_eq!(reply.get("review").is_some(), enabled);
+            if enabled {
+                assert_eq!(reply["review"]["risk"], "low");
+            }
+        }
+    }
+
+    #[test]
+    fn review_requires_a_unique_target_and_never_relies_on_a_visual_guess() {
+        let click = json!({"action":"click","node":0});
+        let button = json!([{"id":"x","name":"外观","role":"Button"}]);
+        assert_eq!(
+            reviewed("点击外观", button.clone(), click.clone()).unwrap()["review"]["risk"],
+            "low"
+        );
+        assert_eq!(
+            reviewed("帮我看看", button, click.clone()).unwrap()["review"]["risk"],
+            "unknown"
+        );
+        let toggle = json!([{"id":"x","name":"通知","role":"CheckBox","checked":false}]);
+        assert_eq!(
+            reviewed("打开通知", toggle.clone(), click.clone()).unwrap()["review"]["risk"],
+            "low"
+        );
+        assert_eq!(
+            reviewed("关闭通知", toggle, click.clone()).unwrap()["review"]["risk"],
+            "unknown"
+        );
+        let tabs = json!([{"id":"a","role":"TabItem","name":"视图"},{"id":"b","role":"TabItem","name":"视 图"}]);
+        assert_eq!(
+            reviewed("点击视图", tabs, click.clone()).unwrap()["review"]["risk"],
+            "unknown"
+        );
+        let caption = json!([{"id":"a","role":"Text","name":"下一页"}]);
+        assert_eq!(
+            reviewed("下一页", caption, click).unwrap()["review"]["risk"],
+            "unknown"
+        );
+        let point = json!({"action":"point","x":23,"y":47,"label":"模型名称"});
+        let reply = reviewed("查看详情", json!([]), point).unwrap();
+        assert_eq!(reply["review"]["kind"], "point");
+        assert_eq!(reply["review"]["risk"], "unknown");
+        assert!(!reply["review"].to_string().contains("模型名称"));
+        let scroll = json!({"action":"scroll","node":0,"lines":-1});
+        let nodes = json!([{"id":"x","role":"Pane","name":"","scrollable":true}]);
+        let reply = reviewed("阅读下文", nodes, scroll).unwrap();
+        assert_eq!(reply["review"]["kind"], "scroll");
+        assert_eq!(reply["review"]["risk"], "low");
+    }
+
+    #[test]
+    fn state_review_requires_the_exact_reported_flag_to_change() {
+        for (goal, name, flag, current, expected) in [
+            (
+                "在当前窗口开启消息提醒",
+                "消息提醒",
+                "checked",
+                false,
+                "low",
+            ),
+            ("请在当前窗口，展开通知", "通知", "expanded", false, "low"),
+            ("帮我收起「通知」。", "通知", "expanded", true, "low"),
+            ("选中列表", "列表", "selected", false, "low"),
+            (
+                "在当前窗口, 禁用消息提醒",
+                "消息提醒",
+                "checked",
+                true,
+                "low",
+            ),
+            ("取消勾选“测试 A”", "测试 A", "checked", true, "low"),
+            ("勾选通知", "通知", "selected", false, "unknown"),
+            ("收起通知", "通知", "expanded", false, "unknown"),
+            ("选中列表", "列表", "selected", true, "unknown"),
+            (
+                "在当前窗口开启消息提醒",
+                "查看",
+                "checked",
+                false,
+                "unknown",
+            ),
+            ("展开查看", "查看", "expanded", true, "unknown"),
+            ("启用权限", "权限", "checked", false, "high"),
+        ] {
+            let nodes = json!([{"id":"x","role":"Button","name":name,(flag):current}]);
+            let result = reviewed(goal, nodes, json!({"action":"click","node":0})).unwrap();
+            assert_eq!(result["review"]["risk"], expected, "{goal}");
+        }
+    }
+
+    fn gesture_task(review: bool) -> Task {
+        let mut task = Task::new();
+        task.step(json!({"op":"start","goal":"双击示例","review":review}))
+            .unwrap();
+        task
+    }
+
+    #[test]
+    fn gesture_review_classifies_both_endpoints_without_issuing_a_permit() {
+        for (kind, names, risk) in [
+            ("key", json!([]), "low"),
+            ("doubleClick", json!(["项目"]), "low"),
+            ("rightClick", json!(["列表"]), "low"),
+            ("hold", json!(["设置"]), "low"),
+            ("drag", json!(["草稿", "资料"]), "low"),
+            ("drag", json!(["草稿", "回收站"]), "high"),
+            ("drag", json!(["Send", "资料"]), "high"),
+            ("doubleClick", json!(["sample.EXE"]), "high"),
+            ("doubleClick", json!(["sample.ps1"]), "high"),
+            ("doubleClick", json!(["sample.js"]), "high"),
+            ("hold", json!(["账号权限"]), "high"),
+            ("rightClick", json!(["密码"]), "high"),
+            ("drag", json!(["草稿", "草 稿"]), "unknown"),
+        ] {
+            let request = json!({"op":"gestureReview","kind":kind,"names":names});
+            let mut task = gesture_task(true);
+            let result = task.step(request.clone()).unwrap();
+            assert_eq!(
+                result,
+                json!({"kind":"gestureReview","risk":risk}),
+                "{names}"
+            );
+            assert_eq!(task.pending, Value::Null);
+            assert!(!task.native_action_pending());
+            assert!(task.step(request).is_err());
+        }
+    }
+
+    #[test]
+    fn gesture_review_rejects_malformed_late_or_model_provided_requests() {
+        let request = json!({"op":"gestureReview","kind":"doubleClick","names":["示例"]});
+        assert!(gesture_task(false).step(request.clone()).is_err());
+        for bad in [
+            json!({"op":"gestureReview","kind":"click","names":["示例"]}),
+            json!({"op":"gestureReview","kind":"key","names":["Tab"]}),
+            json!({"op":"gestureReview","kind":"hold","names":[]}),
+            json!({"op":"gestureReview","kind":"drag","names":["示例"]}),
+            json!({"op":"gestureReview","kind":"rightClick","names":[42]}),
+            json!({"op":"gestureReview","kind":"doubleClick","names":["示例"],"risk":"low"}),
+        ] {
+            assert!(gesture_task(true).step(bad).is_err());
+        }
+        let seen = json!({"op":"seen","app":"reader.exe","nodes":[{"id":"x","role":"Button","name":"下一页"}]});
+        let mut task = gesture_task(true);
+        task.step(seen.clone()).unwrap();
+        assert!(task
+            .step(json!({"op":"propose","reply":request.to_string()}))
+            .is_err());
+        let mut task = gesture_task(true);
+        task.step(seen).unwrap();
+        task.step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+            .unwrap();
+        task.step(json!({"op":"acted"})).unwrap();
+        assert!(task.step(request).is_err());
+    }
+
+    #[test]
+    fn review_acknowledges_ordered_switches_and_checks_only_actionable_names() {
+        let mut t = Task::new();
+        let goal = "在 WINWORD.EXE 点击表示视图的选项卡；然后在 EXCEL.EXE 点击表示数据的选项卡";
+        let start = t
+            .step(json!({"op":"start","goal":goal,"review":true}))
+            .unwrap();
+        assert_eq!(
+            start,
+            json!({"kind":"switch","app":"WINWORD.EXE","review":true})
+        );
+        t.step(json!({"op":"switched"})).unwrap();
+        t.step(json!({"op":"seen","app":"WINWORD.EXE","nodes":[
+            {"id":"text","role":"Text","name":"视图"},
+            {"id":"tab","role":"TabItem","name":"视图"}
+        ]}))
+        .unwrap();
+        let action = t
+            .step(json!({"op":"propose","reply":r#"{"action":"click","node":1}"#}))
+            .unwrap();
+        assert_eq!(action["review"]["risk"], "low");
+        assert_eq!(
+            t.step(json!({"op":"acted"})).unwrap(),
+            json!({"kind":"switch","app":"EXCEL.EXE"})
+        );
+    }
+
+    #[test]
+    fn review_only_allows_exact_ordinary_writes_and_never_copies_values() {
+        for (goal, name, text, risk) in [
+            ("在标题输入春天", "标题", "春天", "low"),
+            ("在标题输入春天", "标题", "春", "unknown"),
+            ("搜索「天气」", "搜索", "天气", "low"),
+            ("搜索「天气」", "消息", "天气", "unknown"),
+            ("输入名字", "邮箱", "名字", "high"),
+            ("输入数字", "标题", "123456", "high"),
+            ("填写信息", "标题", "sk-example", "high"),
+        ] {
+            let nodes =
+                json!([{"id":"a","role":"Edit","name":name,"typeable":true,"focused":true}]);
+            let action = json!({"action":"type","node":0,"text":text});
+            let reply = reviewed(goal, nodes, action).unwrap();
+            assert_eq!(
+                reply["review"],
+                json!({"risk":risk,"kind":"type","label":name}),
+                "{goal}"
+            );
+        }
+    }
 
     #[test]
     fn a_model_claim_is_never_a_receipt_and_only_actions_allow_verification() {
@@ -4526,6 +5151,52 @@ mod tests {
                 "plan",
                 "{goal}"
             );
+        }
+    }
+
+    #[test]
+    fn refresh_replaces_uncommitted_nodes_only_and_preserves_progress() {
+        let mut t = Task::new();
+        t.step(json!({"op":"start","goal":"打开通知","general":true}))
+            .unwrap();
+        let seen = json!({"op":"seen","app":"Reader.exe","visual":true,"nodes":[{"id":"old","role":"CheckBox","name":"通知","checked":false}]});
+        let plan = t.step(seen.clone()).unwrap();
+        assert!(plan["input"].as_str().unwrap().contains("checked=false"));
+        let fresh = json!({"op":"refresh","app":"Reader.exe","visual":true,"nodes":[{"id":"new","role":"TabItem","name":"通知","selected":false,"expanded":true}]});
+        let plan = t.step(fresh.clone()).unwrap();
+        assert!(plan["input"].as_str().unwrap().contains("expanded=true"));
+        assert!(plan["input"].as_str().unwrap().contains("selected=false"));
+        assert_eq!(plan["count"], 0);
+        let action = t
+            .step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+            .unwrap();
+        assert_eq!(action["action"]["id"], "new");
+        t.step(json!({"op":"acted"})).unwrap();
+        t.step(seen).unwrap();
+        assert_eq!(t.step(fresh.clone()).unwrap()["count"], 1);
+        assert!(t.step(fresh).is_err());
+    }
+
+    #[test]
+    fn refresh_cannot_rebind_or_replace_an_approval() {
+        for change in ["app", "mode", "pending", "malformed"] {
+            let mut t = Task::new();
+            t.step(json!({"op":"start","goal":"查看详情","general":true}))
+                .unwrap();
+            let mut req = json!({"op":"seen","app":"Reader.exe","nodes":[{"id":"x","role":"Button","name":"删除"}]});
+            t.step(req.clone()).unwrap();
+            req["op"] = json!("refresh");
+            match change {
+                "app" => req["app"] = json!("Other.exe"),
+                "mode" => req["visual"] = json!(true),
+                "malformed" => req["nodes"][0]["checked"] = json!("yes"),
+                _ => assert_eq!(
+                    t.step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+                        .unwrap()["kind"],
+                    "confirm"
+                ),
+            }
+            assert!(t.step(req).is_err());
         }
     }
 

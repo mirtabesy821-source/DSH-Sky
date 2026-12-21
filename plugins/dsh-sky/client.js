@@ -784,13 +784,20 @@ const { connectWake } = (() => {
 const module = {exports:{}};
 // The authenticated DSH desktop proxy carries only DSH-Sky events.
 // Never reconnect by replaying a capture request after losing the renderer.
-function connectWake(onAction, browser = globalThis, onConsent, onApps) {
+function connectWake(
+  onAction,
+  browser = globalThis,
+  onConsent,
+  onApps,
+  onControlMode,
+) {
   const allowed =
     browser.location?.protocol === "dsh-app:" &&
     browser.location.hostname === "app";
   const life = new AbortController();
   let state = allowed ? "starting" : "unsupported",
     cursor = "",
+    modeRevision = 0,
     retry;
   async function request(method, headers, timeout, body, external) {
     const signal = AbortSignal.any([
@@ -818,6 +825,7 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
   async function poll() {
     try {
       while (!life.signal.aborted) {
+        const revision = modeRevision;
         const data = await request("GET", { "x-dsh-sky-since": cursor }, 11000);
         if (typeof data.cursor !== "string" || !data.cursor)
           throw Error("后台事件无效。");
@@ -826,6 +834,8 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
         state = data.state;
         if (data.consent) onConsent?.(data.consent);
         if (data.apps !== undefined) onApps?.(data.apps);
+        // A long poll opened before a settings change may return its old mode.
+        if (revision === modeRevision) onControlMode?.(data.controlMode);
         if (changed && data.action !== "none") onAction(data);
         if (state === "conflict" || state === "unsupported") return;
       }
@@ -833,17 +843,19 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
       if (life.signal.aborted) return;
       cursor = "";
       state = "offline";
+      onControlMode?.(null);
       onAction({ action: "suspend" });
       retry = setTimeout(poll, 3500);
     }
   }
   if (allowed) void poll();
+  else onControlMode?.(null);
   return {
     getSnapshot: () => state,
     async post(method, event = {}, opts = {}) {
       if (
         state !== "ready" &&
-        !(["revoke", "revokeApp"].includes(method) && allowed)
+        !(["revoke", "revokeApp", "setControlMode"].includes(method) && allowed)
       )
         throw Error(
           state === "conflict"
@@ -872,7 +884,7 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
       }
       // A single desktop task has a host-side inactivity limit. Keep its
       // POST tied to cancellation and the connection, even on long tasks.
-      return request(
+      const response = request(
         "POST",
         headers,
         method === "level" || method === "voiceNotice"
@@ -887,6 +899,12 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
         body,
         opts.signal,
       );
+      if (method !== "setControlMode") return response;
+      try {
+        return await response;
+      } finally {
+        modeRevision++;
+      }
     },
     dispose() {
       life.abort();
@@ -1208,6 +1226,17 @@ const modes = {
     "输入任务后点「操作」。留空点击会开麦转写一次，再次说话会停止任务。",
   ],
 };
+const controlModes = {
+  full: [
+    "全部权限",
+    "首次授权应用后，支持的操作无需逐步确认，包括高风险操作。授权涵盖后续必要的窗口截图，DeepSeek 可能接收、缓存这些截图并收取费用。",
+  ],
+  auto: [
+    "自动审查（默认）",
+    "授权后自动执行低风险操作。高风险或无法判定风险的操作会被直接拦截。截图须另选，仅限本次任务。",
+  ],
+  manual: ["无授权", "不沿用已记住的授权，每步操作都需手动确认。"],
+};
 function validMode(mode) {
   return typeof mode === "string" && Object.hasOwn(modes, mode);
 }
@@ -1227,7 +1256,15 @@ function sameTarget(a, b) {
   );
 }
 
-function installPreferences(ctx, React, css, active, revoke, revokeApp) {
+function installPreferences(
+  ctx,
+  React,
+  css,
+  active,
+  revoke,
+  revokeApp,
+  changeMode,
+) {
   const h = React.createElement;
   const listeners = new Set();
   const initial = { ...defaults, direct: false, consent: "off" };
@@ -1319,6 +1356,14 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
         throw Error("无效的语音授权状态。");
       if (consent !== state.consent) publish({ ...state, consent });
     },
+    setControlMode(controlMode) {
+      if (
+        typeof controlMode !== "string" ||
+        !Object.hasOwn(controlModes, controlMode)
+      )
+        controlMode = null;
+      if (controlMode !== state.controlMode) publish({ ...state, controlMode });
+    },
     setApps(apps) {
       if (
         !Array.isArray(apps) ||
@@ -1353,6 +1398,26 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
     const shown = target();
     const matches = sameTarget(shown, bound);
     const blocked = prefs.mode === "unified" && !prefs.background;
+    async function chooseControlMode(event, mode) {
+      if (
+        !event.isTrusted ||
+        !state.controlMode ||
+        state.changingControlMode ||
+        state.controlMode === mode
+      )
+        return;
+      publish({ ...state, changingControlMode: true });
+      warn("");
+      try {
+        store.setControlMode(await changeMode(mode));
+        if (state.controlMode && state.controlMode !== mode)
+          warn("后台未确认所选权限，请核对当前模式。");
+      } catch {
+        store.setControlMode(null);
+      } finally {
+        publish({ ...state, changingControlMode: false });
+      }
+    }
     async function removeApp(id) {
       if (revoking) return;
       setRevoking(true);
@@ -1575,12 +1640,46 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
       ),
       h(
         "section",
-        { "aria-label": "应用授权" },
-        h("strong", null, "已授权应用"),
+        { "aria-label": "电脑操作权限", role: "radiogroup" },
+        h("h3", null, "电脑操作权限"),
         h(
           "p",
           null,
-          "授权适用于同一程序的所有窗口，包括不同的浏览器配置。撤销会结束当前会话，下次使用时重新询问。",
+          "切换模式会停止当前任务，清除原模式的专属授权。首次使用应用或扩大授权范围时，需在原生浮窗确认。语音和窗口共享需单独授权。",
+        ),
+        prefs.controlMode === null
+          ? h("p", { role: "alert" }, "未能确认电脑操作权限，请检查后台连接。")
+          : !prefs.controlMode &&
+              h("p", { role: "status" }, "正在读取电脑操作权限…"),
+        Object.entries(controlModes).map(([mode, [title, description]]) =>
+          h(
+            "label",
+            { className: "dsh-sky-pref-row", key: mode },
+            h(
+              "span",
+              null,
+              h("strong", null, title),
+              h("small", null, description),
+            ),
+            h("input", {
+              type: "radio",
+              name: "controlMode",
+              value: mode,
+              checked: prefs.controlMode === mode,
+              disabled: !prefs.controlMode || !!prefs.changingControlMode,
+              onChange: (event) => chooseControlMode(event, mode),
+            }),
+          ),
+        ),
+      ),
+      h(
+        "section",
+        { "aria-label": "应用授权" },
+        h("h3", null, "已记住的应用"),
+        h(
+          "p",
+          null,
+          "授权按应用的可执行文件区分，适用于该程序的所有窗口，包括不同的浏览器配置。旧授权不会自动升级为全部权限。撤销会结束当前会话，下次使用时重新询问。",
         ),
         prefs.apps === null
           ? h(
@@ -1592,7 +1691,7 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
             ? h(
                 "small",
                 null,
-                prefs.apps ? "还没有已授权的应用。" : "正在读取应用授权…",
+                prefs.apps ? "还没有记住的应用。" : "正在读取应用授权…",
               )
             : prefs.apps.map(({ app, id }) => {
                 const duplicate = prefs.apps.some(
@@ -1635,7 +1734,7 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
         h(
           "p",
           null,
-          "说出或输入「自主操控，把浏览器里的项目名填进记事本」。每条任务先核对应用名单，普通操作只授权一次。高风险操作和坐标点击仍需单独确认。",
+          "说出或输入「自主操控，把浏览器里的项目名填进记事本」。每条任务都会重新核对窗口，按所选权限模式执行。",
         ),
         h(
           "p",
@@ -1646,11 +1745,6 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
           "p",
           null,
           "模型可收到任务文字、应用名、步骤和控件名。「仅控件」不发送图片。「控件＋画面」可将窗口截图发给 DeepSeek，画面可能含隐私并被缓存。",
-        ),
-        h(
-          "p",
-          null,
-          "每次都会重新核对窗口。同一窗口换页或再次打开已授权应用，普通导航、点击和搜索无需重新授权。敏感操作和坐标点击逐次确认。截图仅限本次任务。",
         ),
         h(
           "p",
@@ -2853,22 +2947,28 @@ function makePlugin(
       runtimeId,
       lookup,
       closed = false;
+    function stopForSettings() {
+      gesture = voiceEntry = paletteId = undefined;
+      lookup?.abort();
+      current?.abort();
+    }
     const preferences = installPreferences(
       ctx,
       React,
       preferencesCSS,
       () => (provider ? { runtimeId, provider } : null),
       async () => {
-        gesture = voiceEntry = paletteId = undefined;
-        lookup?.abort();
-        current?.abort();
+        stopForSettings();
         await wake.post("revoke");
       },
       async (id) => {
-        gesture = voiceEntry = paletteId = undefined;
-        lookup?.abort();
-        current?.abort();
+        stopForSettings();
         return (await wake.post("revokeApp", {}, { data: { id } })).apps;
+      },
+      async (mode) => {
+        stopForSettings();
+        return (await wake.post("setControlMode", {}, { data: { mode } }))
+          .controlMode;
       },
     );
     const wake = connectWake(
@@ -2905,6 +3005,7 @@ function makePlugin(
       globalThis,
       (value) => preferences.setConsent(value),
       (apps) => preferences.setApps(apps),
+      (mode) => preferences.setControlMode(mode),
     );
     function same(a, b) {
       return (
@@ -3287,6 +3388,6 @@ module.exports = { makePlugin, meterLevel, createLevelSender };
 
 return module.exports;
 })();
-return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice,unifiedAudio,runUnified}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n  margin-right: auto;\n}\n.dsh-sky-pref-links,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links {\n  flex-wrap: wrap;\n}\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-preferences button,\n.dsh-sky-preferences select {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 32px;\n  padding: 5px 10px;\n  flex-shrink: 0;\n  max-width: 100%;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-preferences select {\n  appearance: auto;\n  background: var(--pref-fill);\n  padding-right: 6px;\n}\n.dsh-sky-preferences option {\n  color: var(--pref-ink);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences :is(button, select):enabled:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n  border-color: var(--pref-muted);\n}\n.dsh-sky-preferences :is(p, small) {\n  color: var(--pref-muted);\n  font-size: 13px;\n  font-weight: 400;\n  line-height: 19px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences p.dsh-sky-pref-hint {\n  margin: -4px 0 0;\n  padding-bottom: 12px;\n}\n.dsh-sky-preferences section {\n  margin: 16px 0 0;\n  padding: 0 16px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  margin-top: 16px;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n}\n.dsh-sky-preferences label,\n.dsh-sky-preferences summary {\n  cursor: pointer;\n}\n.dsh-sky-pref-row:not(:first-child) {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-preferences details {\n  margin: 10px 0;\n}\n.dsh-sky-preferences summary {\n  display: list-item;\n  padding: 8px 0;\n  font-weight: 500;\n}\n.dsh-sky-preferences summary::marker {\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-row input {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-preferences :is(button, input):disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-preferences button:disabled {\n  color: var(--pref-muted);\n  border-color: transparent;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button, select, summary):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-preferences section {\n    padding: 0 12px;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n  .dsh-sky-pref-row:has(select, button) {\n    align-items: stretch;\n    flex-direction: column;\n    gap: 8px;\n  }\n}\n@container (width < 300px) {\n  .dsh-sky-preferences h2 {\n    width: 100%;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input::after {\n    display: none;\n  }\n}\n");
+return makePlugin(require("react"), {createSpeech, captureVoice, readReply, converse, connectWake, openView, installPreferences,createMedia:()=>createMedia(wasm),realtime,askRealtime,controlVoice,unifiedAudio,runUnified}, ".dsh-sky-wake {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px;\n  border: none;\n  border-radius: 8px;\n  color: inherit;\n  background: transparent;\n  cursor: pointer;\n}\n.dsh-sky-wake:hover,\n.dsh-sky-wake:focus-visible {\n  color: var(--dsr-color-primary, #3d64ed);\n  background: rgba(67, 105, 235, 0.09);\n}\n.dsh-sky-wake span {\n  font-size: 12px;\n  max-width: 16em;\n  white-space: normal;\n  text-align: left;\n}\n",".dsh-sky-preferences {\n  --pref-ink: var(--dsw-alias-label-primary, #202839);\n  --pref-muted: var(--dsw-alias-label-secondary, #566279);\n  --pref-line: var(--dsw-alias-settings-card-stroke, #17244220);\n  --pref-fill: var(--dsw-alias-settings-card-fill, #f8f9fc);\n  --pref-accent: #315ddd;\n  --pref-warning: #9c5208;\n  container-type: inline-size;\n  color: var(--pref-ink);\n  width: 100%;\n  min-width: 0;\n  padding: 8px 0;\n  font-size: 14px;\n  line-height: 1.5;\n  overflow-wrap: anywhere;\n}\n.dsh-sky-preferences,\n.dsh-sky-preferences * {\n  box-sizing: border-box;\n}\n.dsh-sky-preferences :is(h2, h3, strong) {\n  margin: 0;\n  font-weight: 550;\n  color: var(--pref-ink);\n}\n.dsh-sky-preferences h2 {\n  font-size: 18px;\n  line-height: 28px;\n  margin-right: auto;\n}\n.dsh-sky-pref-links,\n.dsh-sky-pref-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n}\n.dsh-sky-pref-links {\n  flex-wrap: wrap;\n}\n.dsh-sky-preferences p[role=\"alert\"] {\n  color: var(--pref-warning);\n}\n.dsh-sky-preferences button,\n.dsh-sky-preferences select {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  min-height: 32px;\n  padding: 5px 10px;\n  flex-shrink: 0;\n  max-width: 100%;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-md, 8px);\n  background: transparent;\n  color: var(--pref-ink);\n  cursor: pointer;\n  font-family: inherit;\n  font-size: 13px;\n}\n.dsh-sky-preferences select {\n  appearance: auto;\n  background: var(--pref-fill);\n  padding-right: 6px;\n}\n.dsh-sky-preferences option {\n  color: var(--pref-ink);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences :is(button, select):enabled:hover {\n  background: var(--dsw-alias-interactive-bg-hover, var(--pref-fill));\n  border-color: var(--pref-muted);\n}\n.dsh-sky-preferences :is(p, small) {\n  color: var(--pref-muted);\n  font-size: 13px;\n  font-weight: 400;\n  line-height: 19px;\n}\n.dsh-sky-preferences p {\n  margin: 8px 0 0;\n}\n.dsh-sky-preferences p.dsh-sky-pref-hint {\n  margin: -4px 0 0;\n  padding-bottom: 12px;\n}\n.dsh-sky-preferences section {\n  margin: 16px 0 0;\n  padding: 0 16px;\n  border: 1px solid var(--pref-line);\n  border-radius: var(--dsw-radius-xl, 14px);\n  background: var(--pref-fill);\n}\n.dsh-sky-preferences h3 {\n  margin-top: 16px;\n  font-size: 14px;\n  line-height: 22px;\n}\n.dsh-sky-pref-row {\n  justify-content: space-between;\n  padding: 12px 0;\n  gap: 20px;\n}\n.dsh-sky-preferences label,\n.dsh-sky-preferences summary {\n  cursor: pointer;\n}\n.dsh-sky-pref-row:not(:first-child) {\n  border-top: 1px solid var(--pref-line);\n}\n.dsh-sky-pref-row strong {\n  font-size: 14px;\n  font-weight: 450;\n}\n.dsh-sky-pref-row small {\n  display: block;\n  margin-top: 3px;\n}\n.dsh-sky-preferences details {\n  margin: 10px 0;\n}\n.dsh-sky-preferences summary {\n  display: list-item;\n  padding: 8px 0;\n  font-weight: 500;\n}\n.dsh-sky-preferences summary::marker {\n  color: var(--pref-muted);\n}\n.dsh-sky-pref-row input[type=\"radio\"] {\n  appearance: auto;\n  accent-color: var(--pref-accent);\n  cursor: pointer;\n  margin: 0;\n  width: 18px;\n  height: 18px;\n  flex-shrink: 0;\n}\n.dsh-sky-pref-row input[type=\"checkbox\"] {\n  appearance: none;\n  cursor: pointer;\n  margin: 0;\n  width: 34px;\n  height: 20px;\n  padding: 3px;\n  flex-shrink: 0;\n  border-radius: 10px;\n  border: none;\n  background: color-mix(in srgb, var(--pref-ink) 32%, transparent);\n}\n.dsh-sky-pref-row input[type=\"checkbox\"]::after {\n  content: \"\";\n  display: block;\n  background: white;\n  width: 14px;\n  height: 14px;\n  border-radius: 50%;\n  box-shadow: 0 1px 2px #0002;\n}\n.dsh-sky-pref-row input[type=\"checkbox\"]:checked {\n  background: var(--pref-accent);\n}\n.dsh-sky-pref-row input[type=\"checkbox\"]:checked::after {\n  transform: translateX(14px);\n}\n.dsh-sky-pref-row:has(input:disabled),\n.dsh-sky-preferences :is(button, input):disabled {\n  cursor: not-allowed;\n}\n.dsh-sky-preferences button:disabled {\n  color: var(--pref-muted);\n  border-color: transparent;\n}\n.dsh-sky-pref-row input:disabled {\n  opacity: 0.45;\n}\n.dsh-sky-preferences :is(input, button, select, summary):focus-visible {\n  outline: 2px solid var(--pref-accent);\n  outline-offset: 3px;\n}\n@container (width < 390px) {\n  .dsh-sky-preferences section {\n    padding: 0 12px;\n  }\n  .dsh-sky-pref-row {\n    gap: 12px;\n  }\n  .dsh-sky-pref-row:has(select, button) {\n    align-items: stretch;\n    flex-direction: column;\n    gap: 8px;\n  }\n}\n@container (width < 300px) {\n  .dsh-sky-preferences h2 {\n    width: 100%;\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .dsh-sky-preferences {\n    --pref-ink: var(--dsw-alias-label-primary, #eef2fa);\n    --pref-muted: var(--dsw-alias-label-secondary, #bac4d9);\n    --pref-line: var(--dsw-alias-settings-card-stroke, #ced9ff25);\n    --pref-fill: var(--dsw-alias-settings-card-fill, #242936);\n    --pref-accent: #779bff;\n    --pref-warning: #f9bb71;\n  }\n}\n@media (forced-colors: active) {\n  .dsh-sky-pref-row input[type=\"checkbox\"] {\n    appearance: auto;\n  }\n  .dsh-sky-pref-row input[type=\"checkbox\"]::after {\n    display: none;\n  }\n}\n");
 }
 });

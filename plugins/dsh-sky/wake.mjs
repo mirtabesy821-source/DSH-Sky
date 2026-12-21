@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
 import { createVoiceConsent, voiceIdentity } from "./voice-consent.mjs";
 import { createAppGrants } from "./app-grants.mjs";
+import { isControlMode } from "./control-mode.mjs";
 import { createVision } from "./vision.mjs";
 import { runControl, createVoiceGrants } from "./control.mjs";
 import { createDialogue } from "./dialogue.mjs";
@@ -777,6 +778,8 @@ export function createWake(
           const data = { ...value, consent: saved };
           if (appGrants) {
             try {
+              if (appGrants.controlMode)
+                data.controlMode = appGrants.controlMode();
               data.apps = appGrants.list();
             } catch {
               data.apps = null;
@@ -811,6 +814,27 @@ export function createWake(
       }
       if (req.method !== "POST") return reply(405);
       const method = req.headers["x-dsh-sky-method"];
+      if (method === "setControlMode" && appGrants?.setControlMode) {
+        try {
+          const data = await readRequest(req, 128);
+          if (Object.keys(data).length !== 1 || !isControlMode(data.mode))
+            return reply(400);
+          if (closed || peer.signal.aborted) return reply(409);
+          if (appGrants.controlMode() !== data.mode) {
+            // Revoke any in-flight task before publishing the new mode. No
+            // application identity or approval can be supplied by the UI.
+            try {
+              appGrants.setControlMode(data.mode);
+            } finally {
+              if (desk) close();
+              else notify("none");
+            }
+          }
+          return reply(200, { controlMode: appGrants.controlMode() });
+        } catch (error) {
+          return reply(422, { message: diagnostic(error) });
+        }
+      }
       if (method === "revokeApp" && appGrants) {
         try {
           const data = await readRequest(req, 128);

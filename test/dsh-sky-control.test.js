@@ -170,6 +170,12 @@ test(
         },
       };
     };
+    const infer = f.deps.infer;
+    let lastPlan;
+    f.deps.infer = async (scope, params) => {
+      if (!params.verification) lastPlan = JSON.parse(params.text);
+      return infer(scope, params);
+    };
     f.onModel = () => t.mock.timers.tick(45000);
     for (let i = 0; i < 40; i++)
       f.outputs.push({ action: "scroll", node: 0, lines: -1 });
@@ -179,8 +185,116 @@ test(
     );
     assert.match(await f.run(), /已核对.*第41页/);
     assert.equal(f.execute.length, 40);
+    assert.equal(lastPlan.steps.length, 32);
+    assert.equal(lastPlan.progress.total, 40);
+    assert.equal(lastPlan.progress.receipts.scroll, 40);
+    assert.equal(lastPlan.progress.changes, 40);
+    assert.equal(lastPlan.progress.stages[0].step, 1);
     assert.equal(f.connections, 1);
     assert.equal(f.reviews.length, 1);
+  },
+);
+
+function toggleHarness(t, read) {
+  const f = harness(t);
+  f.options.text = "电脑操作，在当前窗口开启消息提醒";
+  f.located = { kind: "found", target: example, foreground: true };
+  const open = f.deps.window;
+  f.deps.window = (...args) => {
+    const view = open(...args);
+    return {
+      ...view,
+      async observe(...params) {
+        await view.observe(...params);
+        assert.equal(params[2].preferredName, "消息提醒");
+        const id = f.replace && f.execute.length ? "other" : "opt";
+        if (f.ambiguous)
+          return {
+            nodes: ["opt", "other"].map((id) => ({
+              id,
+              role: "CheckBox",
+              name: "消息提醒",
+            })),
+            states: [{ id, checked: false }],
+          };
+        return {
+          nodes: [
+            {
+              id,
+              role: "CheckBox",
+              name: "消息提醒",
+              focused: !!f.execute.length,
+            },
+          ],
+          states: [{ id, checked: read(f) }],
+        };
+      },
+    };
+  };
+  f.outputs.push(
+    { action: "click", node: 0 },
+    { action: "done", status: "completed", message: "已开启" },
+    { status: "verified", evidence: "消息提醒已开启" },
+  );
+  return f;
+}
+test(
+  "a satisfied explicit state request never toggles it off",
+  windows,
+  async (t) => {
+    const f = toggleHarness(t, () => true);
+    assert.match(await f.run(), /目标状态.*未操作/);
+    assert.deepEqual(f.execute, []);
+    assert.equal(f.submissions, undefined);
+  },
+);
+test("an ambiguous named toggle never reaches a click", windows, async (t) => {
+  const f = toggleHarness(t, () => false);
+  f.ambiguous = true;
+  assert.match(await f.run(), /同名/);
+  assert.deepEqual(f.execute, []);
+  assert.equal(f.submissions, undefined);
+});
+test(
+  "a stale or replaced toggle vetoes a claimed success despite focus changing",
+  windows,
+  async (t) => {
+    for (const replace of [false, true]) {
+      const f = toggleHarness(t, () => replace);
+      f.replace = replace;
+      if (replace) f.options.text = "电脑操作，在当前窗口关闭消息提醒";
+      assert.match(await f.run(), /尚未核实|无法核对/);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.submissions.length, 1);
+      assert.ok(f.observation <= 5);
+    }
+  },
+);
+test(
+  "a slow toggle settles through read-only checks without another click",
+  windows,
+  async (t) => {
+    const f = toggleHarness(t, (f) => f.observation >= 4);
+    assert.match(await f.run(), /已核对结果/);
+    assert.equal(f.observation, 4);
+    assert.equal(f.execute.length, 1);
+  },
+);
+test(
+  "checked status changes are visible to the planner and the independent verifier",
+  windows,
+  async (t) => {
+    const f = toggleHarness(t, (f) => !!f.execute.length);
+    const infer = f.deps.infer;
+    f.deps.infer = async (scope, params) => {
+      const input = JSON.parse(params.text);
+      assert.ok(input.elements[0].includes("checked=" + !!f.execute.length));
+      if (params.verification) assert.ok(!input.progress);
+      return infer(scope, params);
+    };
+    assert.match(await f.run(), /已核对结果/);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.reviews.length, 2);
   },
 );
 
@@ -248,6 +362,632 @@ function crossApp(t) {
   };
   return f;
 }
+
+// The production store also fingerprints the executable. This fake lets the
+// tests change mode or revoke an app synchronously between two guard checks.
+function controlGrants(mode = "auto") {
+  const trusted = new Set();
+  return {
+    mode,
+    controlMode() {
+      return this.mode;
+    },
+    identify: (path) => ({ id: path, path }),
+    allows: () => true,
+    allowsControl(identity, requested) {
+      return (
+        this.mode === requested && mode !== "manual" && trusted.has(identity.id)
+      );
+    },
+    rememberControl(identity, requested) {
+      assert.notEqual(mode, "manual");
+      assert.equal(this.mode, requested);
+      trusted.add(identity.id);
+    },
+    revoke() {
+      trusted.clear();
+    },
+  };
+}
+test(
+  "application modes review gestures once, without waiting for each endpoint",
+  windows,
+  async (t) => {
+    for (const mode of ["auto", "full", "manual"]) {
+      const grants = controlGrants(mode);
+      for (const [i, text] of [
+        "双击项目",
+        "右键点击「项目」",
+        "把项目拖到第二组",
+        "按下 PageDown",
+      ].entries()) {
+        const f = gestureHarness(t, text);
+        f.options.appGrants = grants;
+        assert.match(await f.run(), /已投递/);
+        assert.equal(f.execute.length, 1);
+        assert.equal(
+          f.reviews.length,
+          mode === "manual" ? (i === 2 ? 3 : 2) : i ? 0 : 1,
+        );
+        if (i === 0)
+          assert.match(
+            f.reviews[0],
+            new RegExp(
+              { auto: "自动审查", manual: "无授权", full: "全部权限" }[mode],
+            ),
+          );
+        if (mode !== "manual") assert.equal(f.marks, undefined);
+      }
+    }
+  },
+);
+test(
+  "auto rejects unsafe gestures and never dispatches after grant revocation",
+  windows,
+  async (t) => {
+    for (const text of [
+      "双击「发送」",
+      "双击确定",
+      "长按允许",
+      "右键点击发布",
+      "把项目拖到回收站",
+      "双击任务.ps1",
+      "双击Ａｇｒｅｅ",
+      "双击重置",
+      "把归档拖到第二组",
+    ]) {
+      const hazard = gestureHarness(t, text);
+      hazard.options.appGrants = controlGrants();
+      await assert.rejects(hazard.run(), /自动审查/);
+      assert.equal(hazard.execute.length, 0);
+      assert.deepEqual(hazard.reviews, []);
+    }
+    for (const change of ["revoke", "mode", "move"]) {
+      const f = gestureHarness(t, "双击项目");
+      const grants = (f.options.appGrants = controlGrants("full"));
+      const make = f.deps.gesture;
+      f.deps.gesture = () => {
+        const driver = make();
+        const capture = driver.captureFocus;
+        driver.captureFocus = (...args) => {
+          capture(...args);
+          if (change === "revoke") grants.revoke();
+          if (change === "mode") grants.mode = "manual";
+          if (change === "move") f.moved = true;
+        };
+        return driver;
+      };
+      await assert.rejects(f.run());
+      assert.equal(f.execute.length, 0);
+    }
+  },
+);
+test(
+  "a mode grant covers ordinary steps, full alone can skip a send review",
+  windows,
+  async (t) => {
+    for (const mode of ["auto", "full", "manual"]) {
+      const f = voiceWindow(t);
+      f.options.appGrants = controlGrants(mode);
+      await f.run();
+      assert.equal(f.reviews.length, mode === "manual" ? 2 : 1);
+      f.options.text = "点击发送";
+      if (mode === "auto") {
+        await assert.rejects(f.run(), /自动审查/);
+        assert.equal(f.execute.length, 1);
+        assert.equal(f.reviews.length, 1);
+      } else {
+        await f.run();
+        assert.equal(f.execute.length, 2);
+        assert.equal(f.reviews.length, mode === "manual" ? 4 : 1);
+      }
+    }
+  },
+);
+test(
+  "manual review covers every ordered click and foreground switch",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    f.options.appGrants = controlGrants("manual");
+    await f.run();
+    assert.equal(f.execute.length, 3);
+    assert.equal(f.reviews.filter((msg) => msg.includes("切换到")).length, 2);
+    assert.equal(f.reviews.filter((msg) => msg.includes("仅这一步")).length, 3);
+  },
+);
+test(
+  "manual rejects the next action without dispatch or model retries",
+  windows,
+  async (t) => {
+    const f = voiceWindow(t);
+    f.options.appGrants = controlGrants("manual");
+    f.options.confirm = async (msg, opts) => !!opts.appGrant;
+    await assert.rejects(f.run(), /取消/);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "an approved auto toggle uses a bound low-risk decision, not a synthetic approval",
+  windows,
+  async (t) => {
+    const f = toggleHarness(t, (f) => !!f.execute.length);
+    f.options.appGrants = controlGrants();
+    const operations = [];
+    const make = f.deps.backend;
+    f.deps.backend = (opts) => {
+      const rust = make(opts);
+      return {
+        ...rust,
+        request: async (data) => {
+          operations.push(data.op);
+          return rust.request(data);
+        },
+      };
+    };
+    assert.match(await f.run(), /已核对结果/);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.reviews.length, 1);
+    assert.equal(operations.includes("approve"), false);
+    assert.equal(operations.includes("authorized"), true);
+  },
+);
+test(
+  "a denied destination grant prevents even the switch to that app",
+  windows,
+  async (t) => {
+    for (const mode of ["full", "auto"]) {
+      const f = crossApp(t);
+      const grants = (f.options.appGrants = controlGrants(mode));
+      grants.rememberControl(grants.identify(example.path), mode);
+      f.options.confirm = async () => false;
+      await assert.rejects(f.run());
+      assert.equal(f.activated, undefined);
+      assert.equal(f.execute.length, 1);
+    }
+  },
+);
+test(
+  "full can reuse the declared visual grant, auto vetoes coordinates and manual marks them",
+  windows,
+  async (t) => {
+    for (const mode of ["auto", "manual", "full"]) {
+      const grants = controlGrants(mode);
+      for (const first of [true, false]) {
+        const f = harness(t);
+        f.vision = true;
+        f.options.appGrants = grants;
+        f.options.text = "找出圆形图标并打开";
+        f.options.confirm = async (msg, opts) => {
+          f.reviews.push(msg);
+          if (mode === "full") {
+            assert.match(msg, /全部权限.*发送.*删除.*截图/);
+            assert.equal(opts.offerVisual, false);
+          }
+          return opts.offerVisual ? "visual" : true;
+        };
+        f.outputs.push(
+          { action: "point", x: 530, y: 500, label: "圆形图标" },
+          done,
+        );
+        if (mode === "auto") await assert.rejects(f.run(), /自动审查/);
+        else await f.run();
+        assert.equal(f.execute.length, mode === "auto" ? 0 : 1);
+        assert.equal(
+          f.reviews.length,
+          mode === "manual" ? 2 : mode === "auto" || first ? 1 : 0,
+        );
+        assert.equal(!!f.marks, mode === "manual");
+      }
+    }
+  },
+);
+test(
+  "an unavailable risk classifier or modified grant cannot fall back to a click",
+  windows,
+  async (t) => {
+    for (const issue of ["startup", "review", "revoked"]) {
+      const f = voiceWindow(t);
+      const grants = (f.options.appGrants = controlGrants());
+      const make = f.deps.backend;
+      f.deps.backend = (opts) => {
+        const rust = make(opts);
+        return {
+          ...rust,
+          request: async (data) => {
+            const result = await rust.request(data);
+            if (data.op === "start" && issue === "startup")
+              delete result.review;
+            if (result.kind === "execute") {
+              if (issue === "review") delete result.review;
+              if (issue === "revoked") grants.revoke();
+            }
+            return result;
+          },
+        };
+      };
+      await assert.rejects(f.run());
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
+  "autonomous wording cannot elevate access or permit ambiguous steps",
+  windows,
+  async (t) => {
+    for (const mode of ["auto", "manual", "full"]) {
+      const f = harness(t);
+      f.options.text = "自主操控，在当前窗口检查情况";
+      f.located = { kind: "found", target: example, foreground: true };
+      f.options.appGrants = controlGrants(mode);
+      f.outputs.push({ action: "click", node: 1 }, done);
+      if (mode === "auto") await assert.rejects(f.run(), /自动审查/);
+      else await f.run();
+      assert.equal(f.execute.length, mode === "auto" ? 0 : 1);
+      assert.equal(f.reviews.length, mode === "manual" ? 2 : 1);
+    }
+  },
+);
+function gestureHarness(t, text) {
+  const f = harness(t);
+  f.options.text = text;
+  f.vision = true;
+  f.deps.infer = () => assert.fail("a local gesture must not use a model");
+  f.located = { kind: "found", target: example, foreground: true };
+  f.reads = 0;
+  let preflight;
+  f.deps.gesture = () => {
+    const driver = async (target, action, { check, recheckTargets }) => {
+      await check();
+      assert.equal(typeof recheckTargets, "function");
+      if (action.kind === "doubleClick") {
+        if (f.replacedBetweenClicks) f.moved = true;
+        await recheckTargets();
+      }
+      assert.deepEqual({ target, action }, preflight);
+      f.execute.push(action);
+      return { dispatched: true };
+    };
+    driver.captureFocus = (target, action) => {
+      preflight = { target, action };
+    };
+    return driver;
+  };
+  f.deps.window = (client) => ({
+    async observe(signal, title, options) {
+      await client.beforeRun();
+      assert.equal(options.visual, false);
+      f.postRead = true;
+      return { nodes: [] };
+    },
+    async gestureTargets(names, signal, title) {
+      assert.equal(title, example.title);
+      await client.beforeRun();
+      if (!f.reads) assert.ok(await client.elicit());
+      f.reads++;
+      return names.map((name, i) => ({
+        name,
+        id: f.moved && f.reads > 1 ? "other" : "opt" + i,
+        role: "ListItem",
+        rect: [100 + 100 * i, 120, 40, 20],
+      }));
+    },
+  });
+  return f;
+}
+
+function watchHarness(t, visual = true) {
+  const f = harness(t);
+  f.options.text = "持续观察，在当前窗口找到通知设置并打开";
+  f.vision = true;
+  const review = f.options.confirm;
+  f.options.confirm = async (msg, opts) => {
+    await review(msg, opts);
+    return visual && opts.offerVisual ? "visual" : true;
+  };
+  f.located = { kind: "found", target: example, foreground: true };
+  f.page = "旧设置";
+  f.frames = [];
+  f.plans = [];
+  const open = f.deps.window;
+  f.deps.window = (...args) => {
+    const api = open(...args);
+    return {
+      ...api,
+      async observe(...params) {
+        const s = await api.observe(...params);
+        assert.equal(params[2].monitor, true);
+        if (f.exact && !f.execute.length)
+          assert.equal(params[2].preferredName, f.exact);
+        if (!f.missingLayout) s.layoutKey = (f.layout ?? "a").repeat(64);
+        const name = f.execute.length ? "通知已启用" : f.page;
+        if (params[2]?.visual) {
+          f.frames.push(f.image ?? name);
+          s.frame.data = f.image ?? name;
+        }
+        s.nodes = [{ role: "Button", id: name, name }];
+        f.onRead?.();
+        return s;
+      },
+    };
+  };
+  f.deps.infer = async (_, p) => {
+    await p.beforeSubmit();
+    const input = JSON.parse(p.text);
+    f.plans.push(input);
+    assert.equal(p.frames.length, visual ? 1 : 0);
+    if (p.verification) {
+      f.onVerdict?.();
+      return JSON.stringify({ status: "verified", evidence: "通知已启用" });
+    }
+    if (!f.execute.length) await f.duringPlan?.(p);
+    return JSON.stringify(
+      f.execute.length
+        ? { action: "done", status: "completed", message: "完成" }
+        : { action: "click", node: 0 },
+    );
+  };
+  return f;
+}
+
+test(
+  "watch mode discards stale proposals and only operates on the new stable view",
+  windows,
+  async (t) => {
+    for (const visual of [true, false]) {
+      const f = watchHarness(t, visual);
+      f.duringPlan = () => {
+        f.page = "新设置";
+      };
+      assert.match(await f.run(), /已核对结果/);
+      assert.deepEqual(
+        f.plans.slice(0, 2).map((p) => p.elements[0][2]),
+        ["旧设置", "新设置"],
+      );
+      assert.equal(f.plans[1].refreshes, 1);
+      assert.deepEqual(f.plans[1].steps, []);
+      assert.deepEqual(
+        f.execute.map((a) => a.id),
+        ["新设置"],
+      );
+      assert.equal(f.plans[2].progress.total, 1);
+      assert.equal(f.reviews.length, 2);
+      if (!visual) assert.equal(f.frames.length, 0);
+    }
+  },
+);
+test(
+  "watch mode never replans after a refusal or invalid reply",
+  windows,
+  async (t) => {
+    for (const reply of [
+      '{"action":"done","status":"blocked","message":"停止"}',
+      '{"action":"done","status":"uncertain","message":"未知"}',
+      "{}",
+      "bad",
+    ]) {
+      const f = watchHarness(t, false);
+      const infer = f.deps.infer;
+      f.duringPlan = () => {
+        f.page = "新设置";
+      };
+      f.deps.infer = async (...args) => {
+        await infer(...args);
+        return reply;
+      };
+      assert.match(await f.run(), /尚未核实|受阻|丢弃/);
+      assert.equal(f.plans.length, 1);
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
+  "watch mode samples during inference and never treats transient motion as permission",
+  windows,
+  async (t) => {
+    const f = watchHarness(t);
+    const sampled = Promise.withResolvers();
+    f.duringPlan = async (p) => {
+      if (f.plans.length !== 1) return;
+      f.image = "moving";
+      f.onRead = () => {
+        f.onRead = undefined;
+        sampled.resolve();
+      };
+      await sampled.promise;
+      f.image = "旧设置";
+      await p.beforeSubmit();
+      f.sentStale = true;
+    };
+    assert.match(await f.run(), /尚未核实|变化|不稳定/);
+    assert.ok(f.frames.includes("moving"));
+    assert.equal(f.sentStale, undefined);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "watch mode binds the exact name and private layout on every controls-only read",
+  windows,
+  async (t) => {
+    const f = watchHarness(t, false);
+    f.exact = "旧设置";
+    f.options.text = "持续观察，在当前窗口，点击「旧设置」";
+    const confirm = f.options.confirm;
+    f.options.confirm = async (msg, opts) => {
+      if (!opts.appGrant) f.layout = "b";
+      return confirm(msg, opts);
+    };
+    assert.match(await f.run(), /变化/);
+    assert.equal(f.execute.length, 0);
+    assert.equal(f.plans.length, 1);
+    assert.ok(!JSON.stringify(f.plans).includes("a".repeat(64)));
+  },
+);
+test(
+  "a third stable change stops the same watch task without sending an input",
+  windows,
+  async (t) => {
+    const f = watchHarness(t, false);
+    f.duringPlan = () => {
+      f.page = "版本" + f.plans.length;
+    };
+    assert.match(await f.run(), /丢弃/);
+    assert.equal(f.plans.length, 3);
+    assert.equal(f.execute.length, 0);
+  },
+);
+test(
+  "monitoring refuses a response without a private layout binding",
+  windows,
+  async (t) => {
+    const f = watchHarness(t, false);
+    f.missingLayout = true;
+    await assert.rejects(f.run(), /窗口布局/);
+    assert.equal(f.plans.length, 0);
+    assert.equal(f.execute.length, 0);
+  },
+);
+test(
+  "watch mode cannot reuse a reviewed target, a withdrawn grant or a stale verdict",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "review",
+      "denied",
+      "verdict",
+      "continuous",
+      "cancel",
+    ]) {
+      const f = watchHarness(t);
+      const confirm = f.options.confirm;
+      f.options.confirm = async (msg, opts) => {
+        if (opts.appGrant) return confirm(msg, opts);
+        if (mode === "review") f.image = "replacement";
+        return true;
+      };
+      f.duringPlan = () => {
+        if (mode === "denied") f.denied = true;
+        if (mode === "cancel") f.life.abort();
+        if (mode === "continuous")
+          f.onRead = () => {
+            f.image = String(f.frames.length);
+          };
+      };
+      if (mode === "verdict")
+        f.onVerdict = () => {
+          f.image = "replacement";
+        };
+      if (["denied", "cancel"].includes(mode)) await assert.rejects(f.run());
+      else assert.match(await f.run(), /尚未核实|变化|不稳定/);
+      assert.equal(f.execute.length, mode === "verdict" ? 1 : 0);
+      assert.ok(f.frames.length < 15);
+      assert.equal(f.closed, 1);
+    }
+  },
+);
+
+test(
+  "only reviewed foreground gestures can use the local driver",
+  windows,
+  async (t) => {
+    for (const [text, kind] of [
+      ["右键点击「项目」", "rightClick"],
+      ["双击项目", "doubleClick"],
+      ["长按「项目」", "hold"],
+      ["把「项目」拖到「归档栏」", "drag"],
+      ["按下 PageDown", "key"],
+      ["按下 Ctrl+A", "key"],
+    ]) {
+      const f = gestureHarness(t, "在当前窗口，" + text);
+      assert.equal(voiceIntent(text).kind, "control");
+      assert.equal(voiceIntent(f.options.text).kind, "control");
+      assert.match(await f.run(), /已投递.*核对/);
+      assert.equal(f.reviews.length, kind === "drag" ? 3 : 2);
+      assert.match(f.reviews[0], /本机核对/);
+      assert.doesNotMatch(f.reviews[0], /发给 DeepSeek|交给 DeepSeek/);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.execute[0].kind, kind);
+      assert.equal(f.postRead, true);
+      assert.ok(f.reads >= 2);
+      if (kind === "key") assert.equal(f.execute[0].key, text.split(" ")[1]);
+      else assert.deepEqual(f.execute[0].from, { x: 120, y: 130 });
+      if (kind === "drag")
+        assert.deepEqual(f.execute[0].to, { x: 220, y: 130 });
+      assert.equal(f.closed, 1);
+    }
+  },
+);
+test(
+  "gesture dispatch can reject a replaced item before the second click",
+  windows,
+  async (t) => {
+    const f = gestureHarness(t, "双击项目");
+    f.replacedBetweenClicks = true;
+    await assert.rejects(f.run(), /目标发生变化/);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "a changed gesture target, cancelled review or expired marker never sends input",
+  windows,
+  async (t) => {
+    for (const mode of ["changed", "cancel", "hidden", "denied", "takeover"]) {
+      const f = gestureHarness(t, "在当前窗口，右键点击「项目」");
+      const review = f.options.confirm;
+      f.options.confirm = async (msg, opts) => {
+        if (opts.appGrant) return review(msg, opts);
+        if (mode === "changed") f.moved = true;
+        if (mode === "hidden") f.hide = true;
+        if (mode === "cancel") return false;
+        if (mode === "denied") f.denied = true;
+        if (mode === "takeover") f.takeover();
+        return review(msg, opts);
+      };
+      await assert.rejects(f.run());
+      assert.equal(f.execute.length, 0);
+      assert.equal(f.disposed, true);
+    }
+  },
+);
+test(
+  "unsupported gestures and key combinations fail before any app access",
+  windows,
+  async (t) => {
+    const { gestureCommand } = require("../plugins/dsh-sky/gestures.mjs");
+    assert.throws(() => gestureCommand("把信息复制到拖动区"), /手势/);
+    assert.equal(gestureCommand("输入「右键点击」"), undefined);
+    assert.equal(
+      voiceIntent("持续观察，在当前窗口找到设置并打开").kind,
+      "control",
+    );
+    assert.equal(voiceIntent("持续观察，在当前窗口不要点击设置").kind, "ask");
+    assert.equal(voiceIntent("持续观察，帮我解释这个按钮").kind, "ask");
+    assert.throws(() => controlGoal("持续观察"), /持续观察/);
+    for (const command of [
+      "右键点击「项目」，再点击打开",
+      "按下 Win+R",
+      "按下 Ctrl+V",
+      "把「条目」拖到「条目」",
+      "长按密码",
+      "在 Chrome 里双击项目",
+      "右键点击 123,456",
+      "双击项目再双击文件",
+      "把项目拖到归档栏再拖到目标",
+      "右键点击取消付款",
+    ]) {
+      const f = gestureHarness(t, command);
+      await assert.rejects(f.run(), /手势|按键/);
+      assert.equal(f.connections, 0);
+    }
+    for (const command of [
+      "不要右键点击项目",
+      "如何把项目拖到归档栏",
+      "双击项目会怎样？",
+      "按下 PageDown 吗？",
+    ])
+      assert.equal(voiceIntent(command).kind, "ask");
+  },
+);
 test(
   "explicit navigation binds each application before reading its controls",
   windows,

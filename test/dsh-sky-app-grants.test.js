@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const { syncBuiltinESMExports } = require("node:module");
 const { createAppGrants } = require("../plugins/dsh-sky/app-grants.mjs");
 
 function fixture(t) {
@@ -65,6 +66,156 @@ test("malformed or externally added grants cannot silently expand a running host
   assert.throws(() => grants.allows(identity), /无法核验/);
   assert.throws(() => open().remember(identity), /无法核验/);
 });
+test("selecting a mode never upgrades a legacy app grant or restores a previous mode grant", (t) => {
+  const { dir, exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  host.remember(identity);
+  const file = path.join(dir, "dsh-sky-app-grants.json");
+  const legacy = fs.readFileSync(file, "utf8");
+  assert.equal(host.controlMode(), "auto");
+  assert.equal(open().allowsControl(identity, "auto"), false);
+  for (const mode of ["full", "auto", "manual", "full"]) {
+    host.setControlMode(mode);
+    assert.equal(open().controlMode(), mode);
+    assert.equal(host.allowsControl(identity, mode), false);
+    assert.equal(open().allowsControl(identity, mode), false);
+    if (mode === "manual") {
+      assert.throws(() => host.rememberControl(identity, mode));
+    } else {
+      host.rememberControl(identity, mode);
+      host.setControlMode(mode);
+      assert.equal(host.allowsControl(identity, mode), true);
+      assert.equal(open().allowsControl(identity, mode), true);
+      const other = mode === "full" ? "auto" : "full";
+      assert.equal(host.allowsControl(identity, other), false);
+      assert.throws(() => host.rememberControl(identity, other));
+    }
+    assert.equal(fs.readFileSync(file, "utf8"), legacy);
+  }
+  for (const mode of ["admin", null, undefined, true, ["full"]])
+    assert.throws(() => host.setControlMode(mode));
+  assert.equal(host.controlMode(), "full");
+});
+
+test("a control grant requires the ordinary grant and the original program", (t) => {
+  const { dir, exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  host.rememberControl(identity, "auto");
+  assert.equal(open().allows(identity), true);
+  const modeFile = path.join(dir, "dsh-sky-control-mode.json");
+  const saved = fs.readFileSync(modeFile, "utf8");
+  assert.ok(!saved.includes("chrome.exe") && !saved.includes("test binary"));
+  const other = path.join(dir, "copy.exe");
+  fs.copyFileSync(exe, other);
+  assert.equal(host.allowsControl(host.identify(other), "auto"), false);
+  fs.writeFileSync(exe, "updated binary");
+  assert.equal(host.allowsControl(identity, "auto"), false);
+  assert.equal(open().allowsControl(host.identify(exe), "auto"), false);
+  assert.throws(() => host.rememberControl(identity, "auto"), /变化/);
+  fs.writeFileSync(exe, "test binary");
+  fs.unlinkSync(path.join(dir, "dsh-sky-app-grants.json"));
+  assert.equal(open().allowsControl(host.identify(exe), "auto"), false);
+});
+
+test("running hosts see revocations but never acquire outside approvals", (t) => {
+  const { exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  host.remember(identity);
+  const before = open();
+  host.rememberControl(identity, "auto");
+  assert.equal(before.allowsControl(identity, "auto"), false);
+  const approved = open();
+  assert.equal(approved.allowsControl(identity, "auto"), true);
+  before.revoke(identity.id);
+  assert.equal(host.allowsControl(identity, "auto"), false);
+  const later = open();
+  later.remember(identity);
+  assert.equal(open().allowsControl(identity, "auto"), false);
+  later.rememberControl(identity, "auto");
+  assert.equal(approved.allowsControl(identity, "auto"), false);
+  assert.equal(open().allowsControl(identity, "auto"), true);
+  later.setControlMode("full");
+  assert.equal(approved.controlMode(), "full");
+  assert.equal(approved.allowsControl(identity, "full"), false);
+});
+
+test("an explicit auto selection is saved without elevating an app even after a forged addition", (t) => {
+  const { dir, exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  host.remember(identity);
+  assert.equal(host.setControlMode("auto"), "auto");
+  const file = path.join(dir, "dsh-sky-control-mode.json");
+  const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(settings, { version: 1, mode: "auto", grants: [] });
+  settings.grants.push({
+    id: identity.id,
+    token: "11111111-1111-4111-8111-111111111111",
+  });
+  fs.writeFileSync(file, JSON.stringify(settings));
+  assert.equal(host.allowsControl(identity, "auto"), false);
+  host.revoke(identity.id);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).grants, []);
+});
+
+test("malformed control settings cannot authorize an app or complete a pending grant", (t) => {
+  const { dir, exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  host.rememberControl(identity, "auto");
+  const file = path.join(dir, "dsh-sky-control-mode.json");
+  const good = JSON.parse(fs.readFileSync(file, "utf8"));
+  for (const raw of [
+    "{",
+    " ".repeat(65537),
+    JSON.stringify({ ...good, version: 2 }),
+    JSON.stringify({ ...good, mode: "manual" }),
+    JSON.stringify({ ...good, mode: "other" }),
+    JSON.stringify({ ...good, extra: true }),
+    JSON.stringify({ ...good, grants: [...good.grants, ...good.grants] }),
+  ]) {
+    fs.writeFileSync(file, raw);
+    assert.throws(() => host.controlMode(), /无法核验/);
+    assert.throws(() => open().allowsControl(identity, "auto"), /无法核验/);
+    assert.throws(() => host.rememberControl(identity, "auto"), /无法核验/);
+    assert.equal(fs.readFileSync(file, "utf8"), raw);
+  }
+  fs.writeFileSync(file, JSON.stringify(good));
+  assert.equal(host.allowsControl(identity, "auto"), false);
+});
+
+test("a failed mode write leaves no new app grant, temporary file or approval", (t) => {
+  const { dir, exe, open } = fixture(t);
+  const host = open(),
+    identity = host.identify(exe);
+  const rename = fs.renameSync;
+  const mocked = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === path.join(dir, "dsh-sky-control-mode.json"))
+      throw Error("synthetic write failure");
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => host.rememberControl(identity, "auto"), /未能写入/);
+    assert.equal(host.allows(identity), false);
+    assert.equal(open().allows(identity), false);
+    assert.equal(open().allowsControl(identity, "auto"), false);
+    host.remember(identity);
+    assert.throws(() => host.rememberControl(identity, "auto"), /未能写入/);
+    assert.equal(open().allows(identity), true);
+    assert.equal(
+      fs.readdirSync(dir).some((name) => name.endsWith(".tmp")),
+      false,
+    );
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test(
   "Chrome launch prompts once and its grant works for the next control host",
   { skip: process.platform !== "win32" },

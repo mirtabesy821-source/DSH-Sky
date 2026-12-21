@@ -18,6 +18,11 @@ import { basename, isAbsolute, join, parse } from "node:path";
 const changed = "应用程序文件已变化，请重新授权。";
 const invalid = "无法核验应用授权，已停止。请检查 Harness 配置目录。";
 const idPattern = /^[a-f0-9]{64}$/;
+const modeFile = "dsh-sky-control-mode.json";
+const modes = ["auto", "full", "manual"];
+const tokenPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const encodeMode = (mode, grants) =>
+  JSON.stringify({ version: 1, mode, grants });
 const appPattern = /^[^\\/:*?"<>|\p{C}]{1,128}\.exe$/iu;
 const encode = (apps) => JSON.stringify({ version: 1, apps });
 function stamp(stat) {
@@ -34,7 +39,7 @@ function stamp(stat) {
 export function createAppGrants(scope) {
   const dir = scope?.get?.("profileContext")?.dir;
   const cache = new Map();
-  function file() {
+  function file(name = "dsh-sky-app-grants.json") {
     if (
       typeof dir !== "string" ||
       !isAbsolute(dir) ||
@@ -42,7 +47,7 @@ export function createAppGrants(scope) {
       !lstatSync(dir).isDirectory()
     )
       throw Error(invalid);
-    return join(dir, "dsh-sky-app-grants.json");
+    return join(dir, name);
   }
   function identify(path) {
     try {
@@ -83,14 +88,18 @@ export function createAppGrants(scope) {
       throw Error(changed);
     }
   }
+  function contents(name) {
+    const path = file(name);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) return;
+    if (!info.isFile() || info.nlink !== 1 || info.size > 65536)
+      throw Error(invalid);
+    return readFileSync(path, "utf8");
+  }
   function read() {
     try {
-      const path = file();
-      const info = lstatSync(path, { throwIfNoEntry: false });
-      if (!info) return [];
-      if (!info.isFile() || info.nlink !== 1 || info.size > 65536)
-        throw Error(invalid);
-      const raw = readFileSync(path, "utf8");
+      const raw = contents();
+      if (raw === undefined) return [];
       const parsed = JSON.parse(raw);
       if (
         parsed.version !== 1 ||
@@ -129,20 +138,17 @@ export function createAppGrants(scope) {
     );
     return known.map(({ id, app }) => ({ id, app }));
   }
-  function persist(apps) {
-    if (apps.length > 64)
-      throw Error("已记住 64 个应用，请先撤销不再使用的授权。");
+  function write(raw, name) {
     let temp;
     try {
-      const target = file();
+      const target = file(name);
       temp = target + "." + randomUUID() + ".tmp";
-      writeFileSync(temp, encode(apps), {
+      writeFileSync(temp, raw, {
         flag: "wx",
         mode: 0o600,
         flush: true,
       });
       renameSync(temp, target);
-      known = apps;
     } catch (error) {
       if (temp && error.code !== "EEXIST") {
         try {
@@ -155,29 +161,152 @@ export function createAppGrants(scope) {
       throw Error("应用授权未能写入，请检查 Harness 配置目录。");
     }
   }
+  function persist(apps) {
+    if (apps.length > 64)
+      throw Error("已记住 64 个应用，请先撤销不再使用的授权。");
+    write(encode(apps));
+    known = apps;
+  }
+  // Missing settings denote an upgraded profile. Corruption is distinct:
+  // keep the host available, but reject control until settings are repaired.
+  function readMode() {
+    try {
+      const raw = contents(modeFile);
+      if (raw === undefined) return { mode: "auto", grants: [], missing: true };
+      const { mode, grants } = JSON.parse(raw);
+      if (
+        !modes.includes(mode) ||
+        !Array.isArray(grants) ||
+        grants.length > (mode === "manual" ? 0 : 64)
+      )
+        return null;
+      const checked = grants.map(({ id, token }) => {
+        if (
+          typeof id !== "string" ||
+          !idPattern.test(id) ||
+          typeof token !== "string" ||
+          !tokenPattern.test(token)
+        )
+          throw Error(invalid);
+        return { id, token };
+      });
+      if (
+        encodeMode(mode, checked) !== raw ||
+        new Set(checked.map((g) => g.id)).size !== checked.length
+      )
+        return null;
+      return { mode, grants: checked };
+    } catch {
+      return null;
+    }
+  }
+  // Each physical approval has its own token. A revoke followed by a new
+  // approval in another instance cannot resume this host's old task.
+  let approved = readMode();
+  function control() {
+    const disk = readMode();
+    if (!disk) {
+      approved = null;
+      throw Error(invalid);
+    }
+    const { mode, grants } = disk;
+    approved = {
+      mode,
+      grants:
+        approved?.mode === mode
+          ? approved.grants.filter((a) =>
+              grants.some((b) => a.id === b.id && a.token === b.token),
+            )
+          : [],
+    };
+    return disk;
+  }
+  function forgetControl(id) {
+    const { mode, grants } = control();
+    const next = grants.filter((g) => g.id !== id);
+    if (next.length !== grants.length) {
+      approved.grants = approved.grants.filter((g) => g.id !== id);
+      write(encodeMode(mode, next), modeFile);
+    }
+  }
+  function allows(identity) {
+    if (!identity || identify(identity.path).id !== identity.id) return false;
+    return list().some(
+      (a) =>
+        a.id === identity.id &&
+        a.app.toLowerCase() === identity.app.toLowerCase(),
+    );
+  }
+  function rememberApp(identity) {
+    const fresh = identify(identity.path);
+    if (fresh.id !== identity.id || fresh.version !== identity.version)
+      throw Error(changed);
+    const { id, app } = fresh;
+    const apps = list();
+    if (apps.some((a) => a.id === id && a.app === app)) return;
+    // A missing ordinary record must never reactivate a stray mode grant.
+    forgetControl(id);
+    const next = [...apps.filter((a) => a.id !== id), { id, app }];
+    persist(next);
+    return () => {
+      // Do not roll back a concurrent revocation by another host.
+      if (encode(read()) === encode(next)) persist(apps);
+    };
+  }
   return Object.freeze({
     identify,
     list,
-    allows(identity) {
-      if (!identity || identify(identity.path).id !== identity.id) return false;
-      return list().some(
-        (a) =>
-          a.id === identity.id &&
-          a.app.toLowerCase() === identity.app.toLowerCase(),
+    allows,
+    remember(identity) {
+      rememberApp(identity);
+    },
+    controlMode: () => control().mode,
+    setControlMode(mode) {
+      if (!modes.includes(mode)) throw Error(invalid);
+      const disk = control();
+      if (disk.missing || disk.mode !== mode) {
+        write(encodeMode(mode, []), modeFile);
+        approved = { mode, grants: [] };
+      }
+      return mode;
+    },
+    allowsControl(identity, mode) {
+      return (
+        control().mode === mode &&
+        mode !== "manual" &&
+        approved.grants.some((g) => g.id === identity?.id) &&
+        allows(identity)
       );
     },
-    remember(identity) {
-      const fresh = identify(identity.path);
-      if (fresh.id !== identity.id || fresh.version !== identity.version)
-        throw Error(changed);
-      const { id, app } = fresh;
-      persist([...list().filter((a) => a.id !== id), { id, app }]);
+    rememberControl(identity, mode) {
+      if (control().mode !== mode || mode === "manual") throw Error(invalid);
+      const rollback = rememberApp(identity);
+      try {
+        const disk = control();
+        if (disk.mode !== mode || !allows(identity)) throw Error(invalid);
+        const grant = { id: identity.id, token: randomUUID() };
+        const replace = (grants) => [
+          ...grants.filter((g) => g.id !== grant.id),
+          grant,
+        ];
+        const next = replace(disk.grants);
+        if (next.length > 64) throw Error(invalid);
+        write(encodeMode(mode, next), modeFile);
+        approved.grants = replace(approved.grants);
+      } catch (error) {
+        rollback?.();
+        throw error;
+      }
     },
     revoke(id) {
       const next = list().filter((a) => a.id !== id);
       if (next.length === known.length) throw Error("该应用授权已失效。");
       known = next;
-      persist(next);
+      try {
+        forgetControl(id);
+      } finally {
+        persist(next);
+      }
     },
   });
 }

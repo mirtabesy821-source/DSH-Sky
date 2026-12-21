@@ -1,5 +1,5 @@
 import { win32 } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
 const unavailable = "未能安全读取所选应用的窗口，请重新选择。";
@@ -190,6 +190,13 @@ async function windowProgram(cua, inspect, input) {
     });
     Object.defineProperty(globalThis, input.slot, { value });
   }
+  const gesture = input.gestureNames;
+  // Keyboard-only requests require the same live grant and HWND, but no
+  // control names, values, pixels or action permit.
+  if (gesture && !gesture.length) {
+    retainApp();
+    return reply({ binding, nodes: [] });
+  }
   const window = await app.getWindow(windowId);
   if (window.windowId !== windowId || !matchesOwner(window))
     return fail("changed");
@@ -204,17 +211,26 @@ async function windowProgram(cua, inspect, input) {
   let focusSeen = false;
   let interactiveIndent;
   const proof =
-    fields || seed || invokeOnly || browserClick || (ribbon && !!input.action);
+    gesture ||
+    fields ||
+    seed ||
+    invokeOnly ||
+    browserClick ||
+    (ribbon && !!input.action);
   const maxElements = proof ? 10000 : ribbon && input.limit ? input.limit : 600;
   const maxDepth = proof ? 100 : 28;
-  // A listActions round trip can outlive a form change. Do it before the
-  // final full-tree check, never between verifying the values and SetValue.
-  let formActions;
-  if (fields && input.action?.kind === "type") {
-    formActions = await window.listActions(input.expected.id);
+  // Query capabilities before the final tree read when a field value or
+  // control state is part of the evidence for the action.
+  let checkedActions;
+  if (
+    (fields && input.action?.kind === "type") ||
+    (input.expected?.state &&
+      (input.action.kind !== "click" || input.expected.role === "Button"))
+  ) {
+    checkedActions = await window.listActions(input.expected.id);
     if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
       return fail("changed");
-    if (!Array.isArray(formActions)) return fail("unsafe");
+    if (!Array.isArray(checkedActions)) return fail("unsafe");
   }
   const tree = await window.getAccessibilityTree({
     details: true,
@@ -233,7 +249,8 @@ async function windowProgram(cua, inspect, input) {
   const names = new Map();
   const nativeNames = new Map();
   const nativeIds = new Set();
-  const generic = !fields && !input.visual && !input.action && !ribbon;
+  const generic =
+    !gesture && !fields && !input.visual && !input.action && !ribbon;
   const browser = /\\(?:chrome|msedge)\.exe$/i.test(input.path);
   let searches = 0;
   const links = [];
@@ -254,6 +271,9 @@ async function windowProgram(cua, inspect, input) {
   // As in Rust's result-click check, punctuation and spaces cannot make a
   // second result unique. Count raw rows before filtering and ranking.
   const linkKey = (name) => key(name).replace(/[^\p{Alphabetic}\p{N}]/gu, "");
+  const targets = gesture?.map(linkKey);
+  const hitAreas = [];
+  let blockedIndent;
   const resultName = input.requireUniqueLink && linkKey(input.expected.name);
   let resultMatches = 0;
   const navigation =
@@ -283,11 +303,11 @@ async function windowProgram(cua, inspect, input) {
     /密码|密碼|口令|验证码|驗證碼|密钥|金鑰|私钥|令牌|卡号|信用卡|安全码|助记词|password|passcode|passwd|secret|token|api.?key|one.?time|\botp\b|\bpin\b|pin.?code|card.?number|cvv|cvc/i;
   for (const line of tree.split(/\r?\n/)) {
     const row =
-      /^\s*- \[(-?\d+(?:\/-?\d+)+)\] ([A-Za-z]+)((?: (?:disabled|focused|(?:selected|expanded|valueWritable|selectionWritable)=[A-Za-z]+))*)(.*)$/.exec(
+      /^\s*- \[(-?\d+(?:\/-?\d+)+)\] ([A-Za-z]+)((?: (?:disabled|focused|(?:selected|expanded|checked|toggleState|valueWritable|selectionWritable)=[A-Za-z]+))*)(.*)$/.exec(
         line,
       );
     if (!row) {
-      if (/^\s*- \[/.test(line)) incomplete = true;
+      if (/^\s*- \[/.test(line) || (gesture && line.trim())) incomplete = true;
       continue;
     }
     const indent = line.search(/\S/);
@@ -305,6 +325,35 @@ async function windowProgram(cua, inspect, input) {
     }
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
+    if (gesture) {
+      if (!quoted && !/^ (?:patterns=\[|bounds=\[|= )/.test(rest))
+        return fail("changed");
+      const label = linkKey(name);
+      if (blockedIndent !== undefined && indent <= blockedIndent)
+        blockedIndent = undefined;
+      if (
+        blockedIndent === undefined &&
+        (/^(?:Menu|MenuBar|MenuItem)$/i.test(role) ||
+          flags.includes(" disabled") ||
+          /\b(?:(?:is)?(?:offscreen|hidden|disabled)=true|(?:is)?enabled=false)\b/i.test(
+            rest,
+          ) ||
+          sensitive.test(label) ||
+          dangerous.test(label) ||
+          sensitive.test(rest) ||
+          dangerous.test(rest))
+      )
+        blockedIndent = indent;
+      // Check duplicate labels before discarding disabled or clipped rows.
+      const index = targets.indexOf(label);
+      if (index !== -1) {
+        if (matched.has(name) || name !== gesture[index])
+          return fail("changed");
+        if (!interactive.test(role) || blockedIndent !== undefined)
+          return fail("unsafe");
+        matched.add(name);
+      }
+    }
     // Track the outermost actionable ancestor before filtering out other
     // rows. Its nested Text labels are part of a control, not static data.
     if (
@@ -374,7 +423,7 @@ async function windowProgram(cua, inspect, input) {
     // A scrolled page can expose hundreds of links above its visible area.
     // Use document clipping for ranking and to veto a hidden result. Keep
     // clipped siblings in duplicate, sensitive-control and point checks.
-    if (browser && (role === "Document" || documents.length)) {
+    if ((browser || gesture) && (role === "Document" || documents.length)) {
       const parent = documents.at(-1) ?? viewport;
       const left = Math.max(parent.left, rect[0]);
       const top = Math.max(parent.top, rect[1]);
@@ -382,19 +431,31 @@ async function windowProgram(cua, inspect, input) {
       const bottom = Math.min(parent.bottom, rect[1] + rect[3]);
       if (role === "Document")
         documents.push({ indent, left, top, right, bottom });
+      if (gesture && matched.has(name)) {
+        if (
+          left !== rect[0] ||
+          top !== rect[1] ||
+          right !== rect[0] + rect[2] ||
+          bottom !== rect[1] + rect[3]
+        )
+          return fail("changed");
+      }
       if (right > left && bottom > top) pageNodes.add(id);
       else if (browserClick && id === input.expected.id) return fail("changed");
     }
     // A pixel proposal must never sidestep the approval path for a known
     // control. Inspect all rows, even those filtered or omitted from the plan.
-    if (
-      point &&
-      (privateField ||
-        interactive.test(role) ||
-        patterns.some((p) =>
-          ["Invoke", "Toggle", "SelectionItem", "Value"].includes(p),
-        ))
-    ) {
+    const actionable =
+      privateField ||
+      interactive.test(role) ||
+      patterns.some((p) =>
+        ["Invoke", "Toggle", "SelectionItem", "Value"].includes(p),
+      );
+    if (gesture) {
+      if (actionable) hitAreas.push({ id, rect });
+      if (!matched.has(name)) continue;
+    }
+    if (point && actionable) {
       const px =
         binding[2] + Math.min((point.x * binding[4]) / 1000, binding[4] - 1);
       const py =
@@ -480,6 +541,35 @@ async function windowProgram(cua, inspect, input) {
       nativeSearch = empty || shown === name || shown === "\ufffc";
     }
     const node = { id, role, name, focused, typeable, scrollable, rect };
+    // Only the provider's flags before the quoted name can describe state.
+    // Keep them on the private node so a later action compares them as well.
+    if (
+      !gesture &&
+      !fields &&
+      !ribbon &&
+      flags.includes("=") &&
+      interactive.test(role) &&
+      !sensitive.test(linkKey(name)) &&
+      !dangerous.test(linkKey(name)) &&
+      !dangerous.test(rest)
+    ) {
+      const reported = {};
+      for (const [, flag, value] of flags.matchAll(
+        / (selected|expanded|checked|toggleState)=([A-Za-z]+)/g,
+      )) {
+        const toggle = flag === "toggleState";
+        const field = toggle ? "checked" : flag;
+        const active = (toggle ? /^(On|Off)$/ : /^(true|false)$/).test(value)
+          ? value === (toggle ? "On" : "true")
+          : undefined;
+        if (field in reported && reported[field] !== active)
+          return fail("changed");
+        reported[field] = active;
+        if (active === undefined) continue;
+        node.state ??= {};
+        node.state[field] = active;
+      }
+    }
     if (
       (nativeSearch ||
         (role === "Button" && patterns.includes("Invoke")) ||
@@ -496,6 +586,7 @@ async function windowProgram(cua, inspect, input) {
       // click. Re-read its tree before dispatch instead of using native UIA.
       if (
         generic &&
+        !node.state &&
         name.trim() &&
         rect.every(Number.isSafeInteger) &&
         (nativeSearch || !(browser && namedTarget(node)))
@@ -507,6 +598,33 @@ async function windowProgram(cua, inspect, input) {
     nodes.push(node);
   }
   const complete = !incomplete && seen.size < maxElements;
+  if (gesture) {
+    if (!complete || nodes.length !== gesture.length) return fail("changed");
+    // Native hit testing can distinguish windows, but two UIA controls in
+    // the same window can still overlap at the proposed center.
+    for (const {
+      id,
+      rect: [x, y, w, h],
+    } of nodes) {
+      const cx = Math.floor(x + w / 2),
+        cy = Math.floor(y + h / 2);
+      if (
+        hitAreas.some((other) => {
+          const [left, top, width, height] = other.rect;
+          return (
+            other.id !== id &&
+            cx >= left &&
+            cy >= top &&
+            cx < left + width &&
+            cy < top + height
+          );
+        })
+      )
+        return fail("unsafe");
+    }
+    retainApp();
+    return reply({ binding, nodes });
+  }
   if (fields && (!complete || nodes.length !== fields.size))
     return fail("changed");
   for (const n of nodes) {
@@ -603,9 +721,9 @@ async function windowProgram(cua, inspect, input) {
       return fail("unsafe");
     // listActions is a separate UIA round trip. Recheck the live window
     // after it, including when a Button has no Invoke and needs a click.
-    let actions = formActions ?? [];
+    let actions = checkedActions ?? [];
     if (
-      !formActions &&
+      !checkedActions &&
       (select || action.kind !== "click" || node.role === "Button")
     ) {
       actions = await window.listActions(node.id);
@@ -890,6 +1008,15 @@ function validObservation({ binding, nodes }, allowEmpty) {
         /^[A-Za-z]{1,64}$/.test(n.role) &&
         typeof n.name === "string" &&
         n.name.length <= 120 &&
+        (n.state === undefined ||
+          (n.state &&
+            typeof n.state === "object" &&
+            Object.keys(n.state).length > 0 &&
+            Object.entries(n.state).every(
+              ([key, value]) =>
+                ["selected", "expanded", "checked"].includes(key) &&
+                typeof value === "boolean",
+            ))) &&
         !Object.hasOwn(n, "box") &&
         rect(n.rect) &&
         [n.focused, n.typeable, n.scrollable].every(
@@ -967,6 +1094,7 @@ function nativeControls({ nativeIds, nodes, binding }, browser) {
     const node = nodes.find((n) => n.id === id);
     if (
       !node ||
+      node.state ||
       controls.has(id) ||
       !(
         ["Button", "TabItem"].includes(node.role) ||
@@ -1092,6 +1220,7 @@ function checkedFields(form, source = false) {
 export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
   const slot = "dshSkyApp_" + randomUUID();
   const { app, path, pid, title, appUserModelId } = target;
+  const nativeBounds = [target.x, target.y, target.width, target.height];
   const shellId = /^chrome\.exe$/i.test(app)
     ? /^Chrome(?:[. _-][a-z0-9._ -]+)?$/i
     : /^msedge\.exe$/i.test(app)
@@ -1135,6 +1264,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
     {
       action,
       expected,
+      gestureNames,
+      monitor,
       form,
       sourceFields,
       preferredName,
@@ -1158,7 +1289,13 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       throw Error(unavailable);
     signal.throwIfAborted();
     const browserRead =
-      shellId && !binding && !action && !visual && !form && !sourceFields;
+      shellId &&
+      !binding &&
+      !action &&
+      !visual &&
+      !form &&
+      !sourceFields &&
+      !gestureNames;
     const args = {
       slot,
       path,
@@ -1166,7 +1303,11 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       appUserModelId,
       hwnd,
       taskHwnd:
-        form || sourceFields || (autonomous && !shellId)
+        monitor ||
+        gestureNames ||
+        form ||
+        sourceFields ||
+        (autonomous && !shellId)
           ? nativeHwnd
           : undefined,
       searchNames: shellId ? searchNames : undefined,
@@ -1174,6 +1315,7 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       binding,
       action,
       expected,
+      gestureNames,
       form,
       sourceFields,
       preferredName,
@@ -1228,11 +1370,60 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
     }
   }
   return {
+    async gestureTargets(names, signal, currentTitle = title) {
+      pending = undefined;
+      prefix = undefined;
+      if (!Array.isArray(names) || names.length > 2) throw Error(unsafe);
+      const gestureNames = [...names];
+      if (
+        native ||
+        !nativeHwnd ||
+        currentTitle !== title ||
+        gestureNames.some(
+          (name) =>
+            typeof name !== "string" ||
+            !name.trim() ||
+            name.trim() !== name ||
+            name.length > 48 ||
+            !name.isWellFormed() ||
+            /[\p{C}\p{Zl}\p{Zp}]/u.test(name) ||
+            !/[\p{Alphabetic}\p{N}]/u.test(name),
+        ) ||
+        new Set(gestureNames.map((n) => n.normalize("NFKC").toLowerCase()))
+          .size !== gestureNames.length
+      )
+        throw Error(unsafe);
+      const data = await execute(signal, currentTitle, { gestureNames });
+      if (
+        !validObservation(data, true) ||
+        data.nodes.length !== gestureNames.length ||
+        !data.binding.slice(2).every(Number.isSafeInteger) ||
+        (binding && JSON.stringify(data.binding) !== JSON.stringify(binding))
+      )
+        throw Error(stale);
+      const targets = gestureNames.map((name) => {
+        const node = data.nodes.find((n) => n.name === name);
+        if (
+          !node ||
+          !/^(Button|SplitButton|Hyperlink|Edit|TabItem|ComboBox|RadioButton|CheckBox|ListItem|TreeItem|Slider|ScrollBar|Spinner|DataItem)$/.test(
+            node.role,
+          ) ||
+          !wholeControl(node.rect, data.binding) ||
+          (nativeBounds.some((v) => v !== undefined) &&
+            !wholeControl(node.rect, [app, nativeHwnd, ...nativeBounds]))
+        )
+          throw Error(stale);
+        return { id: node.id, name, role: node.role, rect: node.rect };
+      });
+      binding = data.binding;
+      return targets;
+    },
     async observe(
       signal,
       currentTitle = title,
       {
         visual = false,
+        monitor = false,
         allowEmpty = false,
         ribbon = false,
         preferredName,
@@ -1247,6 +1438,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       const sourceFields = checkedFields(requestedSource, true);
       const fields = form || sourceFields;
       if (
+        typeof monitor !== "boolean" ||
+        (monitor && (!nativeHwnd || fields || ribbon || nativeRead)) ||
         (form && sourceFields) ||
         (fields &&
           (!nativeHwnd || visual || ribbon || preferredName || nativeRead)) ||
@@ -1273,6 +1466,7 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       const read = (limit) =>
         execute(signal, currentTitle, {
           visual,
+          monitor,
           form,
           sourceFields,
           allowEmpty,
@@ -1305,9 +1499,15 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       }
       if (!validObservation(data, visual || allowEmpty))
         throw Error(unavailable);
+      if (
+        monitor &&
+        binding &&
+        JSON.stringify(data.binding) !== JSON.stringify(binding)
+      )
+        throw Error(stale);
       // The first MCP read can itself prompt for a grant. Check the
       // resulting task policy, not just the requested observation mode.
-      const eligible = !fields && !visual && useNative() === true;
+      const eligible = !monitor && !fields && !visual && useNative() === true;
       if (native && !eligible) throw Error(stale);
       if (eligible && seed && !native)
         native = nativeRibbon(data, currentTitle);
@@ -1373,7 +1573,23 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
           conflictingSelection: selected.length > 1,
         };
       }
-      return visual ? { nodes, frame: data.frame, bounds } : { nodes };
+      const states = data.nodes
+        .filter((n) => n.state)
+        .map(({ id, state }) => ({ id, ...state }));
+      // The model sees rounded boxes or no geometry. Bind repeated local
+      // observations to the exact window and raw control rectangles.
+      const layoutKey = monitor
+        ? createHash("sha256")
+            .update(JSON.stringify([currentTitle, binding]))
+            .update(layout(data.nodes))
+            .digest("hex")
+        : undefined;
+      return {
+        nodes,
+        ...(monitor && { layoutKey }),
+        ...(states.length && { states }),
+        ...(visual && { frame: data.frame, bounds }),
+      };
     },
     buttonCenter(action) {
       return navigationCenter(pending, action);

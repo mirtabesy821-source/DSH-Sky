@@ -1,6 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { installPreferences } = require("../plugins/dsh-sky/src/preferences");
+const { makePlugin } = require("../plugins/dsh-sky/src/panel");
+const { connectWake } = require("../plugins/dsh-sky/src/wake");
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function setup(t) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -30,8 +33,10 @@ function setup(t) {
   const navigation = [];
   let component;
   const ctx = {
+    effect: (start) => t.after(start()),
     slots: {
       inject(name, run) {
+        if (name === "conversation.input.right") return;
         assert.equal(name, "settings.section");
         return run();
       },
@@ -63,13 +68,30 @@ function setup(t) {
     storage,
     navigation,
     ctx,
+    React,
     target: null,
-    load: (revoke, revokeApp) =>
-      installPreferences(ctx, React, "", () => f.target, revoke, revokeApp),
+    load: (revoke, revokeApp, changeMode) =>
+      installPreferences(
+        ctx,
+        React,
+        "",
+        () => f.target,
+        revoke,
+        revokeApp,
+        changeMode,
+      ),
     find: (query) =>
       find(component({ close: () => navigation.push("close") }), query),
     input: (name) =>
       f.find((node) => node.type === "input" && node.props.name === name),
+    permission: (mode) =>
+      f.find(
+        (node) =>
+          node.type === "input" &&
+          node.props.type === "radio" &&
+          node.props.name === "controlMode" &&
+          node.props.value === mode,
+      ),
     toggle: (name, checked) => f.input(name).onChange({ target: { checked } }),
     mode: () =>
       f.find((node) => node.type === "select" && node.props.name === "mode"),
@@ -192,6 +214,168 @@ test("application grants are listed and revoked individually without changing mi
   assert.deepEqual(store.getSnapshot().apps, [other]);
   assert.equal(store.getSnapshot().consent, "local");
   assert.equal(f.saved.size, 0);
+});
+
+test("control permissions wait for the host, ignore local preferences and never grant app access", async (t) => {
+  const f = setup(t);
+  const key = "dsh-plugin-dsh-sky.preferences.controlMode";
+  f.saved.set(key, "full");
+  const pending = Promise.withResolvers(),
+    requests = [];
+  const store = f.load(undefined, undefined, (mode) => {
+    requests.push(mode);
+    return pending.promise;
+  });
+  for (const mode of ["auto", "full", "manual"]) {
+    assert.equal(f.permission(mode).checked, false);
+    assert.equal(f.permission(mode).disabled, true);
+  }
+  store.setConsent("local");
+  store.setApps([]);
+  store.setControlMode("auto");
+  assert.equal(f.permission("auto").checked, true);
+  const full = f.permission("full");
+  assert.equal(full.disabled, false);
+  await full.onChange({ isTrusted: false });
+  await f.permission("auto").onChange({ isTrusted: true });
+  assert.deepEqual(requests, []);
+  const changing = full.onChange({ isTrusted: true });
+  assert.equal(f.permission("auto").checked, true);
+  assert.equal(f.permission("manual").disabled, true);
+  await full.onChange({ isTrusted: true });
+  assert.deepEqual(requests, ["full"]);
+  pending.resolve("full");
+  await changing;
+  assert.equal(f.permission("full").checked, true);
+  assert.equal(f.permission("manual").disabled, false);
+  store.setControlMode("manual");
+  assert.equal(f.permission("manual").checked, true);
+  assert.equal(store.getSnapshot().consent, "local");
+  assert.deepEqual(store.getSnapshot().apps, []);
+  assert.equal(store.getSnapshot().mode, "unified");
+  assert.deepEqual([...f.saved], [[key, "full"]]);
+});
+
+test("failed or malformed control-mode changes show no unconfirmed permissions or private host data", async (t) => {
+  const f = setup(t);
+  for (const response of [undefined, "constructor", ["full"], "network"]) {
+    const store = f.load(undefined, undefined, async () => {
+      if (response === "network") throw Error("private path");
+      return response;
+    });
+    store.setControlMode("auto");
+    await f.permission("full").onChange({ isTrusted: true });
+    assert.equal(f.permission("full").checked, false);
+    assert.equal(f.permission("full").disabled, true);
+    assert.match(f.text(), /未能确认电脑操作权限/);
+    assert.doesNotMatch(f.text(), /private path/);
+    store.setControlMode("manual");
+    assert.doesNotMatch(f.text(), /未能确认电脑操作权限/);
+    assert.equal(f.permission("manual").checked, true);
+    assert.equal(f.permission("full").disabled, false);
+    store.setControlMode("__proto__");
+    assert.equal(f.permission("manual").checked, false);
+  }
+  assert.equal(f.saved.size, 0);
+});
+
+test("settings send only the requested mode through wake and ignore stale polls after a change", async (t) => {
+  const f = setup(t);
+  const posts = [];
+  let poll;
+  const browser = {
+    location: { protocol: "dsh-app:", hostname: "app" },
+    fetch(path, { method, headers, body }) {
+      if (method === "GET") {
+        poll = Promise.withResolvers();
+        return poll.promise;
+      }
+      posts.push({ path, method, headers, body });
+      return Response.json({ state: "ready", controlMode: "manual" });
+    },
+  };
+  async function snapshot(controlMode) {
+    poll.resolve(
+      Response.json({
+        state: "ready",
+        cursor: "same",
+        action: "none",
+        controlMode,
+      }),
+    );
+    await flush();
+  }
+  makePlugin(f.React, {
+    createSpeech: () => ({}),
+    installPreferences,
+    connectWake: (action, _, ...callbacks) =>
+      connectWake(action, browser, ...callbacks),
+  }).apply(f.ctx);
+  await snapshot("auto");
+  assert.equal(f.permission("auto").checked, true);
+  await f.permission("manual").onChange({ isTrusted: true });
+  assert.deepEqual(posts, [
+    {
+      path: "/dsh-sky/v4/wake",
+      method: "POST",
+      headers: {
+        "x-dsh-sky-method": "setControlMode",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ mode: "manual" }),
+    },
+  ]);
+  assert.equal(f.permission("manual").checked, true);
+  await snapshot("auto");
+  assert.equal(f.permission("manual").checked, true);
+  await snapshot("full");
+  assert.equal(f.permission("full").checked, true);
+  await snapshot(undefined);
+  assert.equal(f.permission("full").disabled, true);
+  assert.equal(f.saved.size, 0);
+});
+
+test("a mode change aborts active voice control before requesting the change and invalidates the palette", async (t) => {
+  const f = setup(t);
+  const jobs = [],
+    changes = [];
+  let emit;
+  makePlugin(f.React, {
+    createSpeech: () => ({ voice: async () => provider }),
+    installPreferences,
+    connectWake: (receive, _, onConsent, onApps, onMode) => {
+      emit = receive;
+      onMode("auto");
+      return {
+        dispose() {},
+        async post(method) {
+          if (method === "setControlMode") {
+            changes.push(jobs[0]?.aborted);
+            return { controlMode: "manual" };
+          }
+        },
+      };
+    },
+    controlVoice: ({ signal }) => {
+      jobs.push(signal);
+      return new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    },
+  }).apply(f.ctx);
+  emit({ action: "open", id: "palette" });
+  await flush();
+  emit({ action: "controlMic", id: "palette", job: "first" });
+  await flush();
+  assert.equal(jobs[0].aborted, false);
+  await f.permission("manual").onChange({ isTrusted: true });
+  assert.deepEqual(changes, [true]);
+  await flush();
+  emit({ action: "controlMic", id: "palette", job: "late" });
+  await flush();
+  assert.equal(jobs.length, 1);
 });
 
 test("only the host supplies remembered voice consent and revocation waits for confirmation", async (t) => {
@@ -318,26 +502,38 @@ test("a stale runtime or changed transcription provider cannot inherit consent",
   }
 });
 
-test("settings explain consent, data transfers and stopping without adding a standing permission switch", (t) => {
+test("settings explain app-specific permission modes, data transfers and stopping", (t) => {
   const f = setup(t);
   f.load();
   const inputs = [];
   f.find((node) => {
-    if (node.type === "input") inputs.push(node.props.name);
+    if (node.type === "input" && node.props.type !== "radio")
+      inputs.push(node.props.name);
   });
   const copy = f.text();
-  assert.match(copy, /自主操控，.*每条任务.*一次.*高风险/);
+  assert.match(
+    copy,
+    /电脑操作权限.*全部权限.*高风险.*截图.*DeepSeek.*缓存.*费用/,
+  );
+  assert.match(
+    copy,
+    /自动审查.*默认.*低风险.*高风险.*无法判定.*拦截.*截图.*本次/,
+  );
+  assert.match(copy, /无授权.*每步.*手动确认/);
+  assert.match(copy, /切换.*停止当前任务.*清除.*授权/);
+  assert.match(copy, /扩大授权.*原生浮窗.*确认/);
+  assert.match(copy, /旧.*授权.*不.*升级/);
+  assert.match(copy, /自主操控，.*每条任务/);
   assert.match(copy, /Ctrl \+ Alt \+ J.*停止/);
   assert.match(copy, /首次.*授权.*唤起.*开麦/);
   assert.match(copy, /转写服务.*语言.*重新确认/);
   assert.match(copy, /10 分钟.*120 个语段.*共享窗口/);
-  assert.match(copy, /插话.*同一窗口.*普通导航.*确认/);
+  assert.match(copy, /插话.*重新核对窗口/);
   assert.match(copy, /4 秒.*切到.*目标窗口/);
   assert.match(
     copy,
     /自动定位.*任务文字.*控件名.*仅控件.*不发送图片.*控件＋画面.*DeepSeek.*缓存/,
   );
-  assert.match(copy, /敏感操作.*逐次确认/);
   assert.match(copy, /鼠标.*键盘.*停止/);
   assert.deepEqual(inputs.sort(), [
     "background",

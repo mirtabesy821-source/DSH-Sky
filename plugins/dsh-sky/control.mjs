@@ -1,6 +1,18 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { createBackend } from "./backend.mjs";
+import { blockedAction, controlPolicy, stepPrompt } from "./control-mode.mjs";
+import { createProgress } from "./progress.mjs";
+import { gestureCommand, performGesture } from "./gestures.mjs";
+import { createGestureDriver } from "./pointer.mjs";
+import {
+  monitoredDecision,
+  observationKey,
+  planningNodes,
+  stateRequest,
+  reportedState,
+  replaceable,
+} from "./observation.mjs";
 import { createOverlay } from "./overlay.mjs";
 import { createCuaMcp } from "./cua-mcp.mjs";
 import { createCuaWindow } from "./cua-window.mjs";
@@ -60,6 +72,9 @@ function observationDigest(elements, frame) {
     role,
     name,
     attributes.includes("focused"),
+    ...attributes.filter(
+      (a) => typeof a === "string" && /^(checked|selected|expanded)=/.test(a),
+    ),
   ]);
   const digest = (data) => createHash("sha256").update(data).digest("hex");
   return {
@@ -150,6 +165,20 @@ export function controlGoal(text, general = false) {
   text = text.trim();
   const autonomous = autonomousGoal(text);
   if (autonomous === null) throw Error("请明确说明本次自主操控的任务。");
+  const watched = /^持续观察(?:[，,：:\s]+(.*))?$/u.exec(
+    autonomous ?? text.replace(explicitControl, ""),
+  );
+  if (watched) {
+    const goal = watched[1]?.trim();
+    if (!goal || /^持续观察/.test(goal))
+      throw Error("请说明需要持续观察的单窗口操作。");
+    return {
+      goal,
+      forced: true,
+      watch: true,
+      ...(autonomous !== undefined && { autonomous: true }),
+    };
+  }
   if (autonomous !== undefined)
     return { goal: autonomous, forced: true, autonomous: true };
   const explicit = general === true || explicitControl.test(text);
@@ -417,6 +446,7 @@ function ribbonSequence(text, ordered) {
 const production = {
   backend: createBackend,
   overlay: () => createOverlay(process.argv[1]),
+  gesture: () => createGestureDriver(),
   mcp: createCuaMcp,
   desktop: controlDesktop,
   window: createCuaWindow,
@@ -446,8 +476,17 @@ export async function runControl(
 ) {
   outer.throwIfAborted();
   const planText = controlGoal(text, general);
+  const policy = controlPolicy(appGrants);
   text = planText.goal;
+  const gesture = gestureCommand(text);
+  if (gesture && !/^(?:在)?当前窗口/u.test(text)) text = "在当前窗口，" + text;
   const batch = formTransfer(text);
+  const watch = planText.watch === true;
+  if (
+    watch &&
+    (gesture || batch || taskWindows(text).length > 1 || isResultClick(text))
+  )
+    throw Error("持续观察只限一个窗口的普通任务，请分开执行。");
   if (!batch && /分别填[进到入].*同名字段/u.test(text))
     throw Error(fieldMismatch);
   const local = new AbortController();
@@ -479,6 +518,7 @@ export async function runControl(
     );
   signal.addEventListener("abort", onAbort, { once: true });
   let rust,
+    gestureTarget,
     client,
     model,
     desktop,
@@ -489,6 +529,7 @@ export async function runControl(
     nativeDispatch,
     reviewing = false;
   const apps = [];
+  const memory = createProgress(text);
   // This grant is created by one native review and dies with this task.
   // Neither stored app permissions nor planner output can create or widen it.
   let taskAccess,
@@ -500,6 +541,11 @@ export async function runControl(
     fieldIndex = 0,
     focusRequested = false;
   let searchApps;
+  let sampleKey,
+    refreshes = 0;
+  const desired = stateRequest(text);
+  let boundState,
+    stateDispatched = false;
   const needsImage = planText.forced;
   const positionalResult = isResultClick(text);
   let single = !needsVisualRoute(text) && singleTarget(text);
@@ -507,6 +553,7 @@ export async function runControl(
   let stepStart = 0,
     approvalMs = 0,
     modelMs = 0,
+    observedNodes,
     ribbonNodes,
     frame,
     bounds,
@@ -516,6 +563,7 @@ export async function runControl(
     approvalMs = modelMs = 0;
     frame = bounds = undefined;
     ribbonNodes = undefined;
+    observedNodes = undefined;
   }
   // Window bounds may omit Win32's invisible resize borders. Translate the
   // exact screenshot-relative point into the original physical window.
@@ -528,8 +576,12 @@ export async function runControl(
       ![x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 1000)
     )
       throw Error(changed);
-    const px = bounds.x + Math.floor((x * bounds.width) / 1000);
-    const py = bounds.y + Math.floor((y * bounds.height) / 1000);
+    return markPixel(t, {
+      x: bounds.x + Math.floor((x * bounds.width) / 1000),
+      y: bounds.y + Math.floor((y * bounds.height) / 1000),
+    });
+  }
+  function markPixel(t, { x: px, y: py }) {
     function axis(v, origin, size) {
       const center = Math.round(((v - origin) * 1000) / size);
       const r = Math.max(4, Math.min(45, Math.round(12500 / size)));
@@ -570,6 +622,7 @@ export async function runControl(
   };
   function pinned() {
     signal.throwIfAborted();
+    policy?.check();
     const selected = scope.get("agentDefaultModel")?.currentSelection();
     if (
       model.provider !== selected?.provider ||
@@ -594,7 +647,9 @@ export async function runControl(
       name,
       target,
       identity,
-      remembered: identity && appGrants.allows(identity),
+      remembered:
+        identity &&
+        (policy ? policy.allowed(identity) : appGrants.allows(identity)),
     };
   }
   async function recheckTaskWindow(prior, expected = prior.target) {
@@ -634,18 +689,30 @@ export async function runControl(
     )
       throw Error("请在自主操控指令中明确要操作的应用或当前窗口。");
     const limits = await resolveWindows(names);
+    // In the selectable modes each executable must obtain its own matching
+    // native grant. The spoken prefix can constrain windows, never elevate.
+    if (policy) {
+      if (desktop.foregroundHandle() !== foreground) throw Error(changed);
+      return { limits, foreground };
+    }
     const apps = limits.map(({ target }) => target.app).join("、");
-    const offerVisual = !batch && model.vision === true;
+    const offerVisual = !batch && !gesture && model.vision === true;
     const prompt =
       "授权「自主操控」仅本次「" +
       text +
       "」。限 " +
       apps +
-      (batch
-        ? " 读取控件并按同名字段填写。每项写入单独确认。"
-        : " 导航、点击和跨窗填写。高风险另确认。任务、控件" +
-          (offerVisual ? "及所选画面" : "") +
-          "发给 DeepSeek，可重复核验，可能缓存、计费。");
+      (gesture
+        ? " 仅核对当前窗口控件，本次操作另行确认。"
+        : batch
+          ? " 读取控件并按同名字段填写。每项写入单独确认。"
+          : " 导航、点击和跨窗填写。高风险另确认。任务、控件" +
+            (offerVisual
+              ? watch
+                ? "及本次连续观察的画面"
+                : "及所选画面"
+              : "") +
+            "发给 DeepSeek，可重复核验，可能缓存、计费。");
     if (prompt.length > 165)
       throw Error("无法完整显示自主操控范围，请缩短任务或分开执行。");
     if (desktop.foregroundHandle() !== foreground) throw Error(changed);
@@ -669,7 +736,8 @@ export async function runControl(
     pinned();
     await checkTarget(scope, current.target.app);
     pinned();
-    if (current.identity && !appGrants.allows(current.identity))
+    if (current.identity && policy) policy.verify(current.identity);
+    else if (current.identity && !appGrants.allows(current.identity))
       throw Error("应用授权已撤销或程序已更改。");
     if (
       current.taskIdentity &&
@@ -699,6 +767,14 @@ export async function runControl(
     if (checkGuard) await request({ op: "check" });
     return target;
   }
+  // A pressed mouse button cannot stay down while a voice task is paused.
+  async function checkGesture() {
+    signal.throwIfAborted();
+    if (isHeld?.()) throw Error("操作已被打断，请检查当前窗口。");
+    await verifyWindow(true);
+    signal.throwIfAborted();
+    if (isHeld?.()) throw Error("操作已被打断，请检查当前窗口。");
+  }
   // Speech can start during either native round trip. A resumed operation
   // must redo the entire check and arm sequence, never reuse the old permit.
   async function verify({ armTarget = false } = {}) {
@@ -722,7 +798,7 @@ export async function runControl(
       hwnd: Number((foregroundGuard ?? target).hwnd),
     });
   }
-  async function review(prompt, options = {}, point) {
+  async function review(prompt, options = {}, point, pixel) {
     // The only background question is the initial controls-only permission
     // for an explicitly named Office ribbon. Never approve an action here.
     if (
@@ -743,16 +819,19 @@ export async function runControl(
       await verify();
       await request({ op: "pause" });
       if (point) options.avoidY = markPoint(point);
+      if (pixel) options.avoidY = markPixel(current.target, pixel);
       const start = performance.now();
       const decision = await confirm(
         prompt,
-        taskAccess ? { ...options, taskGrant: true } : options,
+        policy || taskAccess || gesture
+          ? { ...options, taskGrant: true }
+          : options,
       );
       approvalMs += performance.now() - start;
       signal.throwIfAborted();
       if (decision !== true && !(options.offerVisual && decision === "visual"))
         return false;
-      if (point && !pendingOverlay?.isVisible())
+      if ((point || pixel) && !pendingOverlay?.isVisible())
         throw Error("标记已失效，未点击。");
       // Wait for the non-activating button to finish its mouse-up.
       await deps.delay(90, signal);
@@ -775,6 +854,42 @@ export async function runControl(
       return false;
     const label = current.target.app;
     if (label.length > 32) return false;
+    if (policy) {
+      if (taskAccess && !matchesApplication(appName, label)) return false;
+      const identity = appGrants.identify(current.target.path);
+      const canUseFrames =
+        !batch && !gesture && model.vision === true && !foregroundGuard;
+      const offerVisual = canUseFrames && policy.mode !== "full";
+      let visual =
+        canUseFrames &&
+        (current.switchAccess?.visual === true ||
+          (policy.mode === "full" &&
+            (watch || needsVisualRoute(text) || !!current.webPlan)));
+      const remembered = policy.allowed(identity);
+      if (!remembered) {
+        const who = appName === label ? label : appName + " / " + label;
+        const prompt = policy.prompt(
+          who,
+          watch ? "持续观察当前任务窗口" : "操作当前任务窗口",
+          offerVisual,
+        );
+        const decision = await review(prompt, {
+          appGrant: true,
+          rememberApp: !policy.manual,
+          offerVisual,
+        });
+        if (!decision) return false;
+        policy.remember(identity);
+        if (decision === "visual") visual = true;
+      }
+      current.identity = identity;
+      await verify({ armTarget: !!(current.ribbonGrant && foregroundGuard) });
+      current.granted = true;
+      current.remembered =
+        (remembered && !current.switchAccess?.asked) || policy.mode === "full";
+      current.visualGrant = visual;
+      return true;
+    }
     if (taskAccess) {
       if (!matchesApplication(appName, label)) return false;
       await verify();
@@ -790,7 +905,8 @@ export async function runControl(
       current.remembered = true;
       return true;
     }
-    const session = !appGrants && voice && completeTarget(current.target);
+    const session =
+      !gesture && !appGrants && voice && completeTarget(current.target);
     const saved = session && windows.get(label);
     const nav = saved && !needsImage && voiceNavigation(text, label, ordered);
     if (
@@ -807,21 +923,35 @@ export async function runControl(
       return true;
     }
     const who = appName === label ? label : appName + " / " + label;
-    const offerVisual = !batch && model.vision === true && !foregroundGuard;
-    const suffix = identity
-      ? "记住此应用所有窗口的启动、读取控件、导航和搜索权限，设置中可撤销。任务和控件名可发给 DeepSeek 并计费。敏感操作另行确认。" +
-        (offerVisual ? "画面仅本次，可上传和缓存。" : "")
-      : session
-        ? "允许本条任务。仅控件可在本次语音会话复用此窗口的普通导航，可用原生 UIA、后台导航或置前并核对通知头。任务和控件名可发给 DeepSeek，可能计费。" +
-          (offerVisual ? "画面仅限本条，截图可能上传和缓存。" : "")
-        : (foregroundGuard
-            ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
-            : ordered
-              ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
-              : "仅本任务允许按需启动、连续操作。") +
-          "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
-          (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
-    const header = "授权「" + who + "」";
+    const offerVisual =
+      !batch && !gesture && model.vision === true && !foregroundGuard;
+    const suffix = gesture
+      ? "本次只在本机核对控件，操作另行确认。" +
+        (identity
+          ? "记住此应用所有窗口的启动、读取控件、导航和搜索权限，设置中可撤销。后续任务和控件名可发给 DeepSeek 并计费。"
+          : "")
+      : identity
+        ? "记住此应用所有窗口的启动、读取控件、导航和搜索权限，设置中可撤销。任务和控件名可发给 DeepSeek 并计费。敏感操作另行确认。" +
+          (offerVisual ? "画面仅本次，可上传和缓存。" : "")
+        : session
+          ? "允许本条任务。仅控件可在本次语音会话复用此窗口的普通导航，可用原生 UIA、后台导航或置前并核对通知头。任务和控件名可发给 DeepSeek，可能计费。" +
+            (offerVisual ? "画面仅限本条，截图可能上传和缓存。" : "")
+          : (foregroundGuard
+              ? "仅本任务可将窗口置前并选择指定 Office 选项卡，切换时核对设备通知头，不截图。"
+              : ordered
+                ? "限本任务，可在已授权窗口后台导航。Office 切换可置前并核对设备通知头。"
+                : "仅本任务允许按需启动、连续操作。") +
+            "仅控件模式可用原生 UIA。任务和控件名可交给 DeepSeek，可能计费。" +
+            (offerVisual ? "选画面会按需发送窗口截图，可能缓存。" : "");
+    const header =
+      (watch
+        ? offerVisual
+          ? "持续观察，选画面会多次截图。"
+          : "持续观察控件，"
+        : "") +
+      "授权「" +
+      who +
+      "」";
     const room = 165 - header.length - suffix.length - 7;
     if (room < 14) return false;
     const title = compact(
@@ -877,6 +1007,47 @@ export async function runControl(
       throw Error("目标应用超出本次自主操控范围，已停止。");
     return candidates?.[0];
   }
+  async function checkSwitch(name, target) {
+    const original = desktop.foregroundHandle();
+    const identity = appGrants.identify(target.path);
+    const asked = !policy.allowed(identity);
+    let visual = false;
+    if (asked) {
+      const offerVisual =
+        policy.mode === "auto" && !batch && model.vision === true;
+      const prompt = policy.manual
+        ? "无授权 · 允许切换到「" +
+          target.app +
+          "」的「" +
+          compact(target.title, 36) +
+          "」？"
+        : policy.prompt(target.app, "切换到该应用并操作", offerVisual);
+      const decision = await confirm(prompt, {
+        taskGrant: true,
+        appGrant: !policy.manual,
+        rememberApp: !policy.manual,
+        offerVisual,
+      });
+      if (decision !== true && !(decision === "visual" && offerVisual))
+        throw Error("已取消切换窗口。");
+      visual = decision === "visual";
+      await deps.delay(90, signal);
+      if (beforeAction) await beforeAction(signal);
+    }
+    await checkTarget(scope, target.app);
+    pinned();
+    const again = desktop.locate(text, name);
+    if (
+      desktop.foregroundHandle() !== original ||
+      !again?.target ||
+      !sameWindow(again.target, target) ||
+      again.target.title !== target.title
+    )
+      throw Error(changed);
+    if (asked) policy.remember(identity);
+    else policy.verify(identity);
+    return { identity, asked, visual };
+  }
   async function choose(name) {
     if (beforeAction) {
       await beforeAction(signal);
@@ -894,6 +1065,7 @@ export async function runControl(
       const returning = matches[0];
       if (
         ordered &&
+        !policy?.manual &&
         !returning &&
         current.granted &&
         !current.visualGrant &&
@@ -935,6 +1107,7 @@ export async function runControl(
       // moving focus. Keep the original foreground guard armed throughout.
       if (
         ordered &&
+        !policy?.manual &&
         returning?.granted &&
         !returning.visualGrant &&
         !current.visualGrant &&
@@ -957,7 +1130,9 @@ export async function runControl(
       await request({ op: "pause" });
       foregroundGuard = undefined;
     }
-    const found = desktop.locate(text, name);
+    const found = gestureTarget
+      ? { kind: "found", target: gestureTarget, foreground: true }
+      : desktop.locate(text, name);
     if (limit) {
       const expected = matches[0]?.target ?? limit.target;
       if (
@@ -974,6 +1149,7 @@ export async function runControl(
     if (name && found.reason === "unknown")
       throw Error("请明确说明要切换到的应用。");
     let target = matches[0]?.target ?? found.target;
+    let switchAccess;
     if (!target) {
       const wanted = name || found.name;
       const why = found.reason === "ambiguous" ? "多个匹配窗口，" : "";
@@ -1001,6 +1177,8 @@ export async function runControl(
       )
         throw Error(changed);
       if (matches[0] || !found.foreground) {
+        if (policy) switchAccess = await checkSwitch(name, target);
+        signal.throwIfAborted();
         caption("正在定位 " + target.app);
         if (!desktop.activate(target)) {
           caption("请在 4 秒内切到「" + target.app + "」的原窗口");
@@ -1021,7 +1199,10 @@ export async function runControl(
         target,
         view: deps.window(client, target, { autonomous: !!taskAccess }),
         taskIdentity: limit?.identity,
-        identity: limit?.remembered ? limit.identity : undefined,
+        identity:
+          switchAccess?.identity ??
+          (limit?.remembered ? limit.identity : undefined),
+        switchAccess,
         granted: false,
         visualGrant: false,
         visual: false,
@@ -1113,6 +1294,41 @@ export async function runControl(
   }
   // Shared by the entire task. A new action cannot reset the read budget.
   const controlWaits = [180, 420, 750];
+  function observationOptions() {
+    const preferredName = single || desired?.name;
+    return {
+      ...(preferredName && { preferredName }),
+      ...(watch && { monitor: true }),
+    };
+  }
+  function bindState(screen) {
+    if (!desired) return;
+    if (screen.nodes.filter((n) => n.name === desired.name).length > 1)
+      return {
+        kind: "done",
+        message: incomplete(
+          "DSH_SKY_TARGET_AMBIGUOUS",
+          "存在多个同名控件，请说出更具体的目标。",
+        ),
+      };
+    const state = reportedState(screen, desired, boundState);
+    if (boundState && (!state || (stateDispatched && !state.matched)))
+      return { kind: "done", message: incompleteState() };
+    if (!state) return;
+    boundState = state;
+    if (state.matched && !stateDispatched && !memory.snapshot())
+      return { kind: "done", message: "当前控件已处于目标状态，未操作。" };
+  }
+  function incomplete(code = "DSH_SKY_TASK_UNVERIFIED", message = uncertain) {
+    if (voice) throw Object.assign(Error(message), { code });
+    return message;
+  }
+  function incompleteState() {
+    return incomplete(
+      "DSH_SKY_TASK_UNVERIFIED",
+      "尚未核实指定控件的目标状态，已停止，请检查当前窗口。",
+    );
+  }
   async function observe() {
     let { title } = await verify();
     current.observedTitle = title;
@@ -1127,6 +1343,8 @@ export async function runControl(
       !current.searchFilled &&
       searchApps?.includes(current.target.app.toLowerCase()) === true;
     current.webPlan = browserSearchPlan(text, current.target.app);
+    if (watch && (current.webPlan || current.searchRead))
+      throw Error("请去掉持续观察前缀，使用浏览器专用搜索指令。");
     const checkNavigation = current.navigationPending;
     current.navigationPending = false;
     const checkControls = current.controlsPending && !ribbon;
@@ -1140,7 +1358,7 @@ export async function runControl(
       );
       const screen = await current.view.observe(signal, title, {
         visual,
-        ...(single ? { preferredName: single } : {}),
+        ...observationOptions(),
         allowEmpty:
           !visual &&
           (checkNavigation ||
@@ -1175,7 +1393,13 @@ export async function runControl(
       if (checkControls && !visual) {
         // Only a valid observation can be transient. Keep the exact window,
         // title and authorization pinned across every wait and read.
-        while (!screen.nodes.length || loadingPage(screen.nodes)) {
+        while (
+          !screen.nodes.length ||
+          loadingPage(screen.nodes) ||
+          (stateDispatched &&
+            reportedState(screen, desired, boundState)?.matched === false &&
+            controlWaits.length)
+        ) {
           if (!controlWaits.length)
             throw Object.assign(Error(uncertain), {
               code: "DSH_SKY_TASK_UNVERIFIED",
@@ -1236,11 +1460,16 @@ export async function runControl(
       !current.visualGrant &&
       !foregroundGuard &&
       model.vision === true &&
-      (needsImage || !screen.nodes.length || (single && matches !== 1))
+      ((!policy
+        ? needsImage
+        : watch || needsVisualRoute(text) || current.webPlan) ||
+        !screen.nodes.length ||
+        (single && matches !== 1))
     ) {
       if (
+        policy?.mode !== "full" &&
         !(await review(
-          "仅本次将「" +
+          (watch ? "持续观察会多次截图。仅本次将「" : "仅本次将「") +
             compact(current.target.app, 32) +
             "」的窗口画面发给 DeepSeek 辅助定位？可能缓存和计费。",
         ))
@@ -1274,6 +1503,8 @@ export async function runControl(
     }
     if (!current.visual && !screen.nodes.length)
       throw Error("没有可用控件，请换用支持画面的模型并选择「控件＋画面」。");
+    const outcome = bindState(screen);
+    if (outcome) return outcome;
     current.nativeTarget =
       useNative() && (!ribbon || screen.nativeTabs)
         ? nativeTarget(current.target, title)
@@ -1282,10 +1513,12 @@ export async function runControl(
     if (current.reuse) current.reuse.nodes = screen.nodes;
     if (current.nativeTabs && (!current.nativeTarget || !ribbon))
       throw Error(changed);
+    if (watch) sampleKey = observationKey(screen);
+    observedNodes = planningNodes(screen);
     const next = await request({
       op: "seen",
       app: current.target.app,
-      nodes: screen.nodes,
+      nodes: observedNodes,
       fast: true,
       visual: current.visual,
       nativeTarget: current.nativeTarget,
@@ -1299,6 +1532,63 @@ export async function runControl(
         ribbonNodes = screen.nodes;
     }
     return next;
+  }
+  async function readSample() {
+    if (
+      !watch ||
+      !current.granted ||
+      foregroundGuard ||
+      current.reuse ||
+      (current.visual && !current.visualGrant)
+    )
+      throw Error(changed);
+    const { title } = await verify();
+    const screen = await current.view.observe(signal, title, {
+      visual: current.visual,
+      ...observationOptions(),
+      allowEmpty: !current.visual,
+      useNative: () => false,
+    });
+    await verify();
+    if (!!screen.frame !== current.visual)
+      throw Error("持续观察的画面权限不符，已停止。");
+    if (current.visual) checkBounds(screen.bounds);
+    return screen;
+  }
+  async function refreshPlan({ latestKey, reply }) {
+    if (refreshes >= 2 || latestKey === sampleKey || !replaceable(reply))
+      return;
+    caption("窗口内容有变化，正在重新核对");
+    for (const ms of [180, 360, 650]) {
+      await deps.delay(ms, signal);
+      const fresh = await readSample();
+      const key = observationKey(fresh);
+      if (
+        key === latestKey &&
+        key !== sampleKey &&
+        (fresh.frame || fresh.nodes.length) &&
+        !loadingPage(fresh.nodes)
+      ) {
+        if (single && targetCount(fresh.nodes, single) !== 1) return;
+        const outcome = bindState(fresh);
+        if (outcome) return outcome;
+        observedNodes = planningNodes(fresh);
+        frame = fresh.frame;
+        bounds = fresh.bounds;
+        sampleKey = key;
+        refreshes++;
+        const plan = await request({
+          op: "refresh",
+          app: current.target.app,
+          visual: current.visual,
+          nodes: observedNodes,
+          nativeTarget: current.nativeTarget,
+        });
+        if (plan.kind !== "plan") throw Error(changed);
+        return plan;
+      }
+      latestKey = key;
+    }
   }
   // A named form uses local proposals only. Every click and write still
   // passes through Rust, the existing review path and the CUA dispatch guard.
@@ -1369,6 +1659,11 @@ export async function runControl(
   }
   async function run() {
     desktop = deps.desktop();
+    if (gesture) {
+      gestureTarget = desktop.current();
+      if (blocked.test(gestureTarget.app))
+        throw Error("此应用不适合自动操作。");
+    }
     let transfer;
     async function verifySource() {
       if (form && current && current.target.hwnd !== formLimits[0].target.hwnd)
@@ -1402,6 +1697,7 @@ export async function runControl(
       signal,
       confirm: grant,
       async beforeRun() {
+        if (gesture) return checkGesture();
         await verifySource();
         await verify({ armTarget: !!invokePoint && !nativeDispatch });
       },
@@ -1411,28 +1707,98 @@ export async function runControl(
     // request at a time, so even the first arm must wait for start.
     const started = request({
       op: "start",
+      ...(policy && { review: true }),
       goal: text,
-      general: !!batch || planText.forced,
+      general: !!gesture || !!batch || planText.forced,
     });
     async function prepare() {
       if (!model) await resolve();
       const first = await started;
       pinned();
+      if (policy && first.review !== true)
+        throw Error("原生后台不支持权限审查，请更新整个插件。");
       searchApps = first.searchApps;
-      if ((batch || planText.forced) && first.general !== true)
+      if ((gesture || batch || planText.forced) && first.general !== true)
         throw Error("原生后台不支持当前规划模式，请更新整个插件。");
       // A fully named sequence starts with its own destination. Do not
       // bind the current foreground window while waiting for that switch.
       ordered = first.kind === "switch";
       if (first.kind === "observe")
         await choose(
-          taskAccess ? taskAccess.limits[0].name : firstTaskWindow(text),
+          gesture
+            ? undefined
+            : taskAccess
+              ? taskAccess.limits[0].name
+              : firstTaskWindow(text),
         );
     }
     // Warm only this task's private connection while resolving the configured
     // model and finding its target. No MCP tools run until all gates are ready.
     let [next] = await Promise.all([started, client.ready(), prepare()]);
-    let previousView;
+    if (gesture) {
+      if (
+        next.kind !== "observe" ||
+        !current ||
+        current.target !== gestureTarget
+      )
+        throw Error(changed);
+      startStep();
+      if (policy?.mode === "auto") {
+        const result = await request({
+          op: "gestureReview",
+          kind: gesture.kind,
+          names: gesture.names.map((name) => name.normalize("NFKC")),
+        });
+        if (result.kind !== "gestureReview" || result.risk !== "low")
+          throw blockedAction();
+      }
+      const answer = await performGesture(gesture, {
+        policy,
+        target: gestureTarget,
+        driver: deps.gesture(),
+        signal,
+        delay: deps.delay,
+        onDispatch: () => {
+          nativeInFlight = true;
+        },
+        check: checkGesture,
+        async read(names) {
+          const targets = await current.view.gestureTargets(
+            names,
+            signal,
+            gestureTarget.title,
+          );
+          if (!current.granted || current.reuse || current.visualGrant)
+            throw Error(changed);
+          policy?.verify(current.identity);
+          return targets;
+        },
+        approve: (prompt, pixel) => review(prompt, {}, undefined, pixel),
+      });
+      try {
+        await checkGesture();
+        const after = await current.view.observe(signal, gestureTarget.title, {
+          visual: false,
+          allowEmpty: true,
+          useNative: () => false,
+        });
+        if (after.frame) throw Error("未请求画面，已停止。");
+        await checkGesture();
+        nativeInFlight = false;
+      } catch (cause) {
+        signal.throwIfAborted();
+        throw Error(
+          "操作已投递，无法重新核对当前窗口，请检查应用内的实际结果。",
+          { cause },
+        );
+      }
+      onTiming?.({
+        stepMs: Math.max(0, performance.now() - stepStart - approvalMs),
+        modelMs: 0,
+      });
+      return answer;
+    }
+    let previousView, reviewed;
     // Rust already blocks immediate retries. Catch longer cycles across
     // waits and switches too. Keep only digests and indices, never typed text.
     const visited = new Set();
@@ -1474,27 +1840,33 @@ export async function runControl(
       }
       await checkViews();
       const start = performance.now();
-      const reply = await deps.infer(scope, {
-        model,
-        text: input,
-        control: true,
-        navigation,
-        verification: !!check,
-        readSource: check === "source",
-        transferStep,
-        signal,
-        visual: current.visual,
-        frames: views,
-        ...(paired && { sourceFrame: transfer.frame }),
-        beforeSubmit: checkViews,
-      });
+      const runModel = (beforeSubmit) =>
+        deps.infer(scope, {
+          model,
+          text: input,
+          control: true,
+          navigation,
+          verification: !!check,
+          readSource: check === "source",
+          transferStep,
+          signal,
+          visual: current.visual,
+          frames: views,
+          ...(paired && { sourceFrame: transfer.frame }),
+          beforeSubmit,
+        });
+      const result = watch
+        ? await monitoredDecision({
+            run: runModel,
+            read: readSample,
+            check: checkViews,
+            signal,
+            key: sampleKey,
+          })
+        : { reply: await runModel(checkViews) };
       modelMs += performance.now() - start;
       await checkViews();
-      return reply;
-    }
-    function incomplete(code = "DSH_SKY_TASK_UNVERIFIED", message = uncertain) {
-      if (voice) throw Object.assign(Error(message), { code });
-      return message;
+      return result;
     }
     // Check the original observation without exposing the suggested value,
     // previous notes or history. The reader can veto but never replace text.
@@ -1506,7 +1878,7 @@ export async function runControl(
       )
         return false;
       caption("正在核对来源内容");
-      const reading = await decide(
+      const { reply: reading } = await decide(
         JSON.stringify({ goal, app, elements }),
         false,
         "source",
@@ -1551,9 +1923,59 @@ export async function runControl(
               ? "inspect"
               : "fill"
             : undefined;
-          const reply = await decide(input, navigation, undefined, step);
+          let planningInput = input;
+          if (view) {
+            memory.observe({
+              app: current.target.app,
+              changed: viewChanged,
+              view: view.full,
+            });
+            const summary = memory.snapshot();
+            if (summary || refreshes) {
+              const context = JSON.parse(input);
+              if (refreshes) context.refreshes = refreshes;
+              planningInput = JSON.stringify({ ...context, progress: summary });
+              if (planningInput.length > 48000 && summary) {
+                const { total, receipts, unchanged } = summary;
+                planningInput = JSON.stringify({
+                  ...context,
+                  progress: { total, receipts, unchanged },
+                });
+              }
+              if (planningInput.length > 48000) planningInput = input;
+            }
+          }
+          const decision = await decide(
+            planningInput,
+            navigation,
+            undefined,
+            step,
+          );
+          if (decision.latestKey) {
+            const refreshed = await refreshPlan(decision);
+            if (!refreshed)
+              return incomplete(
+                "DSH_SKY_TASK_UNVERIFIED",
+                "窗口内容变化，已丢弃旧操作，请检查当前进度。",
+              );
+            next = refreshed;
+            break;
+          }
+          const { reply } = decision;
           next = await request({ op: "propose", reply });
+          if (watch && next.kind === "switch")
+            throw Error("持续观察期间不能切换应用，已停止。");
           const proposal = view ? JSON.parse(reply) : undefined;
+          if (
+            boundState &&
+            proposal &&
+            proposal.action !== "done" &&
+            (boundState.matched ||
+              stateDispatched ||
+              proposal.action !== "click" ||
+              observedNodes[proposal.node]?.id !== boundState.id)
+          )
+            return incompleteState();
           if (
             step &&
             !["done", "wait"].includes(proposal.action) &&
@@ -1630,7 +2052,9 @@ export async function runControl(
             // A cross-window copy needs evidence of both the original value
             // and the visible result. Do not pass the planner's conclusion.
             caption("正在核对任务结果");
-            const evidence = readVerdict(await decide(input, false, "result"));
+            const result = await decide(input, false, "result");
+            if (result.latestKey) return incomplete();
+            const evidence = readVerdict(result.reply);
             return evidence ? "已核对结果，" + evidence : incomplete();
           }
           break;
@@ -1638,13 +2062,48 @@ export async function runControl(
         case "confirm":
           if (current.reuse)
             throw Error("本次语音授权仅限普通导航，请重新说明任务。");
-          if (!(await review(next.prompt, {}, next.point)))
-            throw Error("已取消该步骤，任务已停止。");
-          next = await request({ op: "approve" });
+          if (policy) {
+            await verify();
+            policy.verify(current.identity);
+            policy.inspect(next.review);
+          }
+          if (policy && !policy.manual) {
+            next = await request({ op: "authorized", mode: policy.mode });
+          } else {
+            if (!(await review(next.prompt, {}, next.point)))
+              throw Error("已取消该步骤，任务已停止。");
+            next = await request({ op: "approve" });
+          }
+          if (next.kind !== "execute") throw Error(changed);
+          reviewed = next;
           break;
         case "execute": {
           await verifySource();
           await verify();
+          if (policy) {
+            policy.verify(current.identity);
+            policy.inspect(next.review, next.action);
+            if (policy.manual && reviewed !== next) {
+              if (!(await review(stepPrompt(next))))
+                throw Error("已取消该步骤，任务已停止。");
+              await verifySource();
+              await verify();
+            }
+          }
+          reviewed = undefined;
+          if (
+            boundState &&
+            (boundState.matched ||
+              stateDispatched ||
+              next.action.kind !== "click" ||
+              next.action.id !== boundState.id)
+          )
+            return incompleteState();
+          if (watch && observationKey(await readSample()) !== sampleKey)
+            return incomplete(
+              "DSH_SKY_TASK_UNVERIFIED",
+              "窗口在执行前发生变化，未投递这一步。",
+            );
           if (current.reuse) {
             const { nav, nodes, dispatched } = current.reuse;
             if (
@@ -1783,6 +2242,14 @@ export async function runControl(
             stepMs: Math.max(0, performance.now() - stepStart - approvalMs),
             modelMs,
           });
+          const receipt = {
+            app: current.target.app,
+            action: next.action.kind,
+            label:
+              next.action.kind === "click"
+                ? observedNodes?.find((n) => n.id === next.action.id)?.name
+                : undefined,
+          };
           startStep();
           // An action can change the document title. The next observation
           // must still come from the same native and MCP window.
@@ -1805,6 +2272,8 @@ export async function runControl(
               ? 65
               : 100;
           next = await request({ op: "acted" });
+          if (boundState) stateDispatched = true;
+          memory.record(receipt);
           progress();
           current.controlsPending =
             next.kind === "observe" &&
@@ -1824,6 +2293,7 @@ export async function runControl(
           await choose(next.app);
           previousView = undefined;
           next = await request({ op: "switched" });
+          memory.record({ app: current.target.app, action: "switch" });
           break;
         case "done":
           await verifyRemainingTabs();
@@ -1842,6 +2312,7 @@ export async function runControl(
     return result;
   } finally {
     clearTimeout(timer);
+    memory.clear();
     signal.removeEventListener("abort", onAbort);
     local.abort();
     for (const entry of apps) entry.webProof = undefined;

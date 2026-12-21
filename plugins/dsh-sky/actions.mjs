@@ -1,6 +1,7 @@
 import { win32 } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { controlPolicy } from "./control-mode.mjs";
 
 const catalog = [
   {
@@ -864,7 +865,8 @@ async function selectFile(host, entry, signal) {
 
 // A browser owns its tab/profile selection. Never type into an address bar
 // or let page, model or transcript text supply a command-line argument.
-async function openGitHub(scope, signal, host, grants) {
+async function openGitHub(scope, signal, host, access) {
+  const grants = access?.appGrants;
   const needsGrant =
     "请先通过 DSH-Sky 打开并授权 Chrome 或 Edge，再说「打开 GitHub」。";
   if (!grants) return needsGrant;
@@ -880,7 +882,8 @@ async function openGitHub(scope, signal, host, grants) {
   await checkTarget(scope, front.app);
   signal.throwIfAborted();
   const identity = grants.identify(front.path);
-  if (!grants.allows(identity)) return needsGrant;
+  const policy = controlPolicy(grants);
+  if (!policy && !grants.allows(identity)) return needsGrant;
   let file;
   try {
     file = await selectFile(host, browser, signal);
@@ -897,7 +900,22 @@ async function openGitHub(scope, signal, host, grants) {
     throw Error("无法确认前台浏览器的安装位置和发布者，未打开 GitHub。");
   await checkTarget(scope, front.app);
   signal.throwIfAborted();
-  if (!grants.allows(identity)) throw Error("应用授权已撤销或程序已更改。");
+  if (policy) {
+    if (
+      !(await authorizeLaunch(
+        scope,
+        signal,
+        access,
+        policy,
+        identity,
+        front.app,
+        "打开 GitHub 首页",
+        () => isDeepStrictEqual(front, host.current()),
+      ))
+    )
+      return "已取消打开 GitHub。";
+  } else if (!grants.allows(identity))
+    throw Error("应用授权已撤销或程序已更改。");
   if (!isDeepStrictEqual(front, host.current()))
     throw Error("前台应用或窗口已改变，任务已停止。");
   signal.throwIfAborted();
@@ -909,13 +927,46 @@ async function openGitHub(scope, signal, host, grants) {
   return "已请求 " + browser.label + " 打开 GitHub。";
 }
 
+async function authorizeLaunch(
+  scope,
+  signal,
+  access,
+  policy,
+  identity,
+  app,
+  action,
+  unchanged,
+) {
+  const ask = !policy.allowed(identity);
+  if (ask) {
+    const prompt = policy.manual
+      ? "无授权 · 仅允许这一次使用「" + app + "」" + action + "？"
+      : policy.prompt(app, action);
+    if (
+      (await access.confirm(
+        prompt,
+        policy.manual
+          ? { taskGrant: true }
+          : { appGrant: true, rememberApp: true },
+      )) !== true
+    )
+      return false;
+  }
+  signal.throwIfAborted();
+  await checkTarget(scope, app);
+  signal.throwIfAborted();
+  if (unchanged && !unchanged())
+    throw Error("前台应用或窗口已改变，任务已停止。");
+  if (ask) policy.remember(identity);
+  else policy.verify(identity);
+  return true;
+}
 // The desktop checks the installed program before offering to remember it.
 // A submitted JSON object cannot substitute for a local launch intent.
 export async function launch(scope, intent, signal, host, access) {
   if (!pending.delete(intent)) throw Error("请重新输入并确认打开应用的指令。");
   signal.throwIfAborted();
-  if (intent.id === "github")
-    return openGitHub(scope, signal, host, access?.appGrants);
+  if (intent.id === "github") return openGitHub(scope, signal, host, access);
   const entry = catalog.find((app) => app.id === intent.id);
   await checkTarget(scope, entry.files[0]);
   signal.throwIfAborted();
@@ -932,7 +983,21 @@ export async function launch(scope, intent, signal, host, access) {
   if (!file)
     throw Error("无法唯一确认" + entry.label + "的安装位置和发布者，未启动。");
   const identity = access?.appGrants.identify(file);
-  if (identity && !access.appGrants.allows(identity)) {
+  const policy = controlPolicy(access?.appGrants);
+  if (policy) {
+    if (
+      !(await authorizeLaunch(
+        scope,
+        signal,
+        access,
+        policy,
+        identity,
+        win32.basename(file),
+        "启动" + entry.label,
+      ))
+    )
+      return "已取消打开" + entry.label + "。";
+  } else if (identity && !access.appGrants.allows(identity)) {
     const approved = await access.confirm(
       "打开「" +
         entry.label +
@@ -947,7 +1012,8 @@ export async function launch(scope, intent, signal, host, access) {
   }
   await checkTarget(scope, win32.basename(file));
   signal.throwIfAborted();
-  if (identity && !access.appGrants.allows(identity))
+  if (policy) policy.verify(identity);
+  else if (identity && !access.appGrants.allows(identity))
     throw Error("应用授权已撤销或程序已更改。");
   try {
     await host.dispatch(file);
