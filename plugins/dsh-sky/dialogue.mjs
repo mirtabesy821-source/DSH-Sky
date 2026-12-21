@@ -1,5 +1,6 @@
 import {
   firstTaskWindow,
+  formTransfer,
   isPageScroll,
   isResultClick,
   opensGitHub,
@@ -187,7 +188,10 @@ export function voiceIntent(raw, previous = "") {
   }
   if (
     question.test(text) ||
-    refusal.test(request) ||
+    // Only an exact form request uses “分别填” in the affirmative.
+    refusal.test(
+      formTransfer(request) ? request.replace("分别填", "填") : request,
+    ) ||
     discussion.test(request) ||
     report.test(instruction)
   )

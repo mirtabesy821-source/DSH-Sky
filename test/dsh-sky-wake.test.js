@@ -253,6 +253,55 @@ test("an unused handshake expires after 25 seconds without closing the palette",
   assert.equal(closed, 1);
 });
 
+test("only progress from the active desktop task renews palette idle expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const completed = Promise.withResolvers();
+  let task;
+  const f = start(t, undefined, (options) => {
+    task = options;
+    return completed.promise;
+  });
+  f.emit("wake");
+  const id = f.sent.at(-1).id;
+  f.emit("action", { id, action: "control", text: "连续查看分页" });
+  await flush();
+  const receipt = { stepMs: 240000, modelMs: 500 };
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(240000);
+    assert.equal(task.signal.aborted, false);
+    task.onTiming(receipt);
+  }
+  completed.resolve("完成");
+  await flush();
+  assert.match(f.sent.at(-1).text, /完成\n3 步/);
+  t.mock.timers.tick(599999);
+  task.onTiming(receipt);
+  assert.equal(f.sent.at(-1).value, "reply");
+  t.mock.timers.tick(1);
+  assert.equal(f.sent.at(-1).value, "close");
+});
+
+test("invalid step timing cannot keep an idle control job alive", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let task;
+  const f = start(t, undefined, (options) => {
+    task = options;
+    return new Promise((resolve) =>
+      task.signal.addEventListener("abort", () => resolve("已停止")),
+    );
+  });
+  f.emit("wake");
+  const id = f.sent.at(-1).id;
+  f.emit("action", { id, action: "control", text: "查看下一页" });
+  await flush();
+  t.mock.timers.tick(599999);
+  assert.throws(() => task.onTiming({ stepMs: NaN, modelMs: -1 }), TypeError);
+  t.mock.timers.tick(1);
+  assert.equal(task.signal.aborted, true);
+  await flush();
+  assert.equal(f.sent.at(-1).value, "close");
+});
+
 test("typed native control is independent of speech and the ordinary ask route", async (t) => {
   const calls = [];
   const { f, channel, events, action } = await openControl(

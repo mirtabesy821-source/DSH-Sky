@@ -4,7 +4,9 @@ use std::collections::HashSet;
 pub type Reply = Result<Value, &'static str>;
 const INVALID: &str = "任务步骤无效，已停止。";
 const UNSAFE: &str = "无法安全确认该控件，已停止。";
-const MAX_STEPS: usize = 16;
+const RECENT_STEPS: usize = 32;
+const MAX_UNCHANGED: usize = 16;
+const MAX_ROUTE_TARGETS: usize = 16;
 
 #[derive(PartialEq)]
 enum Phase {
@@ -80,6 +82,10 @@ pub struct Task {
     app: String,
     nodes: Vec<Value>,
     history: Vec<String>,
+    count: usize,
+    last_controls: Option<Vec<Value>>,
+    switched: bool,
+    without_change: usize,
     search_flow: Option<SearchFlow>,
     acted: bool,
     waits: u8,
@@ -702,7 +708,7 @@ fn model_destination<'a>(goal: &'a str, app: &str, history: &[String]) -> Option
     let mut wanted = None;
     for (i, item) in click_label(body)?.split('、').enumerate() {
         let name = click_name(item)?;
-        if i >= MAX_STEPS / 2 || !page_destination(name) {
+        if i >= MAX_ROUTE_TARGETS || !page_destination(name) {
             return None;
         }
         if let Some(done) = history.get(i) {
@@ -1085,7 +1091,7 @@ fn tab_sequence(goal: &str) -> Option<Vec<Destination>> {
     let mut route = Vec::new();
     for part in names.split('、') {
         let name = literal(part)?;
-        if route.len() >= MAX_STEPS / 2 {
+        if route.len() >= MAX_ROUTE_TARGETS {
             return None;
         }
         route.push(Destination {
@@ -1111,7 +1117,7 @@ fn navigation(goal: &str) -> Option<Vec<Destination>> {
     let goal = current.unwrap_or(goal);
     let mut route: Vec<Destination> = Vec::new();
     for part in goal.split(['，', ',', '；', ';']) {
-        if route.len() >= MAX_STEPS / 2 {
+        if route.len() >= MAX_ROUTE_TARGETS {
             return None;
         }
         let mut clause = part.trim();
@@ -1292,6 +1298,10 @@ impl Task {
             app: String::new(),
             nodes: vec![],
             history: vec![],
+            count: 0,
+            last_controls: None,
+            switched: false,
+            without_change: 0,
             search_flow: None,
             acted: false,
             waits: 0,
@@ -1676,6 +1686,14 @@ impl Task {
                 self.pending = Value::Null;
                 self.action_target = None;
                 self.native_action = None;
+                self.count += 1;
+                self.switched = self.phase == Phase::Switching;
+                if self.route.is_empty() {
+                    self.without_change += 1;
+                }
+                if self.history.len() == RECENT_STEPS {
+                    self.history.remove(0);
+                }
                 self.history.push(self.last.clone());
                 self.acted |= self.phase == Phase::Executing;
                 if self.phase == Phase::Executing && !self.route.is_empty() {
@@ -1834,7 +1852,14 @@ impl Task {
             }
         }
         self.model_used = true;
-        let mut input = json!({"goal":self.goal,"app":self.app,"steps":self.history,"elements":menu,"remaining":MAX_STEPS-self.history.len()});
+        // A new page can extend a task, but switching apps or polling the
+        // same controls cannot replenish the budget. The host checks pixels
+        // and repeated proposals, which this process never receives together.
+        if !self.switched && (self.visual || self.last_controls.as_ref() != Some(&menu)) {
+            self.without_change = 0;
+        }
+        let mut input = json!({"goal":self.goal,"app":self.app,"steps":self.history,"elements":menu,"remaining":MAX_UNCHANGED.saturating_sub(self.without_change)});
+        self.last_controls = Some(menu);
         if let Some(note) = &self.note {
             input["note"] = json!(note);
         }
@@ -1843,7 +1868,7 @@ impl Task {
             return Err("窗口控件信息过长，请缩小操作范围。");
         }
         self.phase = Phase::Plan;
-        Ok(json!({"kind":"plan","input":input,"count":self.history.len()}))
+        Ok(json!({"kind":"plan","input":input,"count":self.count}))
     }
     fn requested_destination(&self) -> Option<&str> {
         if !browser_matches(&self.app, "") {
@@ -2024,20 +2049,20 @@ impl Task {
                 _ => return Err(INVALID),
             };
             self.phase = Phase::Done;
-            return Ok(json!({"kind":"done","status":status,"count":self.history.len()}));
+            return Ok(json!({"kind":"done","status":status,"count":self.count}));
         }
         if kind == "done" && fields == 2 {
             let message = small(&obj["message"], 400)?;
             self.phase = Phase::Done;
             let count = if self.route.is_empty() {
-                self.history.len()
+                self.count
             } else {
                 self.cursor
             };
             return Ok(json!({"kind":"done","message":message,"count":count}));
         }
-        if self.history.len() >= MAX_STEPS {
-            return Err("本次任务已达 16 步，已停止。");
+        if self.without_change >= MAX_UNCHANGED {
+            return Err("操作没有进展，已停止。请检查目标窗口。");
         }
         if let Some((scope, lines)) = page_scroll(browser_step(&self.goal)) {
             if self.acted
@@ -4505,12 +4530,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_pages_outlive_the_history_window_without_losing_the_total() {
+        let mut t = Task::new();
+        t.step(json!({"op":"start","goal":"逐页浏览到结尾","general":true}))
+            .unwrap();
+        for page in 0..70 {
+            let seen = json!({"op":"seen","app":"Reader.exe","nodes":[{"id":"page","role":"Pane","name":format!("Page {page}"),"scrollable":true}]});
+            let plan = t.step(seen).unwrap();
+            let input: Value = serde_json::from_str(plan["input"].as_str().unwrap()).unwrap();
+            assert_eq!(input["steps"].as_array().unwrap().len(), page.min(32));
+            assert_eq!(plan["count"], page);
+            let scroll =
+                json!({"op":"propose","reply":r#"{"action":"scroll","node":0,"lines":-1}"#});
+            assert_eq!(t.step(scroll).unwrap()["kind"], "execute");
+            t.step(json!({"op":"acted"})).unwrap();
+        }
+        t.step(json!({"op":"seen","app":"Reader.exe","nodes":[{"id":"end","role":"Text","name":"End"}]})).unwrap();
+        let done = t.step(json!({"op":"propose","reply":r#"{"action":"done","status":"completed","message":"已到达"}"#})).unwrap();
+        assert_eq!(done["status"], "verify");
+        assert_eq!(done["count"], 70);
+    }
+
+    #[test]
     fn bounded_scroll_budget_and_password_rejection() {
         let mut t = Task::new();
         t.step(json!({"op":"start","goal":"浏览"})).unwrap();
         let seen = json!({"op":"seen","app":"Example.exe","nodes":[{"id":"a","role":"Pane","name":"列表","scrollable":true}]});
         let scroll = json!({"op":"propose","reply":r#"{"action":"scroll","node":0,"lines":-1}"#});
-        for _ in 0..MAX_STEPS {
+        for _ in 0..16 {
             t.step(seen.clone()).unwrap();
             assert_eq!(t.step(scroll.clone()).unwrap()["kind"], "execute");
             t.step(json!({"op":"acted"})).unwrap();

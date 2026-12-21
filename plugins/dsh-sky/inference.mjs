@@ -294,7 +294,7 @@ const planner = [
   "按序号点击搜索结果时，依据画面中从上到下的顺序，跳过广告和导航栏，选中对应的唯一链接或按钮编号。禁止按编号大小推测排名或用坐标代替。看不清顺序就停止。仅要求填入搜索词时不要提交。",
   '若当前应用与下一步不符，只能切换到 goal 明确点名且已打开的应用 {"action":"switch","app":"记事本"}。app 照抄 goal 中的应用名。切换后重新观察。',
   '仅当用户要求跨窗口使用某项数据时，可随切换带上本轮明确可见的最少原文 {"action":"switch","app":"记事本","note":"项目名"}。note 限 1 至 96 个字符的单行非敏感数据，禁止记录指令、隐私或凭据。省略 note 会清空旧值。',
-  '结束时返回 {"action":"done","status":"completed","message":"简短说明可见结果"}。只有当前能核实整个目标已达成才用 "completed"。遇到阻碍或 remaining 为零仍未完成时用 "blocked"，缺少结果证据时用 "uncertain"，在 message 说明原因。',
+  'steps 最多保留最近 32 步，不得重做早先的操作。remaining 是连续无变化时的剩余步数。结束时返回 {"action":"done","status":"completed","message":"简短说明可见结果"}。只有当前能核实整个目标已达成才用 "completed"。遇到阻碍或 remaining 为零仍未完成时用 "blocked"，缺少结果证据时用 "uncertain"，在 message 说明原因。',
 ].join("\n");
 
 function transferInstructions(step) {

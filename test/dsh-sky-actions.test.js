@@ -6,12 +6,44 @@ const {
   launch,
   checkTarget,
   firstTaskWindow,
+  formTransfer,
   isDirectTransfer,
   isPageScroll,
   isResultClick,
   taskWindows,
   windowSelector,
 } = require("../plugins/dsh-sky/actions.mjs");
+
+test("a form transfer binds two named apps and two to four exact, distinct fields", () => {
+  const text = "请把 Chrome 里的项目名、项目编号分别填入 Form.exe 的同名字段";
+  assert.deepEqual(formTransfer(text), {
+    source: "Chrome",
+    destination: "Form.exe",
+    fields: ["项目名", "项目编号"],
+  });
+  assert.deepEqual(taskWindows(text), ["Chrome", "Form.exe"]);
+  assert.equal(firstTaskWindow(text), "Chrome");
+  assert.equal(windowSelector(text, "Form.exe").kind, "app");
+  assert.equal(windowSelector(text, "Other.exe").kind, "manual");
+  assert.deepEqual(
+    formTransfer(
+      "将A.exe的项目名称、项目编号、标题和备注分别填到B.exe的同名字段。",
+    ).fields,
+    ["项目名称", "项目编号", "标题", "备注"],
+  );
+  for (const goal of [
+    "不要" + text,
+    "输入「" + text + "」",
+    text + "然后提交",
+    text.replace("项目编号", "密码"),
+    text.replace("项目编号", "项目名"),
+    text.replace("项目编号", "项目名称"),
+    text.replace("项目编号", "项目编号、标题、备注、正文"),
+    text.replace("Form.exe", "chrome.exe"),
+    text.replace("Chrome", "A.exe 和 B.exe"),
+  ])
+    assert.equal(formTransfer(goal), undefined, goal);
+});
 
 test("one page scroll stays on the current page or its named browser", () => {
   for (const [goal, name] of [

@@ -554,13 +554,15 @@ fn work() -> Result<(), &'static str> {
         stopped.store(true, Ordering::Release);
     });
     let mut guard = Guard::default();
-    let end = Instant::now() + Duration::from_secs(120);
+    let idle = Duration::from_secs(300);
+    let mut end = Instant::now() + idle;
     loop {
         if Instant::now() >= end {
-            return Err("任务已达两分钟，已停止。");
+            return Err("五分钟没有新操作，任务已停止。请核对当前进度。");
         }
         match rx.recv_timeout(Duration::from_millis(16)) {
             Ok(req) => {
+                let acted = req["op"] == "acted";
                 let reply = if matches!(
                     req["op"].as_str(),
                     Some("nativeRead" | "nativeSelect" | "nativeAction")
@@ -569,6 +571,9 @@ fn work() -> Result<(), &'static str> {
                 } else {
                     dispatch(req, &mut task, &mut guard)?
                 };
+                if acted {
+                    end = Instant::now() + idle;
+                }
                 if send(reply).is_err() {
                     return Ok(());
                 }

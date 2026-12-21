@@ -1410,6 +1410,229 @@ test("types literal data only into a focused, empty, writable Value field", asyn
   assert.equal(state.calls.length, 1);
 });
 
+const formTarget = { ...target, hwnd: 123n };
+const emptyForm = [
+  { name: "项目名", text: "" },
+  { name: "项目编号", text: "" },
+];
+const formRows = [
+  edit.replace("搜索", "项目名"),
+  '- [3/1] Edit valueWritable=true "项目编号" = "" patterns=["Value"] bounds=[2,60,100,40]',
+];
+const sourceRows = [
+  '- [4/1] Text "项目名：Atlas" bounds=[1,2,60,15]',
+  '- [4/2] Text "项目编号: AB-12" bounds=[2,22,60,15]',
+];
+
+test("ordinary form reads require the original native window, even for a matching title", async () => {
+  for (const options of [
+    { form: emptyForm },
+    { sourceFields: ["项目名", "项目编号"] },
+  ]) {
+    for (const hwnd of [undefined, 0n, "123", 42n]) {
+      const { client, state } = fixture({ ...target, hwnd });
+      state.rows = options.form ? formRows : sourceRows;
+      await assert.rejects(client.observe(signal, target.title, options));
+      if (hwnd !== 42n) assert.equal(state.commands.length, 0);
+      assert.equal(state.reads.tree, 0);
+      assert.deepEqual(state.calls, []);
+    }
+  }
+});
+
+test("a form rejects competing focus even outside its named fields or during dispatch", async () => {
+  const { client, state } = fixture(formTarget);
+  const options = { form: emptyForm };
+  const read = () => client.observe(signal, target.title, options);
+  const type = { kind: "type", id: "2/1", text: "Atlas" };
+  for (const rows of [
+    [formRows[0], formRows[1].replace("Edit ", "Edit focused ")],
+    [...formRows, button.replace("Button ", "Button focused ")],
+  ]) {
+    state.rows = rows;
+    await assert.rejects(read());
+    state.rows = formRows;
+    await read();
+    state.rows = rows;
+    await assert.rejects(client.act(type, signal, options));
+  }
+  assert.deepEqual(state.calls, []);
+});
+
+test("a form checks every named editor and the exact prior write without exposing field values", async () => {
+  const { client, state } = fixture(formTarget);
+  const form = [{ name: "项目名", text: "Atlas" }, emptyForm[1]];
+  state.rows = formRows;
+  await assert.rejects(client.observe(signal, target.title, { form }));
+  state.rows = [formRows[0].replace('= ""', '= "Atlas"'), formRows[1], button];
+  const view = await client.observe(signal, target.title, { form });
+  assert.deepEqual(
+    view.nodes.map((n) => n.name),
+    ["项目名", "项目编号"],
+  );
+  assert.doesNotMatch(JSON.stringify(state.blocks), /Atlas/);
+  for (const changed of [
+    formRows[1].replace('= ""', '= "draft"'),
+    formRows[1].replace("Edit", "Edit disabled"),
+    formRows[1].replace("Writable=true", "Writable=false"),
+    formRows[1].replace("Value", "Text"),
+    formRows[1].replace("2,60", "2,195"),
+    formRows[1].replace("patterns=", 'automationId="PasswordBox" patterns='),
+    formRows[1].replace(' = ""', ""),
+    formRows[1] + '\n- [4/1] Edit disabled "项目编号" bounds=[1,1,1,1]',
+    formRows[1] + "\n[Child list incomplete]",
+  ]) {
+    state.rows[1] = changed;
+    await assert.rejects(client.observe(signal, target.title, { form }));
+    assert.doesNotMatch(JSON.stringify(state.blocks), /Atlas|draft/);
+  }
+  assert.deepEqual(state.calls, []);
+});
+
+test("a form rechecks all fields at click and write, consumes the observation and never replays input", async () => {
+  const { client, state, window } = fixture(formTarget);
+  const options = { form: emptyForm };
+  const click = { kind: "click", id: "3/1" };
+  const type = { kind: "type", id: "3/1", text: "AB-12" };
+  const read = () => client.observe(signal, target.title, options);
+  state.rows = [...formRows];
+  await read();
+  state.rows[0] = formRows[0].replace('= ""', '= "draft"');
+  await assert.rejects(client.act(click, signal, options));
+  state.rows[0] = formRows[0];
+  await assert.rejects(client.act(click, signal, options));
+  await read();
+  await client.act(click, signal, options);
+  state.rows[0] = formRows[0].replace("focused ", "");
+  state.rows[1] = formRows[1].replace("Edit ", "Edit focused ");
+  await read();
+  const list = window.listActions;
+  window.listActions = async (id) => {
+    state.rows[0] = formRows[0].replace('= ""', '= "draft"');
+    return list(id);
+  };
+  await assert.rejects(client.act(type, signal, options));
+  window.listActions = list;
+  state.rows[0] = formRows[0].replace("focused ", "");
+  await read();
+  await client.act(type, signal, options);
+  await assert.rejects(client.act(type, signal, options));
+  const written = { form: [emptyForm[0], { name: "项目编号", text: "AB-12" }] };
+  await assert.rejects(client.observe(signal, target.title, written));
+  state.rows[1] = state.rows[1].replace('= ""', '= "AB-12"');
+  await client.observe(signal, target.title, written);
+  await assert.rejects(client.act(click, signal, written));
+  assert.deepEqual(state.calls, [
+    ["click", "3/1"],
+    ["performAction", "3/1", "Value.SetValue", "AB-12"],
+  ]);
+  assert.equal(state.captures, 0);
+});
+
+test("a form cannot change its contract or use another action path", async () => {
+  const { client, state, window } = fixture(formTarget);
+  const sourceFields = ["项目名", "项目编号"];
+  const form = emptyForm;
+  const read = (options = { form }) =>
+    client.observe(signal, target.title, options);
+  state.rows = [...formRows, button];
+  for (const options of [
+    { form: [] },
+    { form: [form[0]] },
+    { form: Array(5).fill(form[0]) },
+    { form: [form[0], form[0]] },
+    { form: [form[0], { name: "项目编号", text: null }] },
+    { form, preferredName: "项目名" },
+    { form, visual: true },
+    { form, nativeRead: () => assert.fail() },
+  ])
+    await assert.rejects(read(options));
+  assert.equal(state.commands.length, 0);
+  const tree = window.getAccessibilityTree;
+  window.getAccessibilityTree = (options) => {
+    assert.equal(options.maxElements, 10000);
+    assert.equal(options.maxDepth, 100);
+    return tree(options);
+  };
+  for (const options of [
+    {},
+    { form: [...form].reverse() },
+    { form, invokeOnly: true },
+    { form, nativeAction: () => assert.fail() },
+    { form, requireSearchButton: true },
+    { form, sourceFields },
+  ]) {
+    await read();
+    await assert.rejects(
+      client.act({ kind: "click", id: "2/1" }, signal, options),
+    );
+  }
+  for (const action of [
+    { kind: "type", id: "2/1", text: "x".repeat(49) },
+    { kind: "click", id: "1/2/-3" },
+    { kind: "scroll", id: "2/1", lines: 1 },
+    point,
+  ]) {
+    await read();
+    await assert.rejects(client.act(action, signal, { form }));
+  }
+  assert.deepEqual(state.calls, []);
+});
+
+test("a form source cannot take text from inside an interactive control", async () => {
+  const { client, state } = fixture(formTarget);
+  const options = { sourceFields: ["项目名", "项目编号"] };
+  const read = () => client.observe(signal, target.title, options);
+  const panel = '- [7/3] Group "详情" bounds=[0,0,180,80]';
+  for (const parent of [
+    button,
+    edit,
+    '- [1/1] Hyperlink "详情" bounds=[0,0,180,80]',
+    button.replace("Button", "Custom"),
+    button.replace("Button", "Custom").replace("Invoke", "Value"),
+  ]) {
+    state.rows = [parent, "  " + panel, "    " + sourceRows[0], sourceRows[1]];
+    await assert.rejects(read());
+    assert.doesNotMatch(JSON.stringify(state.blocks), /Atlas/);
+  }
+  state.rows = [button, panel, "  " + sourceRows[0], sourceRows[1]];
+  assert.equal((await read()).nodes.length, 2);
+  assert.deepEqual(state.calls, []);
+});
+
+test("source fields expose only unique visible static label-value pairs and cannot seed a click", async () => {
+  const { client, state } = fixture(formTarget);
+  const sourceFields = ["项目名", "项目编号"];
+  const [first, second] = sourceRows;
+  const read = (options) =>
+    client.observe(signal, target.title, { sourceFields, ...options });
+  state.rows = [button, first, edit, second];
+  const { nodes } = await read();
+  assert.deepEqual(
+    nodes.map((n) => n.name),
+    ["项目名：Atlas", "项目编号: AB-12"],
+  );
+  await assert.rejects(client.act({ kind: "click", id: "4/1" }, signal));
+  for (const changed of [
+    first.replace("项目名：", "项目名称："),
+    first.replace("Atlas", ""),
+    first.replace("Text", "Edit"),
+    first.replace("Text", "Text disabled"),
+    first.replace("bounds=", 'patterns=["Invoke"] bounds='),
+    first.replace("1,2,60", "-60,2,60"),
+    first + "\n" + first.replace("4/1", "4/9").replace("Atlas", "Other"),
+    first + "\n[One child could not be read]",
+  ]) {
+    state.rows = [changed, second];
+    await assert.rejects(read());
+  }
+  state.rows = [first, second];
+  await assert.rejects(read(visual));
+  await assert.rejects(read({ form: emptyForm }));
+  assert.deepEqual(state.calls, []);
+  assert.equal(state.captures, 0);
+});
+
 test("only advertised UIA scrolling is dispatched and never a system wheel event", async () => {
   const { client, state, window } = fixture();
   const action = { kind: "scroll", id: "2/2", lines: -3 };

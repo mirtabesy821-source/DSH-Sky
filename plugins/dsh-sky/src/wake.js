@@ -11,7 +11,7 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
   async function request(method, headers, timeout, body, external) {
     const signal = AbortSignal.any([
       life.signal,
-      AbortSignal.timeout(timeout),
+      ...(timeout === null ? [] : [AbortSignal.timeout(timeout)]),
       ...(external ? [external] : []),
     ]);
     const response = await browser.fetch("/dsh-sky/v4/wake", {
@@ -86,13 +86,15 @@ function connectWake(onAction, browser = globalThis, onConsent, onApps) {
         headers["content-type"] = "application/json";
         body = JSON.stringify(opts.data);
       }
+      // A single desktop task has a host-side inactivity limit. Keep its
+      // POST tied to cancellation and the connection, even on long tasks.
       return request(
         "POST",
         headers,
         method === "level" || method === "voiceNotice"
           ? 350
           : method === "control"
-            ? 140000
+            ? null
             : method === "ask"
               ? 155000
               : ["voiceTurn", "voiceView", "voiceRelease"].includes(method)

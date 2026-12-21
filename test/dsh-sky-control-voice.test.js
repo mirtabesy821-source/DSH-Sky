@@ -255,7 +255,7 @@ test("foreground-only control refuses background capture and sends stop on blur"
   assert.deepEqual(active.log.slice(-2), ["stop", "closed"]);
 });
 
-test("the dedicated control request carries the job, text and an abortable 140s timeout", async (t) => {
+test("a single control POST has no total deadline and still aborts on stop or disconnect", async (t) => {
   let first = true;
   const timeouts = [];
   t.mock.method(AbortSignal, "timeout", (ms) => {
@@ -284,13 +284,15 @@ test("the dedicated control request carries the job, text and an abortable 140s 
   });
   t.after(() => wake.dispose());
   await flush();
+  assert.deepEqual(timeouts, [11000, 11000]);
+  const submit = (signal) =>
+    wake.post("control", { id, job }, { data: { text: "翻到下一页" }, signal });
   const ctl = new AbortController();
-  const pending = wake.post(
-    "control",
-    { id, job },
-    { data: { text: "翻到下一页" }, signal: ctl.signal },
-  );
-  assert.equal(timeouts.at(-1), 140000);
+  const pending = submit(ctl.signal);
   ctl.abort();
   await assert.rejects(pending, { name: "AbortError" });
+  const disconnected = submit();
+  wake.dispose();
+  await assert.rejects(disconnected, { name: "AbortError" });
+  assert.deepEqual(timeouts, [11000, 11000]);
 });

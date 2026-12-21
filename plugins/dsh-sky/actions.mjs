@@ -198,7 +198,38 @@ const readObject =
   /^(?:[里中内]\s*)?(?:找出|找到|查看|看看|看一下|看下|读取|提取)\s*/u;
 const visualObject =
   /^\p{Script=Han}{0,10}(?:卡片?|面板|区域|方框)[里中内上的]/u;
+
+// One explicit pair of windows, never an app name obtained from a field.
+// The same literal labels must be present in both windows.
+export function formTransfer(goal) {
+  const match =
+    /^(?:把|将)\s*(.+?)\s*(?:[里中内]的?|的)\s*([^，,。；;]+?)\s*分别填[入到进]\s*(.+?)\s*的同名字段[。.]?$/u.exec(
+      windowCommand(goal),
+    );
+  if (!match) return;
+  const [, source, list, destination] = match;
+  const fields = list.split(/\s*[、和与]\s*/u);
+  if (
+    fields.length < 2 ||
+    fields.length > 4 ||
+    fields.some(
+      (field) =>
+        !/^(?:项目名(?:称)?|项目编号|标题|正文|备注|名称)$/u.test(field),
+    ) ||
+    new Set(fields.map((field) => (field === "项目名称" ? "项目名" : field)))
+      .size !== fields.length ||
+    ![source, destination].every(
+      (name) => name.length <= 32 && appToken(name, false) === normalize(name),
+    ) ||
+    taskAppKey(source) === taskAppKey(destination)
+  )
+    return;
+  return { source, destination, fields };
+}
+
 function transferWindows(command) {
+  const form = formTransfer(command);
+  if (form) return [form.source, form.destination];
   const source =
     /^(?:把|将|从|在|看看|看一下|看下|查看|看|读取|找出|找到)\s*(.+)$/u.exec(
       command,

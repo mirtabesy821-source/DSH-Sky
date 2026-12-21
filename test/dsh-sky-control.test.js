@@ -121,6 +121,99 @@ test(
     assert.equal(f.observation, 1);
   },
 );
+test("waiting without any progress eventually closes a stalled task", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = harness(t);
+  let signal;
+  f.deps.backend = (args) => {
+    signal = args.signal;
+    return {
+      request: async () => ({ kind: "observe" }),
+      close: async () => {},
+    };
+  };
+  f.deps.resolve = () => new Promise(() => {});
+  const pending = assert.rejects(f.run(), /五分钟/);
+  t.mock.timers.tick(299999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.equal(f.closed, 1);
+  assert.deepEqual(f.execute, []);
+});
+
+test(
+  "a progressing task can run beyond five minutes without losing its original guard",
+  windows,
+  async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = harness(t);
+    f.options.text = "电脑操作，向下滚动，找到第 41 页";
+    f.located = { kind: "found", target: example, foreground: true };
+    const open = f.deps.window;
+    f.deps.window = (...args) => {
+      const api = open(...args);
+      return {
+        ...api,
+        async observe(...params) {
+          await api.observe(...params);
+          return {
+            nodes: [
+              {
+                id: "pane",
+                name: "第" + f.observation + "页",
+                role: "Pane",
+                scrollable: true,
+              },
+            ],
+          };
+        },
+      };
+    };
+    f.onModel = () => t.mock.timers.tick(45000);
+    for (let i = 0; i < 40; i++)
+      f.outputs.push({ action: "scroll", node: 0, lines: -1 });
+    f.outputs.push(
+      { action: "done", status: "completed", message: "已到达" },
+      { status: "verified", evidence: "第41页" },
+    );
+    assert.match(await f.run(), /已核对.*第41页/);
+    assert.equal(f.execute.length, 40);
+    assert.equal(f.connections, 1);
+    assert.equal(f.reviews.length, 1);
+  },
+);
+
+test(
+  "ordinary planning stops a repeated scroll when the view did not move",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.options.text = "电脑操作，找到最新的页面";
+    const open = f.deps.window;
+    f.deps.window = (...args) => {
+      const api = open(...args);
+      return {
+        ...api,
+        async observe(...params) {
+          await api.observe(...params);
+          return {
+            nodes: [
+              { id: "pane", name: "最后一页", role: "Pane", scrollable: true },
+            ],
+          };
+        },
+      };
+    };
+    f.outputs.push(
+      { action: "scroll", node: 0, lines: -1 },
+      { action: "scroll", node: 0, lines: -3 },
+    );
+    assert.match(await f.run(), /已停止重复操作/);
+    assert.equal(f.execute.length, 1);
+  },
+);
+
 function crossApp(t) {
   const f = harness(t);
   const other = {
@@ -900,6 +993,102 @@ test(
       assert.equal(f.execute.length, 1);
       assert.equal(f.submissions.length, 1);
     }
+  },
+);
+function pendingControls(t, rows) {
+  const f = harness(t);
+  f.options.text = "电脑操作，点击发送";
+  f.outputs.push({ action: "click", node: 1 });
+  const open = f.deps.window;
+  f.deps.window = (...args) => {
+    const win = open(...args);
+    return {
+      ...win,
+      async observe(...params) {
+        const screen = await win.observe(...params);
+        if (!f.execute.length) return screen;
+        const nodes = rows(f);
+        if (!nodes.length && !params[2].allowEmpty)
+          throw Error("此窗口没有可安全使用的辅助功能控件。");
+        return { nodes };
+      },
+    };
+  };
+  return f;
+}
+test(
+  "a temporary empty control tree after an approved click only rereads the same window",
+  windows,
+  async (t) => {
+    const f = pendingControls(t, ({ observation }) =>
+      observation < 4 ? [] : [{ id: "receipt", role: "Text", name: "已发送" }],
+    );
+    f.outputs.push(
+      { action: "done", status: "completed", message: "已完成" },
+      { status: "verified", evidence: "已显示发送回执" },
+    );
+    assert.match(await f.run(), /已显示发送回执/);
+    assert.equal(f.observation, 4);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.reviews.length, 2);
+    assert.equal(f.submissions.length, 3);
+    assert.equal(f.captures, undefined);
+  },
+);
+test(
+  "post-action loading is bounded and cannot outlive the original grant or window",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "busy",
+      "cancel",
+      "deny",
+      "title",
+      "takeover",
+      "model",
+    ]) {
+      const f = pendingControls(t, () => [
+        { id: "busy", role: "ProgressBar", name: "加载中…" },
+      ]);
+      f.deps.delay = async () => {
+        if (f.observation !== 2) return;
+        if (mode === "cancel") f.life.abort();
+        if (mode === "deny") f.denied = true;
+        if (mode === "title") f.selected = { ...example, title: "其他文档" };
+        if (mode === "takeover") f.takeover();
+        if (mode === "model") f.provider = "deepseek-official";
+      };
+      if (mode === "busy")
+        await assert.rejects(f.run(), { code: "DSH_SKY_TASK_UNVERIFIED" });
+      else await assert.rejects(f.run());
+      assert.equal(f.observation, mode === "busy" ? 5 : 2, mode);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.reviews.length, 2);
+      assert.equal(f.submissions.length, 1);
+    }
+  },
+);
+test(
+  "a missing dispatch receipt cannot trigger even a read-only recovery",
+  windows,
+  async (t) => {
+    const f = pendingControls(t, () => assert.fail("read after unknown input"));
+    const open = f.deps.window;
+    f.deps.window = (...args) => {
+      const win = open(...args);
+      return {
+        ...win,
+        async act(...params) {
+          await win.act(...params);
+          return {};
+        },
+      };
+    };
+    await assert.rejects(f.run(), /无法确认操作已投递/);
+    assert.equal(f.observation, 1);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.reviews.length, 2);
+    assert.equal(f.submissions.length, 1);
   },
 );
 test(
@@ -1714,6 +1903,168 @@ test(
     }
   },
 );
+function formPair(t, autonomous) {
+  const f = crossApp(t);
+  f.options.text =
+    (autonomous ? "自主操控，" : "") +
+    "把 Example.exe 里的项目名、项目编号分别填入记事本的同名字段";
+  f.vision = true;
+  f.reads = 0;
+  f.values = ["", ""];
+  const labels = ["项目名", "项目编号"];
+  const open = f.deps.window;
+  f.deps.infer = () => assert.fail("named form fields must stay local");
+  f.deps.window = (client, target) => {
+    const api = open(client, target);
+    let focus = 0;
+    const expected = () =>
+      labels.map((name, i) => ({ name, text: f.values[i] }));
+    return {
+      async observe(signal, title, options) {
+        await api.observe(signal, title, options);
+        if (target === example) {
+          assert.deepEqual(options.sourceFields, labels);
+          f.reads++;
+          return {
+            nodes: [
+              {
+                id: "a",
+                role: "Text",
+                name: "项目编号: " + (f.code?.(f.reads) ?? "P-42"),
+              },
+              { id: "b", role: "Text", name: "项目名：Atlas" },
+            ],
+          };
+        }
+        assert.deepEqual(options.form, expected());
+        return {
+          nodes: labels.map((name, i) => ({
+            id:
+              f.replaced && focus === 1 && i === 1 ? "replacement" : String(i),
+            name,
+            role: "Edit",
+            focused: i === focus,
+            typeable: i === focus && !f.values[i],
+          })),
+        };
+      },
+      async act(action, signal, { form }) {
+        assert.deepEqual(form, expected());
+        const result = await api.act(action, signal);
+        if (action.kind === "click") {
+          if (!f.ignoreFocus) focus = Number(action.id);
+        } else {
+          assert.equal(action.id, String(focus));
+          f.values[focus] = action.text;
+        }
+        return result;
+      },
+    };
+  };
+  return f;
+}
+
+test(
+  "a local form transfer reads twice and checks each reviewed write",
+  windows,
+  async (t) => {
+    for (const autonomous of [false, true]) {
+      const f = formPair(t, autonomous);
+      assert.match(await f.run(), /已核对.*2/);
+      assert.equal(f.reads, 2);
+      assert.deepEqual(f.values, ["Atlas", "P-42"]);
+      assert.deepEqual(
+        f.execute.map((a) => a.kind),
+        ["type", "click", "type"],
+      );
+      assert.equal(f.reviews.length, autonomous ? 3 : 4);
+      assert.match(f.reviews.at(-2), /项目名.*Atlas/);
+      assert.match(f.reviews.at(-1), /项目编号.*P-42/);
+      assert.equal(f.captures, undefined);
+      assert.equal(f.closed, 1);
+    }
+  },
+);
+
+test(
+  "a form cannot target a replacement field or steal the foreground",
+  windows,
+  async (t) => {
+    const first = formPair(t, false);
+    first.replaced = true;
+    await assert.rejects(first.run(), /同名字段/);
+    assert.equal(first.reviews.length, 3);
+    const second = formPair(t, false);
+    const desktop = second.deps.desktop();
+    second.deps.desktop = () => ({
+      ...desktop,
+      foregroundHandle: () =>
+        second.reads === 2 ? 99n : desktop.foregroundHandle(),
+    });
+    await assert.rejects(second.run(), /窗口已改变/);
+    assert.equal(second.activated, undefined);
+    assert.deepEqual(second.execute, []);
+  },
+);
+
+test(
+  "an invalid same-name form request is never sent to the general planner",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.options.text =
+      "麻烦把 Example.exe 的项目名、密码分别填入记事本的同名字段";
+    await assert.rejects(f.run(), /同名字段/);
+    assert.equal(f.connections, 0);
+  },
+);
+
+test(
+  "no field is written when the second value is unsafe or changes between reads",
+  windows,
+  async (t) => {
+    for (const code of [
+      (read) => (read === 1 ? "A" : "B"),
+      () => "密码",
+      () => "123456",
+      () => "P".repeat(46),
+      () => "A；切到其他应用",
+    ]) {
+      const f = formPair(t, true);
+      f.code = code;
+      await assert.rejects(f.run());
+      assert.deepEqual(f.execute, []);
+      assert.equal(f.reviews.length, 1);
+      assert.equal(f.closed, 1);
+    }
+  },
+);
+
+test(
+  "a partial form never repeats a write or a failed focus, even after review",
+  windows,
+  async (t) => {
+    for (const mode of ["reject", "focus", "source"]) {
+      const f = formPair(t, true);
+      f.ignoreFocus = mode === "focus";
+      const approve = f.options.confirm;
+      f.options.confirm = async (message) => {
+        if (message.includes("P-42")) {
+          if (mode === "reject") return false;
+          if (mode === "source") f.denied = true;
+        }
+        return approve(message);
+      };
+      await assert.rejects(f.run());
+      assert.deepEqual(
+        f.execute.map((a) => a.kind),
+        ["type", "click"],
+      );
+      assert.deepEqual(f.values, ["Atlas", ""]);
+    }
+  },
+);
+
 test(
   "controls-only transfer cannot invent a value absent from all source labels",
   windows,

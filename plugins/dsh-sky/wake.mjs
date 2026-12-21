@@ -408,6 +408,12 @@ export function createWake(
       signal: task.ctl.signal,
       confirm: (prompt, options) => confirm(task, prompt, options),
       onTiming: ({ stepMs, modelMs }) => {
+        // Only completed steps renew the palette, never audio, polling,
+        // captions or callbacks from a task that has already ended.
+        if (job !== task || task.ctl.signal.aborted) return;
+        if (![stepMs, modelMs].every((ms) => Number.isFinite(ms) && ms >= 0))
+          throw TypeError("Invalid desktop step timing");
+        touch();
         count++;
         total += stepMs;
         reasoning += modelMs;

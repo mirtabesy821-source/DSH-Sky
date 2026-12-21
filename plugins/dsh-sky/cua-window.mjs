@@ -196,10 +196,26 @@ async function windowProgram(cua, inspect, input) {
   // A prefix can neither authorize a Select nor seed a native UIA binding.
   const seed = input.native === "seed";
   const browserClick = input.requireUniqueLink || input.requireSearchButton;
+  const source = input.sourceFields;
+  const fields = source
+    ? new Set(source)
+    : input.form && new Map(input.form.map((f) => [f.name, f.text]));
+  const matched = new Set();
+  let focusSeen = false;
+  let interactiveIndent;
   const proof =
-    seed || invokeOnly || browserClick || (ribbon && !!input.action);
+    fields || seed || invokeOnly || browserClick || (ribbon && !!input.action);
   const maxElements = proof ? 10000 : ribbon && input.limit ? input.limit : 600;
   const maxDepth = proof ? 100 : 28;
+  // A listActions round trip can outlive a form change. Do it before the
+  // final full-tree check, never between verifying the values and SetValue.
+  let formActions;
+  if (fields && input.action?.kind === "type") {
+    formActions = await window.listActions(input.expected.id);
+    if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
+      return fail("changed");
+    if (!Array.isArray(formActions)) return fail("unsafe");
+  }
   const tree = await window.getAccessibilityTree({
     details: true,
     showDiff: false,
@@ -217,7 +233,7 @@ async function windowProgram(cua, inspect, input) {
   const names = new Map();
   const nativeNames = new Map();
   const nativeIds = new Set();
-  const generic = !input.visual && !input.action && !ribbon;
+  const generic = !fields && !input.visual && !input.action && !ribbon;
   const browser = /\\(?:chrome|msedge)\.exe$/i.test(input.path);
   let searches = 0;
   const links = [];
@@ -282,8 +298,37 @@ async function windowProgram(cua, inspect, input) {
     const [, id, role, flags, rest] = row;
     if (seen.has(id)) return fail("changed");
     seen.add(id);
+    const focused = flags.includes(" focused");
+    if (fields && focused) {
+      if (focusSeen) return fail("changed");
+      focusSeen = true;
+    }
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
+    // Track the outermost actionable ancestor before filtering out other
+    // rows. Its nested Text labels are part of a control, not static data.
+    if (
+      source &&
+      (interactiveIndent === undefined || indent <= interactiveIndent)
+    ) {
+      interactiveIndent =
+        interactive.test(role) ||
+        flags.includes("valueWritable=true") ||
+        / patterns=\[[^\]]*"(?:Invoke|Toggle|SelectionItem|ExpandCollapse|RangeValue|Value)"/.test(
+          rest,
+        )
+          ? indent
+          : undefined;
+    }
+    // Count raw labels, including disabled or clipped duplicates.
+    // Keep reading document ancestors for viewport clipping in browsers.
+    if (fields && role !== "Document") {
+      const label = source ? name.split(/[:：]/, 1)[0] : name;
+      if (role !== (source ? "Text" : "Edit") || !fields.has(label)) continue;
+      if (interactiveIndent !== undefined || matched.has(label))
+        return fail("changed");
+      matched.add(label);
+    }
     if (
       resultName &&
       (role === "Button" || role === "Hyperlink") &&
@@ -371,7 +416,6 @@ async function windowProgram(cua, inspect, input) {
       /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)
     )
       continue;
-    const focused = flags.includes(" focused");
     const scrollable = patterns.includes("Scroll");
     if (!scrollable && !name.trim()) continue;
     // Chromium often repeats a hyperlink's accessible name in a nested
@@ -386,13 +430,42 @@ async function windowProgram(cua, inspect, input) {
       key(name) === links.at(-1).label
     )
       continue;
-    const writable =
+    const editable =
       role === "Edit" &&
-      focused &&
       !!name.trim() &&
       / valueWritable=true\b/i.test(flags) &&
       !/ valueWritable=(?!true\b)/i.test(flags) &&
       patterns.includes("Value");
+    if (fields) {
+      if (role === "Document") continue;
+      const clip = documents.at(-1) ?? viewport;
+      if (
+        rect[0] < clip.left ||
+        rect[1] < clip.top ||
+        rect[0] + rect[2] > clip.right ||
+        rect[1] + rect[3] > clip.bottom
+      )
+        return fail("changed");
+      if (source) {
+        if (
+          !/^[^:：]+[:：] *\S(?:.*\S)?$/u.test(name) ||
+          flags ||
+          patterns.some((p) => p !== "Text" && p !== "Text2")
+        )
+          return fail("changed");
+      } else {
+        const value = /^ = ("(?:[^"\\]|\\.)*")(?: |$)/.exec(tail);
+        if (
+          !editable ||
+          search ||
+          dangerous.test(name) ||
+          !value ||
+          JSON.parse(value[1]) !== fields.get(name)
+        )
+          return fail("changed");
+      }
+    }
+    const writable = focused && editable;
     const empty = /^ = ""(?: |$)/.test(tail);
     const typeable = !search && writable && empty;
     // Chromium may report the accessible name or U+FFFC via TextPattern.
@@ -434,6 +507,8 @@ async function windowProgram(cua, inspect, input) {
     nodes.push(node);
   }
   const complete = !incomplete && seen.size < maxElements;
+  if (fields && (!complete || nodes.length !== fields.size))
+    return fail("changed");
   for (const n of nodes) {
     if (
       n.navigation &&
@@ -483,6 +558,12 @@ async function windowProgram(cua, inspect, input) {
     const expected = input.expected;
     const node = nodes.find((n) => n.id === expected.id);
     if (!node) return fail("changed");
+    if (
+      fields &&
+      (!["click", "type"].includes(input.action.kind) ||
+        fields.get(node.name) !== "")
+    )
+      return fail("unsafe");
     if (browserClick) {
       if (!complete || !browser || input.action.kind !== "click")
         return fail("unsafe");
@@ -522,8 +603,11 @@ async function windowProgram(cua, inspect, input) {
       return fail("unsafe");
     // listActions is a separate UIA round trip. Recheck the live window
     // after it, including when a Button has no Invoke and needs a click.
-    let actions = [];
-    if (select || action.kind !== "click" || node.role === "Button") {
+    let actions = formActions ?? [];
+    if (
+      !formActions &&
+      (select || action.kind !== "click" || node.role === "Button")
+    ) {
       actions = await window.listActions(node.id);
       if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
         return fail("changed");
@@ -978,6 +1062,33 @@ function browserReady(nodes, preferredName) {
   );
 }
 
+function checkedFields(form, source = false) {
+  if (form === undefined) return;
+  if (!Array.isArray(form) || form.length < 2 || form.length > 4)
+    throw Error(unsafe);
+  const names = new Set();
+  const checked = [];
+  for (const field of form) {
+    const { name, text } = source ? { name: field, text: "" } : (field ?? {});
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      name.trim() !== name ||
+      name.length > 120 ||
+      !name.isWellFormed() ||
+      names.has(name) ||
+      typeof text !== "string" ||
+      [...text].length > 48 ||
+      !text.isWellFormed() ||
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name + text)
+    )
+      throw Error(unsafe);
+    names.add(name);
+    checked.push(source ? name : { name, text });
+  }
+  return checked;
+}
+
 export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
   const slot = "dshSkyApp_" + randomUUID();
   const { app, path, pid, title, appUserModelId } = target;
@@ -993,7 +1104,6 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
   // The browser HWND also controls Chromium profile discovery. Bind other
   // autonomous windows without opting them into those browser-specific rules.
   const hwnd = shellId ? nativeHwnd : undefined;
-  const taskHwnd = autonomous && !shellId ? nativeHwnd : undefined;
   if (
     !Number.isSafeInteger(pid) ||
     pid < 1 ||
@@ -1025,6 +1135,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
     {
       action,
       expected,
+      form,
+      sourceFields,
       preferredName,
       requireUniqueLink,
       requireSearchButton,
@@ -1045,19 +1157,25 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
     )
       throw Error(unavailable);
     signal.throwIfAborted();
-    const browserRead = shellId && !binding && !action && !visual;
+    const browserRead =
+      shellId && !binding && !action && !visual && !form && !sourceFields;
     const args = {
       slot,
       path,
       pid,
       appUserModelId,
       hwnd,
-      taskHwnd,
+      taskHwnd:
+        form || sourceFields || (autonomous && !shellId)
+          ? nativeHwnd
+          : undefined,
       searchNames: shellId ? searchNames : undefined,
       title: currentTitle,
       binding,
       action,
       expected,
+      form,
+      sourceFields,
       preferredName,
       requireUniqueLink,
       requireSearchButton,
@@ -1118,12 +1236,20 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
         allowEmpty = false,
         ribbon = false,
         preferredName,
+        form: requestedForm,
+        sourceFields: requestedSource,
         nativeRead,
         useNative = () => true,
       } = {},
     ) {
       pending = undefined;
+      const form = checkedFields(requestedForm);
+      const sourceFields = checkedFields(requestedSource, true);
+      const fields = form || sourceFields;
       if (
+        (form && sourceFields) ||
+        (fields &&
+          (!nativeHwnd || visual || ribbon || preferredName || nativeRead)) ||
         typeof visual !== "boolean" ||
         typeof allowEmpty !== "boolean" ||
         typeof ribbon !== "boolean" ||
@@ -1147,6 +1273,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       const read = (limit) =>
         execute(signal, currentTitle, {
           visual,
+          form,
+          sourceFields,
           allowEmpty,
           ribbon,
           preferredName: ribbon ? undefined : preferredName,
@@ -1179,7 +1307,7 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
         throw Error(unavailable);
       // The first MCP read can itself prompt for a grant. Check the
       // resulting task policy, not just the requested observation mode.
-      const eligible = !visual && useNative() === true;
+      const eligible = !fields && !visual && useNative() === true;
       if (native && !eligible) throw Error(stale);
       if (eligible && seed && !native)
         native = nativeRibbon(data, currentTitle);
@@ -1210,6 +1338,7 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       binding = data.binding;
       pending = {
         title: currentTitle,
+        form,
         nodes: data.nodes,
         shot: data.shot,
         bounds: { ...bounds },
@@ -1230,6 +1359,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
           return box ? { ...node, box } : node;
         },
       );
+      // Source text is evidence only. Never arm even a single click from it.
+      if (sourceFields) pending = undefined;
       if (ribbon) {
         const selected = data.nodes.filter((n) => n.selected === true);
         return {
@@ -1258,6 +1389,8 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
         invokeOnly = false,
         requireUniqueLink = false,
         requireSearchButton = false,
+        form: requestedForm,
+        sourceFields,
         nativeSelect,
         nativeAction,
       } = {},
@@ -1266,8 +1399,20 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       // must never permit retrying the same observation.
       const previous = pending;
       pending = undefined;
+      const form = checkedFields(requestedForm);
       const browserClick = requireUniqueLink || requireSearchButton;
       if (
+        sourceFields !== undefined ||
+        JSON.stringify(previous?.form) !== JSON.stringify(form) ||
+        (form &&
+          (invokeOnly ||
+            browserClick ||
+            nativeSelect !== undefined ||
+            nativeAction !== undefined ||
+            (action?.kind === "type" &&
+              (typeof action.text !== "string" ||
+                [...action.text].length > 48)) ||
+            !["click", "type"].includes(action?.kind))) ||
         typeof invokeOnly !== "boolean" ||
         typeof requireUniqueLink !== "boolean" ||
         typeof requireSearchButton !== "boolean" ||
@@ -1341,6 +1486,7 @@ export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
       const result = await execute(signal, previous.title, {
         action: invokeOnly ? { kind: "invokeOnly" } : instruction(node, action),
         expected: node,
+        form,
         ribbon: previous.ribbon,
         preferredName: previous.preferredName,
         requireUniqueLink,
