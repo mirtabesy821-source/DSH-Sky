@@ -222,7 +222,7 @@ test("a voice comparison owns a fresh approval, follows the pause gate and stops
     },
   });
   await h.begin();
-  const turn = h.say(1, "帮我对比目前市面上5090显卡的价格");
+  const turn = h.say(1, "查询 RTX 4070 价格");
   await tick();
   const current = h.approval();
   assert.match(current.text, /比价/);
@@ -250,7 +250,7 @@ test("resuming research returns the original report to the current utterance onl
     },
   });
   await h.begin();
-  const original = h.say(1, "对比5090价格");
+  const original = h.say(1, "对比4070价格");
   await tick();
   h.action("approve", h.approval().approvalId);
   await tick();

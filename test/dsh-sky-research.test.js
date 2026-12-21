@@ -4,16 +4,13 @@ const { priceRequest } = require("../plugins/dsh-sky/research.mjs");
 
 test("one explicit comparison selects the exact desktop GPU without forwarding arbitrary text", () => {
   for (const [text, expect] of [
-    ["帮我对比目前市面上5090显卡的价格。", "RTX 5090"],
-    ["5090显卡比价", "RTX 5090"],
-    ["帮我看看市面上 RTX 5090 显卡多少钱", "RTX 5090"],
-    ["帮我对比一下目前市面上的 NVIDIA RTX 5090 价格", "RTX 5090"],
-    [
-      "自主操控，帮我调查一下目前市面上 RTX 5090 的价格，看看哪个品牌最值得买。",
-      "RTX 5090",
-    ],
+    ["比较当前市场上4070显卡的售价。", "RTX 4070"],
+    ["4070显卡比价", "RTX 4070"],
+    ["帮我看看市面上 RTX 4060 显卡多少钱", "RTX 4060"],
+    ["查一下目前市面上的 NVIDIA RTX 4070 价格", "RTX 4070"],
+    ["自主操控，比较 RTX 4070 报价，哪个品牌性价比最高。", "RTX 4070"],
     ["比较一下 RX 9070XT 显卡价格", "RX 9070 XT"],
-    ["帮我比价RTX 5090D V2", "RTX 5090 D V2"],
+    ["比价RTX 5090D V2", "RTX 5090 D V2"],
     ["帮我查一下 4070 Ti SUPER 价格", "RTX 4070 Ti SUPER"],
     ["对比下 RTX 5080 的价格", "RTX 5080"],
   ])
@@ -229,7 +226,7 @@ test("the production model interface re-evaluates receipts and never accepts pri
                     ? "1"
                     : calls.length === 2
                       ? String(
-                          view.choices.find((c) => c.name === "示例 RTX 5090")
+                          view.choices.find((c) => c.name === "示例 RTX 4070")
                             .id,
                         )
                       : "STOP",
@@ -242,30 +239,30 @@ test("the production model interface re-evaluates receipts and never accepts pri
     },
   };
   const study = await runPriceStudy(scope, {
-    text: "帮我对比目前市面上5090显卡的价格",
+    text: "查询国内 RTX 4070 报价",
     signal,
     request: async (url) => {
       queries.push(url);
       return new Response(
         queries.length === 1
-          ? list(["1001", "示例 RTX 5090"])
-          : page("示例 RTX 5090", 21000),
+          ? list(["1001", "示例 RTX 4070"])
+          : page("示例 RTX 4070", 21000),
         { headers: { "content-type": "text/html" } },
       );
     },
   });
   assert.equal(calls.length, 3);
   assert.equal(calls[2].findings[0].price, 21000);
-  assert.equal(study.chip, "RTX 5090");
+  assert.equal(study.chip, "RTX 4070");
   assert.equal(study.findings[0].price, 21000);
   assert.ok(study.missing.length);
   assert.equal(study.history.length, 2);
   calls.length = 0;
   const brandStudy = await runPriceStudy(scope, {
-    text: "帮我调查一下目前市面上 RTX 5090 的价格，看看哪个品牌最值得买。",
+    text: "比较 RTX 4070 显卡售价，哪个品牌更划算。",
     signal,
     request: async () =>
-      new Response(list(["1001", "示例 RTX 5090"]), {
+      new Response(list(["1001", "示例 RTX 4070"]), {
         headers: { "content-type": "text/html" },
       }),
   });

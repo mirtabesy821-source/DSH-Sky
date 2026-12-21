@@ -88,6 +88,8 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 | 实时音视频 · Live audio and video | Enable **跨应用继续听**. Click to start, switch to the target within four seconds and review window and microphone access. Interruptions are supported. This mode only answers questions and annotates the window. |
 | 单次电脑操作 · Single computer task | Enter a task and click **操作** (Run). With speech enabled and the field empty, the button starts one spoken task. Speaking again interrupts it. |
 
+**Read-only research.** Once approved, the plugin uses verified findings to choose which public pages to check next and saves a local report with source links. See [supported tasks and limits](plugins/dsh-sky/README.md#显卡比价).
+
 **Let DeepSeek plan one step at a time.** For tasks that describe an appearance, depend on page state or transfer information across windows, the model uses current controls and any approved window image to choose one action. The plugin observes the result before the next decision. In ordinary mode, approve image access separately for each app. Common navigation and Office tabs can take a shortcut. The prefixes `电脑操作`, `执行操作` and `操作电脑` request model planning under ordinary permissions.
 
 **When switching windows**, the planner can request only an open app named in your goal. To carry a value such as a project name, the plugin can keep a single-line `note` of up to 96 characters for later model requests in this task. Ordinary mode requires approval for each write while the note is present. Under autonomous control, only the first write after a switch can use the task approval for a transfer. The editor must also have an eligible label and the text must match the note exactly, up to 48 characters.
@@ -101,14 +103,6 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 ```
 
 ## Validation and benchmarks
-
-### GPU price research
-
-Use Ctrl+Alt+J and enter or say `帮我对比目前市面上 5090 显卡的价格` in single computer control or continuous voice control. After one explicit review, DeepSeek chooses batches of public pages and revises its plan based on verified findings. The local HTML report separates seller listings, catalog references and channel indicators for a single RTX or RX desktop GPU in mainland China. See [sources and limits](plugins/dsh-sky/README.md#显卡比价).
-
-Append `看看哪个品牌最值得买` to compare the lowest supplier listing for each identified board brand. The report explains gaps and does not pick a winner from catalog references alone, ambiguous brands or tied prices.
-
-On 21 December 2026 an isolated Harness SDK run loaded the installed 0.14.0-beta.1 plugin. DeepSeek Flash made five decisions over 15 pages on three sites. It found three listings from two sellers, five catalog references and two channel indicators with no listings. The investigation took about 4.6 seconds excluding startup and approval. The test read public pages directly and did not exercise live microphone input or physical approval.
 
 ### Public website tests in 0.13.0-beta.7
 

@@ -293,12 +293,12 @@ test("price comparisons need a one-use review and cannot borrow a desktop or vis
       return "独立报告";
     },
   );
-  const text = "帮我对比目前市面上5090显卡的价格。";
+  const text = "比较 RTX 4070 显卡报价";
   action("send", text);
   await flush();
   const first = f.sent.at(-1);
   assert.equal(first.value, "confirm");
-  assert.match(first.text, /RTX 5090.*中关村.*宽泛.*算力之光.*计费.*保存/);
+  assert.match(first.text, /RTX 4070.*中关村.*宽泛.*算力之光.*计费.*保存/);
   assert.ok(first.approvalId);
   assert.equal(first.offerVisual, undefined);
   action("approve");
