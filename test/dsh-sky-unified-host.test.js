@@ -32,6 +32,8 @@ async function fixture(
     mode = "unified",
     run,
     ask,
+    classify,
+    research,
     idle = false,
     scope = profile(t),
   } = {},
@@ -71,6 +73,9 @@ async function fixture(
     },
     undefined,
     createVoiceConsent(scope),
+    undefined,
+    classify,
+    research,
   );
   t.after(() => host.dispose());
   let id, job;
@@ -205,6 +210,57 @@ async function fixture(
   };
 }
 
+test("a voice comparison owns a fresh approval, follows the pause gate and stops on replacement", async (t) => {
+  const pending = Promise.withResolvers(),
+    calls = [];
+  const h = await fixture(t, {
+    research: async (params) => {
+      calls.push(params);
+      await pending.promise;
+      await params.beforeAction();
+      return "比价完成";
+    },
+  });
+  await h.begin();
+  const turn = h.say(1, "帮我对比目前市面上5090显卡的价格");
+  await tick();
+  const current = h.approval();
+  assert.match(current.text, /比价/);
+  assert.equal(calls.length, 0);
+  h.action("approve", current.approvalId);
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(h.controls.length + h.questions.length, 0);
+  await h.edge(2);
+  pending.resolve();
+  await tick();
+  assert.equal(calls[0].signal.aborted, false);
+  assert.match((await h.turn(2, "取消任务")).answer, /取消/);
+  await turn;
+  assert.equal(calls[0].signal.aborted, true);
+});
+test("resuming research returns the original report to the current utterance only", async (t) => {
+  const pause = Promise.withResolvers();
+  const h = await fixture(t, {
+    research: async ({ beforeAction, caption }) => {
+      await pause.promise;
+      await beforeAction();
+      caption("继续核价");
+      return "原报告已保存";
+    },
+  });
+  await h.begin();
+  const original = h.say(1, "对比5090价格");
+  await tick();
+  h.action("approve", h.approval().approvalId);
+  await tick();
+  assert.match((await h.say(2, "暂停")).answer, /暂停/);
+  pause.resolve();
+  await tick();
+  assert.equal((await h.say(3, "继续")).answer, "原报告已保存");
+  assert.equal((await original).superseded, true);
+  assert.ok(h.sent.some((m) => m.text === "继续核价"));
+});
 test("a single listening loop can ask, share twice, mark and return to navigation", async (t) => {
   const h = await fixture(t);
   const job = await h.start();
@@ -575,6 +631,108 @@ test("ordinary questions stay read-only, even when a reply contains a command", 
   assert.equal((await h.say(4, "打开记事本")).status, 200);
   assert.equal(h.questions.at(-1).readOnly, false);
   assert.equal(h.questions.at(-1).text, "打开记事本");
+});
+
+test("an unresolved UI request can only propose its verbatim transcript for one native approval", async (t) => {
+  const classify = t.mock.fn(async () => true);
+  const h = await fixture(t, { classify });
+  await h.begin();
+  const original = "麻烦把这个页面的内容按时间排好。";
+  const request = h.say(1, original);
+  await tick();
+  assert.equal(classify.mock.callCount(), 1);
+  const args = classify.mock.calls[0].arguments;
+  assert.equal(args.length, 2);
+  assert.equal(args[0], original);
+  assert.ok(args[1] instanceof AbortSignal);
+  const prompt = h.approval();
+  assert.ok(prompt.text.includes(original));
+  assert.equal(prompt.appGrant, undefined);
+  assert.equal(prompt.offerVisual, undefined);
+  assert.equal(h.controls.length, 0);
+  h.action("approve", prompt.approvalId);
+  assert.equal((await request).status, 200);
+  assert.equal(h.controls.length, 1);
+  assert.equal(h.controls[0].text, original);
+  assert.equal(h.controls[0].general, true);
+  const second = h.say(2, "请把界面切成深色");
+  await tick();
+  const next = h.approval();
+  assert.notEqual(next.approvalId, prompt.approvalId);
+  h.action("approve", prompt.approvalId);
+  h.action("decline", next.approvalId);
+  assert.match((await second).answer, /未操作/);
+  assert.equal(h.controls.length, 1);
+  assert.equal(h.questions.length, 0);
+});
+
+test("chat, long transcripts and shared questions cannot acquire control", async (t) => {
+  const classify = t.mock.fn(async () => false);
+  const h = await fixture(t, { classify });
+  await h.begin();
+  const initial = h.approval();
+  const question = "帮我调大网页上的字";
+  const long = question + "一".repeat(90);
+  await h.say(1, question);
+  await h.say(2, long);
+  assert.equal(classify.mock.callCount(), 1);
+  assert.deepEqual(
+    h.questions.map((q) => q.text),
+    [question, long],
+  );
+  assert.ok(h.questions.every((q) => q.readOnly && !q.screen));
+  assert.equal(h.approval(), initial);
+  assert.equal(h.controls.length, 0);
+
+  const shared = await fixture(t, { classify });
+  await shared.begin();
+  await share(shared);
+  assert.equal((await shared.say(2, question)).view, true);
+  await shared.request("voiceView", frame(2));
+  assert.equal(shared.questions.at(-1).text, question);
+  assert.equal(shared.questions.at(-1).readOnly, true);
+  assert.equal(shared.controls.length, 0);
+  assert.equal(classify.mock.callCount(), 1);
+});
+
+test("speech retires pending intent calls and approvals before a correction", async (t) => {
+  const gate = Promise.withResolvers();
+  const classify = t.mock.fn(async () => gate.promise);
+  const h = await fixture(t, { classify });
+  await h.begin();
+  const initial = h.approval();
+  const first = h.say(1, "帮我调大网页上的字");
+  await tick();
+  await h.edge(2);
+  assert.ok(classify.mock.calls[0].arguments[1].aborted);
+  gate.resolve(true);
+  assert.ok((await first).superseded);
+  assert.equal(h.approval(), initial);
+  const second = h.turn(2, "请把界面切成深色");
+  await tick();
+  const stale = h.approval();
+  assert.notEqual(stale, initial);
+  await h.edge(3);
+  assert.ok((await second).superseded);
+  h.action("approve", stale.approvalId);
+  await h.turn(3, "改为点击上一页");
+  assert.deepEqual(
+    h.controls.map((c) => c.text),
+    ["点击上一页"],
+  );
+});
+
+test("a classifier cannot supply an action or a rewritten task", async (t) => {
+  const h = await fixture(t, {
+    classify: async () => ({ text: "点击下一页", kind: "control" }),
+  });
+  await h.begin();
+  const initial = h.approval();
+  const result = await h.say(1, "帮我调大网页上的字");
+  assert.equal(result.status, 422);
+  assert.equal(h.approval(), initial);
+  assert.equal(h.controls.length, 0);
+  assert.equal(h.questions.length, 0);
 });
 
 test("launch Chrome then open GitHub on the same confirmed voice job without searching for github.exe", async (t) => {

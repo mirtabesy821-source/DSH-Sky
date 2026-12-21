@@ -81,7 +81,7 @@ const steps = [
   { action: "type", node: 0, text: "天气" },
   { action: "scroll", node: 2, lines: -1 },
   { action: "click", node: 1 },
-  { action: "done", message: "已核对" },
+  { action: "done", status: "completed", message: "已核对" },
 ];
 const confirmations = [];
 const local = process.argv.includes("--local");
@@ -165,7 +165,8 @@ if (local) {
   assert.equal(confirmations.length, 1);
   assert.ok(samples.every((s) => s.modelMs === 0));
 } else {
-  assert.equal(result, "已核对");
+  // The synthetic window never changes. A model's claim is insufficient.
+  assert.match(result, /尚未核实/);
   assert.equal(confirmations.length, 2);
   assert.match(confirmations[1], /发送/);
 }

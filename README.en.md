@@ -4,7 +4,7 @@
 
 **Tell DeepSeek Harness what to do and change direction mid-task.** DSH-Sky is a Windows background plugin. Ask a question, share one window, have it highlight a button and continue working across apps in the same voice session. Harness can stay minimized. The plugin leaves your chats untouched.
 
-Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.11.0-beta.3` · [MIT](LICENSE)
+Windows x64 · DeepSeek Harness Desktop `0.3.0-rc.4` · Plugin `0.14.0-beta.2` · [MIT](LICENSE)
 
 > **Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> or click the waveform in the Harness input area.** On first use, review the transcription provider, listening scope and possible charges on the white consent card. Select **允许并开始** (Allow and start). Speak when the bar shows “Listening”. Each time you open continuous voice control, the microphone starts immediately if the provider and language still match your saved consent.
 
@@ -41,6 +41,18 @@ Open a long test document with a visible search button and no private content. T
 
 **Wait for the first command to start before adding another.** Speech detection pauses further actions and interrupts readback. The plugin interprets your next instruction after transcription. Speaking again while the previous segment is still being transcribed can replace it. Speaking during an action confirmation dismisses that prompt.
 
+**In ordinary mode, describe the goal.** Try `帮我找到右上角蓝色的下载按钮并点击它` (find and click the blue download button at the top right) or `把浏览器里当前项目的名字填进记事本` (enter the current project name from the browser into Notepad). Open the relevant windows first and review requests for app and image access. The second example requires an empty, writable editor in Notepad. Check the proposed text before approving the write.
+
+**For autonomous control of one task, start with `自主操控`.** Speak the full command or type it in **单次电脑操作** (Single computer task). Settings also shows an example.
+
+> 自主操控，把浏览器里当前项目的名字填进记事本
+
+1. Open the relevant windows first. Each app needs a unique target window. Review the full task and app list in the native prompt. Choose **仅控件** (controls only) or, with an image-capable model, **控件＋画面** (controls and images).
+2. Approval covers only the windows checked in advance and expires with the task. Even remembered apps require this confirmation. It creates no persistent grants.
+3. The plugin can navigate and click within this scope. On request, it can transfer eligible low-risk text into a single focused, empty editor. High-risk actions, clicks with unclear effects and coordinate clicks still need individual review. Unsafe steps stop the task.
+
+**Check the full transcript when asked to confirm your intent.** The local rules may miss a request such as `帮我调大网页上的字` (make the text on this page larger). When no window is shared, the plugin can send just that transcript to DeepSeek to classify the intent. If it identifies an action request, click to approve the original wording in the native prompt to proceed. Declining leaves the microphone on. Ordinary questions stay read-only.
+
 **If transcription fails, the microphone stays on.** The bar shows the reason and interrupted tasks stay paused. For temporary errors such as timeouts or rate limits, the plugin makes up to two more attempts with the same recognizer. Each cloud attempt may incur a charge. Speaking again or stopping cancels pending retries. Retrying transcription never repeats a model prompt or desktop action.
 
 **Open the GitHub home page.** Say `打开谷歌浏览器` (open Chrome) and review the first app prompt. Once Chrome is in the foreground, say `打开 GitHub` (open GitHub) as a separate command. The plugin checks the identity and authorization of the foreground Chrome or Edge browser before asking it to open `https://github.com/`. This command accepts no other URL and does not sign you in. The browser chooses the profile and tab. Check the browser to confirm the page loaded.
@@ -76,7 +88,11 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 | 实时音视频 · Live audio and video | Enable **跨应用继续听**. Click to start, switch to the target within four seconds and review window and microphone access. Interruptions are supported. This mode only answers questions and annotates the window. |
 | 单次电脑操作 · Single computer task | Enter a task and click **操作** (Run). With speech enabled and the field empty, the button starts one spoken task. Speaking again interrupts it. |
 
-**Cross-app tasks plan from the screen by default.** A multi-step cross-app task whose targets are not Office tabs or the standard navigation vocabulary (Next, Back, Expand and so on) goes to the model by default. It plans step by step from the current window’s controls and any authorized screen capture instead of requiring an exact control name. Routes made only of Office tabs or standard navigation words keep the faster local route. Prefix a task with 「电脑操作 / 执行操作 / 操作电脑」 to force screen planning even for those fast paths. The model must support images; choose 「控件＋画面」 when granting access.
+**Let DeepSeek plan one step at a time.** For tasks that describe an appearance, depend on page state or transfer information across windows, the model uses current controls and any approved window image to choose one action. The plugin observes the result before the next decision. In ordinary mode, approve image access separately for each app. Common navigation and Office tabs can take a shortcut. The prefixes `电脑操作`, `执行操作` and `操作电脑` request model planning under ordinary permissions.
+
+**When switching windows**, the planner can request only an open app named in your goal. To carry a value such as a project name, the plugin can keep a single-line `note` of up to 96 characters for later model requests in this task. Ordinary mode requires approval for each write while the note is present. Under autonomous control, only the first write after a switch can use the task approval for a transfer. The editor must also have an eligible label and the text must match the note exactly, up to 48 characters.
+
+**If a task is blocked or its result is unverified**, voice control ends the task, clears queued steps and keeps listening. Check the window and give a fresh command.
 
 **Try switching apps.** In Chinese-language Excel and Word, open one blank file each and arrange the windows side by side with both ribbons visible. Set the default mode to **单次电脑操作**, open the bar, paste the line below and click **操作**. Check each app and window. On first use you can choose **记住 · 仅控件** (remember the app, controls only). The sequence selects Excel Data, Word View and Excel Review.
 
@@ -85,6 +101,36 @@ Choose a mode in **Settings → DSH-Sky → 默认入口** (Default mode). The n
 ```
 
 ## Validation and benchmarks
+
+### GPU price research
+
+Use Ctrl+Alt+J and enter or say `帮我对比目前市面上 5090 显卡的价格` in single computer control or continuous voice control. After one explicit review, DeepSeek chooses batches of public pages and revises its plan based on verified findings. The local HTML report separates seller listings, catalog references and channel indicators for a single RTX or RX desktop GPU in mainland China. See [sources and limits](plugins/dsh-sky/README.md#显卡比价).
+
+Append `看看哪个品牌最值得买` to compare the lowest supplier listing for each identified board brand. The report explains gaps and does not pick a winner from catalog references alone, ambiguous brands or tied prices.
+
+On 21 December 2026 an isolated Harness SDK run loaded the installed 0.14.0-beta.1 plugin. DeepSeek Flash made five decisions over 15 pages on three sites. It found three listings from two sellers, five catalog references and two channel indicators with no listings. The investigation took about 4.6 seconds excluding startup and approval. The test read public pages directly and did not exercise live microphone input or physical approval.
+
+### Public website tests in 0.13.0-beta.7
+
+On the [Python search page](https://docs.python.org/3/search.html), try `自主操控，在 Chrome 搜索「help built-in」，然后点击搜索按钮，点击第一条搜索结果，再向下滚动一屏` with window images enabled for this task. The site needs a standard search box, a search button and a scrollable document.
+
+DeepSeek Flash and the Rust backend selected [help](https://docs.python.org/3/builtins/functions.html#help) as the first result in isolated Chrome and Edge sessions. The document moved down 650 pixels. In early tests, the independent check sometimes returned uncertain despite the same measured displacement. After updating the check, we loaded beta.7 from the Harness installation for one Chrome run. The model chose to focus the field, enter the query, submit, open the first result and scroll. The vertical position changed from 14944 to 15594 and the independent check passed. One run cannot establish a success rate.
+
+The shorter query `help` produced duplicate labels. The desktop policy required individual review for `calendar` and Django’s `Pagination`. Both completed in a separate read-only test of the planner. A browser driver supplied the controls and dispatched actions. Physical approval, Windows accessibility and desktop input remain untested. Public results can change.
+
+### Browser control in 0.13.0-beta.5
+
+In Chrome or Edge, try `把当前网页往下翻一屏` (scroll down one page) or `在 Chrome 的搜索框里输入“rust book”` (fill a focused empty search field). Request submission separately. To choose the second search result, say `点击第二条搜索结果` and allow the window image for this task. Check the proposed label because the model can misread ads or ordering.
+
+Headless Chrome and Edge each ran a local fixture with delays of 0, 550 and 1450 ms. All six runs filled and submitted once, then scrolled down and up to the expected positions. The test used the packaged Rust backend with simulated window APIs and decisions. Separately, DeepSeek Flash initially missed the second result on a synthetic page with an ad. Both examples reached review with the correct link after improving the ordering and prompt. Public sites and physical Windows input remain untested.
+
+### Autonomous control in 0.13.0-beta.4
+
+Offline cases cover [voice prefixes and cancellation](test/dsh-sky-dialogue.test.js), [task approval and window switches](test/dsh-sky-control.test.js) and [limits on text transfers](plugins/dsh-sky/backend/src/task.rs). DeepSeek Flash independently read the project name twice from a randomized blue card. In a simulated form with Notes and Project name fields, it filled Project name and verified the result against the original image. The test used the packaged Rust backend with simulated windows, input and one approval. Physical approval and live desktop entry remain untested for this version. A second run exposed an unnecessary window switch. The same case passed after separating entry from result inspection. The measurements below apply to the earlier versions listed.
+
+### Task interpretation and result checks in 0.12.0-beta.1
+
+Offline tests used simulated windows and model responses to check [spoken requests and interruptions](test/dsh-sky-dialogue.test.js), [intent confirmation](test/dsh-sky-unified-host.test.js) and [planning and verification](test/dsh-sky-control.test.js).
 
 ### Floating panels and browser navigation in 0.11.0-beta.3
 
@@ -142,11 +188,14 @@ flowchart TD
     G -->|Typing, scrolling, visual actions| I["DSH · CUA MCP"]
     H --> J["Check the action receipt"]
     I --> J
-    J -->|More steps| C
-    J -->|Done or uncertain| K["End this task"]
+    J -->|Next step or fresh observation| C
+    F -->|Claims completion| L["Check for a change after acting, then verify in a separate read-only call"]
+    L --> K["End this task"]
+    J -->|Shortcut finished or uncertain receipt| K
+    F -->|Blocked or insufficient evidence| K
 ```
 
-- **Pause first, then interpret the new utterance.** Speech detection holds further actions. Once DSH returns a transcript, the plugin distinguishes questions, screen sharing, additions and replacements locally. Replacement waits for the old task to shut down. Only user transcripts supply action intent. [Speech capture](plugins/dsh-sky/src/unified-audio.js) · [Dialogue scheduler](plugins/dsh-sky/dialogue.mjs)
+- **Pause first, then interpret the new utterance.** The plugin first checks each transcript locally for questions, sharing, additions and replacements. The intent classifier can only trigger a one-time prompt. The user's own words supply the goal. Replacement waits for the old task to shut down. [Speech capture](plugins/dsh-sky/src/unified-audio.js) · [Dialogue scheduler](plugins/dsh-sky/dialogue.mjs)
 - **Pick the executor by control capability.** In controls-only mode, native `Invoke` or `Select` can handle uniquely identified buttons or tabs in any authorized app that exposes the right pattern. In Chrome and Edge, native text entry checks twice that the unique, focused search field is empty before writing. Chinese Word, Excel and PowerPoint can refresh just the bound ribbon tabs after a full initial read. Every dispatch still checks window and control identity. [Controller](plugins/dsh-sky/control.mjs) · [UIA implementation](plugins/dsh-sky/backend/src/uia.rs)
 - **Track progress locally.** Rust parses up to eight ordered navigation requests and advances on receipts. The model chooses one step at a time. Office navigation also checks the selected tab on a return visit or at the end. For ordinary clicks a receipt only confirms dispatch. An ambiguous result stops the task without replaying a click. [Task state](plugins/dsh-sky/backend/src/task.rs) · [Window adapter](plugins/dsh-sky/cua-window.mjs)
 - **Process speech and images separately.** In live mode, Rust compiled to WebAssembly detects speech and screen changes locally. A transcribed question triggers submission of up to three keyframes. Readback starts sentence by sentence. Speaking can interrupt generation and playback. Brief pop-ups can escape sampling. [Media module](plugins/dsh-sky/media.rs) · [Voice interaction](plugins/dsh-sky/src/realtime.js)
@@ -158,7 +207,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 | Question | Design trade-off |
 | --- | --- |
 | Why wait if the model is fast? | Steps 3–7 averaged 810 ms in the 0.9.0-beta.4 Office test. Decisions took 297 ms, observation 166 ms, validation and dispatch 274 ms, and other checks, switching and logging 73 ms. The first Word observation alone averaged 816 ms. Preconnecting saves some setup time, but the initial read still has to happen. |
-| What if the model declares success early? | Eligible ordered navigation permits one extra decision only before dispatch, with a unique target and an unchanged fresh observation. That call may cost extra. An explicit stop or uncertain dispatch ends the task. |
+| What if the model declares success early? | General planning requires an action and a fresh observation showing a change in controls or pixels. A separate read-only model call checks the original goal against the current view. A visual transfer in autonomous mode can also use the approved source image. Insufficient evidence stops the task. Ordered controls-only navigation allows one extra decision before dispatch with a unique target and an unchanged fresh observation. Extra calls may incur charges. |
 | Did Windows change focus or did the user take over? | Focusing an Office window can advance the last-input timestamp. During handoff the plugin briefly checks device headers without reading key values or cursor coordinates. Physical input, extra events or unrelated windows stop the task. Identical software-generated signals may still be misclassified. [Handoff logic](plugins/dsh-sky/backend/src/handoff.rs) |
 | Can it act halfway through a spoken command? | This integration transcribes speech in segments and sends text and images per request. Voice control keeps listening during execution. Speech detection can pause the next action, but adding or replacing a task requires the transcript. |
 
@@ -166,7 +215,7 @@ Working outside chat means the plugin owns task state. Suppose DeepSeek is choos
 
 This compares documented behavior from [OpenAI’s Skydive guide](https://learn.chatgpt.com/docs/features/skydive) and [technical overview](https://openai.com/index/meet-skydive/). We have no head-to-head timing test on the same hardware.
 
-| Experience | DSH-Sky 0.11.0-beta.3 | OpenAI Skydive |
+| Experience | DSH-Sky 0.14.0-beta.2 | OpenAI Skydive |
 | --- | --- | --- |
 | Access | Background plugin for DeepSeek Harness on Windows x64 | ChatGPT desktop app on macOS and Windows |
 | Screen | Controls-only tasks skip screenshots. Visual actions use an on-demand window image. Live Q&A takes up to three frames per turn. | Continuous desktop video, including while actions are running |

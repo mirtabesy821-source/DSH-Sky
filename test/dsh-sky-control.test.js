@@ -2,27 +2,53 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   runControl,
+  settleBrowserPage,
   createVoiceGrants,
   controlGoal,
 } = require("../plugins/dsh-sky/control.mjs");
 const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
+const { windowSelector } = require("../plugins/dsh-sky/actions.mjs");
+const { voiceIntent } = require("../plugins/dsh-sky/dialogue.mjs");
 const windows = { skip: process.platform !== "win32" };
+test("only an explicit autonomous mode request can select the task-wide prompt", () => {
+  for (const prefix of [
+    "自主操控，",
+    "自主操控模式：",
+    "自主操作 ",
+    "请你自主操控。",
+    "自主操控",
+  ])
+    assert.deepEqual(controlGoal(prefix + "点击下一页"), {
+      goal: "点击下一页",
+      forced: true,
+      autonomous: true,
+    });
+  for (const input of [
+    "电脑操作，点击下一页",
+    "输入「自主操控，点击下一页」",
+    "搜索自主操控",
+  ])
+    assert.equal(controlGoal(input, true).autonomous, undefined);
+  assert.throws(() => controlGoal("自主操控"), /说明/);
+  for (const raw of [
+    "自主操控，别点击发送",
+    "请自主操控。点击删除会发生什么",
+    "自主操作模式，取消任务",
+    "自主操控，停止",
+  ])
+    assert.throws(() => controlGoal(raw), /说明/, raw);
+});
 test("computer-operation goals choose the general planner when a route is not narrowed", () => {
   assert.deepEqual(controlGoal("点击搜索"), {
-    text: "点击搜索",
     goal: "点击搜索",
     forced: false,
   });
   assert.deepEqual(controlGoal("电脑操作，在 Excel 里点击那个蓝色的按钮"), {
-    text: "在 Excel 里点击那个蓝色的按钮",
-    goal: "电脑操作：在 Excel 里点击那个蓝色的按钮",
+    goal: "在 Excel 里点击那个蓝色的按钮",
     forced: true,
   });
   assert.equal(controlGoal("在微信里搜索张三", true).forced, true);
-  assert.equal(
-    controlGoal("在微信里搜索张三", true).goal,
-    "电脑操作：在微信里搜索张三",
-  );
+  assert.equal(controlGoal("在微信里搜索张三", true).goal, "在微信里搜索张三");
   assert.equal(
     controlGoal("在 Example.exe 点击搜索，然后切到记事本点击那个蓝色的按钮")
       .forced,
@@ -43,15 +69,26 @@ test("computer-operation goals choose the general planner when a route is not na
     false,
   );
   assert.equal(controlGoal("点击搜索，然后点击发送").forced, false);
+  assert.equal(controlGoal("点击右侧蓝色按钮").forced, true);
+  assert.equal(controlGoal("点击「右侧蓝色按钮」").forced, false);
+  assert.equal(
+    controlGoal("在 WINWORD.EXE 点击视图，然后在 EXCEL.EXE 点击数据").forced,
+    false,
+  );
   const long = "在 A.exe 点击" + "甲".repeat(470) + "，然后切到 B.exe 点击按钮";
   assert.equal(long.length, 496);
   assert.deepEqual(controlGoal(long), {
-    text: long,
     goal: long,
-    forced: false,
+    forced: true,
   });
   assert.throws(() => controlGoal("电脑操作"), /说明/);
-  assert.throws(() => controlGoal("电脑操作，" + "a".repeat(496)), /缩短/);
+  assert.equal(controlGoal("a".repeat(500), true).goal.length, 500);
+  assert.throws(() => controlGoal("a".repeat(501), true), /500/);
+  assert.equal(controlGoal("把浏览器里当前项目的名字填进记事本").forced, true);
+  assert.equal(
+    controlGoal("在 Chrome 搜索项目，然后切到记事本输入项目名").forced,
+    true,
+  );
 });
 test(
   "a cached model never arms the native guard before startup is acknowledged",
@@ -158,7 +195,7 @@ test(
       };
     };
     f.outputs.push(
-      done,
+      premature,
       { action: "click", node: 0 },
       { action: "click", node: 0 },
     );
@@ -184,7 +221,7 @@ test(
       const f = crossApp(t);
       f.options.text =
         "在 Example.exe 点击表示搜索的按钮，切到记事本点击表示搜索的按钮";
-      f.outputs.push(scenario === "declined" ? { action: "stop" } : done);
+      f.outputs.push(scenario === "declined" ? { action: "stop" } : premature);
       f.onModel = () => {
         if (scenario === "input") f.takeover();
         if (scenario === "denied") f.denied = true;
@@ -332,6 +369,7 @@ function harness(t) {
   f.deps = {
     desktop: () => ({
       current: () => f.selected,
+      foregroundHandle: () => f.selected.hwnd,
       locate: (goal, name) =>
         f.located ?? { kind: "manual", reason: "missing", name },
       activate: (target) => {
@@ -378,7 +416,7 @@ function harness(t) {
           f.closed++;
         },
         beforeRun,
-        elicit: () => confirm("本次允许？", f.selected.app),
+        elicit: () => confirm("本次允许？", f.elicitedApp ?? f.selected.app),
       };
     },
     window(client, target) {
@@ -486,6 +524,408 @@ test(
   },
 );
 
+test("a search result position needs the visual route while a page movement stays local", () => {
+  for (const goal of [
+    "点击搜索结果里的第一个链接",
+    "点击第2条搜索结果",
+    "在 Chrome 中单击搜索结果中的第十项普通链接",
+    "在当前窗口，点击第二个链接",
+  ]) {
+    assert.equal(controlGoal(goal).forced, true, goal);
+  }
+  for (const goal of [
+    "点击「第一个链接」",
+    "点击“第2条搜索结果”",
+    "把当前网页往下滚动",
+    "在 Edge 中向上翻一页",
+  ]) {
+    assert.equal(controlGoal(goal).forced, false, goal);
+  }
+  assert.equal(controlGoal("把当前网页往下滚动", true).forced, true);
+});
+function browserScenario(t, app, text, rows) {
+  const f = harness(t);
+  f.selected = {
+    ...example,
+    app,
+    path: "C:\\Apps\\" + app,
+    dpi: 96,
+    klass: "Chrome_WidgetWin_1",
+  };
+  f.located = { kind: "found", target: f.selected, foreground: true };
+  f.options.text = text;
+  f.waits = [];
+  f.deps.delay = async (ms) => {
+    f.waits.push(ms);
+    f.onDelay?.(ms);
+  };
+  const open = f.deps.window;
+  f.deps.window = (client, target) => {
+    const win = open(client, target);
+    return {
+      ...win,
+      async act(action, signal, opts) {
+        f.dispatchOptions = opts;
+        return win.act(action, signal, opts);
+      },
+      async observe(...args) {
+        const result = await win.observe(...args);
+        result.nodes = rows(f, args[2]);
+        return result;
+      },
+    };
+  };
+  return f;
+}
+test("only two matching result layouts allow a choice and persistent motion times out", async () => {
+  const list = (y) => ({
+    nodes: [
+      { id: "a", name: "Calendar", role: "Hyperlink", box: [60, y, 35, 60] },
+    ],
+  });
+  const busy = {
+    nodes: [...list(120).nodes, { role: "Text", name: "Searching…" }],
+  };
+  const pending = [list(120), busy, list(220), list(220)];
+  const waits = [];
+  const result = await settleBrowserPage(
+    list(60),
+    { visual: true, results: true },
+    async (ms) => {
+      waits.push(ms);
+      return pending.shift();
+    },
+  );
+  assert.deepEqual(result, list(220));
+  assert.deepEqual(waits, [180, 420, 750, 1100]);
+  let reads = 0;
+  await assert.rejects(
+    settleBrowserPage(list(10), { visual: true, results: true }, async () =>
+      list(100 + ++reads),
+    ),
+    { code: "DSH_SKY_PAGE_LOADING" },
+  );
+  assert.equal(reads, 4);
+});
+test(
+  "a compound browser search checks permission before input and rechecks the ranked link only at dispatch",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "controls",
+      "visual",
+      "renamed",
+      "autonomous",
+      "declined",
+    ]) {
+      const visual = mode !== "controls";
+      const auto = mode === "autonomous";
+      const term = auto ? "help built-in" : "calendar";
+      const label = auto ? "help" : "Calendar guide";
+      const goal =
+        (auto || mode === "declined" ? "自主操控，" : "") +
+        "在 Chrome 搜索「" +
+        term +
+        "」，然后点击搜索按钮，点击第一条搜索结果，再向下滚动一屏";
+      const field = { id: "field", role: "Edit", name: "Search" };
+      const button = {
+        id: "btn",
+        role: "Button",
+        name: "Search",
+        box: [115, 40, 60, 22],
+      };
+      const f = browserScenario(t, "chrome.exe", goal, ({ execute }, flags) => {
+        const box = [30, 40, 60, 22];
+        if (!execute.length) return [{ ...field, box }, button];
+        if (execute.length === 1)
+          return [
+            {
+              ...field,
+              focused: true,
+              typeable: !flags.visual,
+              rect: [41, 55, 20, 20],
+            },
+            button,
+          ];
+        if (execute.length === 2) return [{ ...field, box }, button];
+        if (execute.length === 3)
+          return [{ id: "link", role: "Hyperlink", name: label, box }];
+        return [
+          {
+            id: "body",
+            role: "Document",
+            name: label,
+            scrollable: true,
+            box,
+          },
+        ];
+      });
+      f.options.confirm = async (msg, opts) => {
+        f.reviews.push(msg);
+        if (mode === "declined" && !opts?.appGrant) return false;
+        return visual && opts?.offerVisual ? "visual" : true;
+      };
+      f.vision = true;
+      const make = f.deps.window,
+        dispatch = [];
+      f.deps.window = (...args) => {
+        const win = make(...args);
+        return {
+          ...win,
+          nativeCenter: () => ({ x: 51, y: 65 }),
+          async act(a, s, options) {
+            dispatch.push([
+              a.id,
+              !!options.requireUniqueLink,
+              !!options.requireSearchButton,
+            ]);
+            return win.act(a, s, options);
+          },
+        };
+      };
+      const decide = f.deps.infer;
+      f.onDelay = () => {
+        if (mode === "renamed" && f.execute.length === 5)
+          f.selected = { ...f.selected, title: "Unrelated document" };
+      };
+      f.deps.infer = async (scope, params) => {
+        if (!params.verification) return decide(scope, params);
+        assert.ok(auto || mode === "visual");
+        assert.deepEqual(
+          params.frames.map((s) => s.data),
+          ["synthetic-4", "synthetic-5", "synthetic-6"],
+        );
+        return JSON.stringify({
+          status: "verified",
+          evidence: "首条链接正文向下移动",
+        });
+      };
+      f.outputs.push(
+        { action: "click", node: 0 },
+        { action: "type", node: 0, text: term },
+        { action: "click", node: 1 },
+        { action: "click", node: 0 },
+        { action: "scroll", node: 0, lines: -3 },
+        { action: "done", status: "completed", message: "已浏览" },
+      );
+      if (!visual) {
+        await assert.rejects(f.run(), /画面/);
+        assert.deepEqual(dispatch, []);
+        assert.equal(f.submissions, undefined);
+      } else if (mode === "declined") {
+        await assert.rejects(f.run(), /取消/);
+        assert.equal(f.reviews.length, 2);
+        assert.match(f.reviews[1], /Calendar guide/);
+        assert.deepEqual(
+          dispatch.map(([id]) => id),
+          ["field", "field", "btn"],
+        );
+      } else {
+        assert.match(
+          await f.run(),
+          mode === "renamed" ? /尚未核实/ : /向下移动/,
+        );
+        assert.deepEqual(dispatch, [
+          ["field", false, false],
+          ["field", false, false],
+          ["btn", false, true],
+          ["link", true, false],
+          ["body", false, false],
+        ]);
+        assert.ok(f.waits.includes(120));
+        if (auto) assert.equal(f.reviews.length, 1);
+        else assert.ok(f.reviews.some((s) => s.includes("Calendar guide")));
+      }
+    }
+  },
+);
+test(
+  "a visual browser result uses the link label and rejects ambiguity or missing visual permission",
+  windows,
+  async (t) => {
+    for (const mode of ["allowed", "duplicate", "controls"]) {
+      const f = browserScenario(
+        t,
+        "msedge.exe",
+        "点击搜索结果里的第一个链接",
+        ({ execute }, opts) => {
+          assert.equal(opts.preferredName, undefined);
+          const link = {
+            id: "result",
+            role: "Hyperlink",
+            name: "Rust Book",
+            box: [30, 40, 60, 22],
+          };
+          if (execute.length)
+            return [
+              {
+                id: "body",
+                role: "Document",
+                name: "第一章",
+                box: [30, 40, 60, 22],
+              },
+            ];
+          return mode === "duplicate"
+            ? [link, { ...link, id: "other", box: [30, 90, 60, 22] }]
+            : [link];
+        },
+      );
+      f.vision = true;
+      f.options.confirm = async (msg, opts) => {
+        f.reviews.push(msg);
+        return opts?.offerVisual && mode !== "controls" ? "visual" : true;
+      };
+      f.outputs.push({ action: "click", node: 0 }, done);
+      if (mode === "allowed") {
+        await f.run();
+        assert.deepEqual(
+          f.execute.map((a) => a.id),
+          ["result"],
+        );
+        assert.equal(f.dispatchOptions.requireUniqueLink, true);
+        assert.match(f.reviews.at(-1), /Rust Book/);
+        assert.equal(f.submissions[0].visual, true);
+      } else {
+        if (mode === "controls") {
+          await assert.rejects(f.run(), /画面/);
+          assert.equal(f.captures, undefined);
+          assert.equal(f.submissions, undefined);
+        } else await assert.rejects(f.run(), /无法唯一确认/);
+        assert.equal(f.execute.length, 0);
+        assert.equal(f.reviews.length, 1);
+      }
+    }
+  },
+);
+test(
+  "browser loading after a click is observed before planning again without resending the click",
+  windows,
+  async (t) => {
+    for (const app of ["chrome.exe", "msedge.exe"]) {
+      const f = browserScenario(
+        t,
+        app,
+        "电脑操作，点击下一页",
+        ({ execute, observation }) =>
+          !execute.length
+            ? [{ id: "next", role: "Button", name: "下一页" }]
+            : observation < 4
+              ? [{ id: "busy", role: "Document", name: "正在加载…" }]
+              : [{ id: "page", role: "Document", name: "第二页" }],
+      );
+      const submitted = [];
+      f.deps.infer = async (_, params) => {
+        const view = JSON.parse(params.text);
+        submitted.push(view.elements[0][2]);
+        return JSON.stringify(
+          !f.execute.length
+            ? { action: "click", node: 0 }
+            : params.verification
+              ? { status: "verified", evidence: "第二页可见" }
+              : { action: "done", status: "completed", message: "已完成" },
+        );
+      };
+      assert.match(await f.run(), /第二页可见/);
+      assert.deepEqual(submitted, ["下一页", "第二页", "第二页"]);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.observation, 4);
+      assert.ok(f.waits.reduce((a, b) => a + b, 0) < 1400);
+    }
+  },
+);
+test(
+  "a slow results page can outlive the first second without another click",
+  windows,
+  async (t) => {
+    for (const temporary of [
+      [],
+      [{ id: "busy", role: "StatusBar", name: "加载中..." }],
+    ]) {
+      const f = browserScenario(
+        t,
+        "chrome.exe",
+        "电脑操作，点击下一页",
+        ({ execute, waits }) =>
+          !execute.length
+            ? [{ id: "next", role: "Button", name: "下一页" }]
+            : waits.reduce((a, b) => a + b, 0) < 1550
+              ? temporary
+              : [{ id: "ok", role: "Document", name: "搜索结果" }],
+      );
+      f.outputs.push(
+        { action: "click", node: 0 },
+        { action: "done", status: "completed", message: "已完成" },
+        { status: "verified", evidence: "搜索结果可见" },
+      );
+      assert.match(await f.run(), /搜索结果可见/);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.submissions.length, 3);
+      assert.ok(f.waits.reduce((a, b) => a + b, 0) < 3000);
+    }
+  },
+);
+test(
+  "slow browser navigation has a hard limit and cannot outlive takeover, denial or cancellation",
+  windows,
+  async (t) => {
+    for (const mode of ["busy", "aborted", "denied", "changed", "takeover"]) {
+      const f = browserScenario(
+        t,
+        "msedge.exe",
+        "电脑操作，点击下一页",
+        ({ execute }) =>
+          !execute.length
+            ? [{ id: "next", role: "Button", name: "下一页" }]
+            : [{ id: "status", role: "ProgressBar", name: "Loading..." }],
+      );
+      f.outputs.push({ action: "click", node: 0 });
+      f.onDelay = () => {
+        if (f.observation !== 2) return;
+        if (mode === "aborted") f.life.abort();
+        if (mode === "denied") f.denied = true;
+        if (mode === "changed") f.selected = { ...f.selected, hwnd: 187n };
+        if (mode === "takeover") f.takeover();
+      };
+      if (mode === "denied") {
+        f.options.appGrants = {
+          identify: (path) => ({ id: path }),
+          allows: () => !f.denied,
+        };
+      }
+      if (mode === "busy")
+        await assert.rejects(f.run(), { code: "DSH_SKY_PAGE_LOADING" });
+      else await assert.rejects(f.run());
+      assert.equal(f.observation, mode === "busy" ? 6 : 2, mode);
+      assert.ok(f.waits.reduce((a, b) => a + b, 0) < 3100);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.submissions.length, 1);
+    }
+  },
+);
+test(
+  "a browser scroll settles faster than navigation and keeps its only fresh dispatch",
+  windows,
+  async (t) => {
+    for (const [app, goal, lines] of [
+      ["chrome.exe", "向下滚动", -1],
+      ["msedge.exe", "把当前网页往下滚动", -1],
+      ["chrome.exe", "在 Chrome 中向上翻一页", 3],
+      ["msedge.exe", "把 Edge 的网页往下翻一屏", -3],
+    ]) {
+      const f = browserScenario(t, app, goal, () => [
+        { id: "doc", role: "Document", name: "结果", scrollable: true },
+      ]);
+      await f.run();
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.execute[0].kind, "scroll");
+      assert.equal(f.execute[0].lines, lines);
+      assert.equal(f.observation, 2);
+      assert.equal(f.submissions, undefined);
+      assert.equal(f.waits.filter((ms) => ms >= 100).length, 1);
+      assert.ok(f.waits.at(-1) < 200);
+    }
+  },
+);
 test(
   "Chrome waits for navigation and never requests the departed page as an image",
   windows,
@@ -564,7 +1004,7 @@ test(
         },
       };
     };
-    await f.run();
+    await assert.rejects(f.run(), { code: "DSH_SKY_TASK_UNVERIFIED" });
     assert.deepEqual(wanted, ["返回列表", undefined]);
     assert.equal(f.execute.length, 1);
     assert.equal(f.execute[0].id, "back");
@@ -870,6 +1310,8 @@ test(
           };
         };
         if (revoke) await assert.rejects(f.run(), /改变/);
+        else if (native)
+          await assert.rejects(f.run(), { code: "DSH_SKY_TASK_UNVERIFIED" });
         else await f.run();
         assert.equal(calls, revoke ? 0 : 1);
         assert.ok(resumed);
@@ -1041,7 +1483,7 @@ test(
   async (t) => {
     const f = harness(t);
     f.vision = true;
-    f.outputs.push({ action: "done", message: "结束" });
+    f.outputs.push(done);
     await f.run();
     assert.equal(f.captures, undefined);
     assert.match(f.reviews[0], /画面/);
@@ -1101,12 +1543,695 @@ test(
     f.located = { kind: "found", target: example, foreground: true };
     f.options.text =
       "电脑操作，在 Example.exe 中点击搜索，然后切到记事本点击搜索，再回到 Example.exe 点击搜索";
-    f.outputs.push({ action: "done", message: "请核对结果" });
-    await f.run();
+    f.outputs.push({
+      action: "done",
+      status: "completed",
+      message: "已经全部完成",
+    });
+    assert.match(await f.run(), /尚未核实/);
     assert.equal(f.submissions.length, 1);
     assert.equal(f.submissions[0].navigation, undefined);
     assert.equal(f.submissions[0].visual, true);
     assert.equal(f.submissions[0].frames, 1);
+  },
+);
+test(
+  "completion requires a changed view and a strict read-only verdict, still bound to the window",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "static",
+      "blocked",
+      "uncertain",
+      "injected",
+      "moved",
+      "loading",
+      "timeout",
+    ]) {
+      const f = harness(t);
+      f.options.text = "电脑操作，点击搜索";
+      const open = f.deps.window;
+      let waits = 0;
+      f.deps.delay = async (ms) => {
+        if (ms >= 800) waits++;
+      };
+      f.located = { kind: "found", target: example, foreground: true };
+      f.deps.window = (client, target) => {
+        const view = open(client, target);
+        return {
+          ...view,
+          async observe(...args) {
+            const screen = await view.observe(...args);
+            if (
+              f.execute.length &&
+              mode !== "static" &&
+              (mode !== "loading" || waits)
+            )
+              screen.nodes[0].name = "搜索结果";
+            return screen;
+          },
+        };
+      };
+      const stop = {
+        action: "done",
+        status: mode === "blocked" ? "blocked" : "completed",
+        message: "模型声称成功",
+      };
+      const verdict = { status: "verified", evidence: "可见搜索结果" };
+      f.outputs.push({ action: "click", node: 0 });
+      if (mode === "loading") f.outputs.push({ action: "wait" });
+      if (mode === "timeout")
+        f.outputs.push(...Array(3).fill({ action: "wait" }));
+      f.outputs.push(
+        stop,
+        mode === "injected"
+          ? { ...verdict, action: "click", node: 1 }
+          : mode === "uncertain"
+            ? { status: "uncertain" }
+            : verdict,
+      );
+      f.onModel = () => {
+        if (mode === "moved" && f.submissions.length === 3)
+          f.selected = { ...example, title: "unexpected" };
+      };
+      if (mode === "injected")
+        await assert.rejects(f.run(), /核验回复格式无效/);
+      else if (mode === "moved")
+        await assert.rejects(f.run(), /前台应用或窗口已改变/);
+      else if (mode === "blocked") assert.match(await f.run(), /受阻/);
+      else if (mode === "loading") assert.match(await f.run(), /可见搜索结果/);
+      else assert.match(await f.run(), /尚未核实/);
+      assert.equal(f.execute.length, 1);
+      if (mode === "static" || mode === "blocked")
+        assert.equal(f.submissions.length, 2);
+      if (mode === "timeout") assert.equal(waits, 2);
+    }
+  },
+);
+test(
+  "an unchanged page cannot trigger duplicate autonomous clicks or typing after a wait",
+  windows,
+  async (t) => {
+    for (const mode of ["click", "type"]) {
+      const f = harness(t);
+      f.options.text =
+        mode === "type" ? "自主操控，搜索 Sky" : "自主操控，点击下一页";
+      f.located = { kind: "found", target: example, foreground: true };
+      const open = f.deps.window;
+      f.deps.window = (client, target) => {
+        const api = open(client, target);
+        return {
+          ...api,
+          async observe(...args) {
+            const snapshot = await api.observe(...args);
+            if (mode !== "type")
+              snapshot.nodes = [
+                {
+                  id: "fresh-" + f.observation,
+                  role: "Button",
+                  name: "下一页",
+                },
+                { id: "page", role: "Button", name: "第1页" },
+              ];
+            return snapshot;
+          },
+        };
+      };
+      const action =
+        mode === "type"
+          ? { action: "type", node: 0, text: "Sky" }
+          : { action: "click", node: 0 };
+      f.outputs.push(action, { action: "wait" }, action, {
+        action: "done",
+        status: "uncertain",
+        message: "没有证据",
+      });
+      await assert.rejects(f.run(), /已阻止重复输入/);
+      assert.equal(f.execute.length, 1);
+      assert.equal(f.reviews.length, 1);
+    }
+  },
+);
+test(
+  "autonomous planning detects a cycle at the same screen even when calls alternate or wait",
+  windows,
+  async (t) => {
+    for (const progress of [false, true]) {
+      const f = harness(t);
+      f.options.text = "自主操控，点击下一页，再点击上一页，查看项目名";
+      f.located = { kind: "found", target: example, foreground: true };
+      const open = f.deps.window;
+      f.deps.window = (client, target) => {
+        const api = open(client, target);
+        return {
+          ...api,
+          async observe(...args) {
+            const snapshot = await api.observe(...args);
+            snapshot.nodes = [
+              "下一页",
+              "上一页",
+              progress && f.execute.length >= 2 ? "新项目" : "旧项目",
+            ].map((name, i) => ({
+              id: "fresh-" + f.observation + "-" + i,
+              role: "Button",
+              name,
+            }));
+            return snapshot;
+          },
+        };
+      };
+      f.outputs.push(
+        { action: "click", node: 0 },
+        { action: "click", node: 1 },
+        { action: "wait" },
+        { action: "click", node: 0 },
+        { action: "done", status: "uncertain", message: "没有证据" },
+      );
+      const result = await f.run();
+      assert.equal(f.execute.length, progress ? 3 : 2);
+      if (!progress) assert.match(result, /重复操作/);
+      assert.equal(f.reviews.length, 1);
+    }
+  },
+);
+test(
+  "controls-only transfer cannot invent a value absent from all source labels",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    f.options.text = "自主操控，把 Example.exe 里的项目名填到记事本";
+    f.vision = true;
+    let calls = 0;
+    f.deps.infer = async (_, params) => {
+      calls++;
+      assert.equal(params.frames.length, 0);
+      return JSON.stringify(
+        params.readSource
+          ? { status: "verified", evidence: "MISSING-77" }
+          : { action: "switch", app: "记事本", note: "MISSING-77" },
+      );
+    };
+    assert.match(await f.run(), /来源.*未填写/);
+    assert.equal(calls, 1);
+    assert.equal(f.activated, undefined);
+    assert.equal(f.captures, undefined);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "a mistaken or unverified transfer value stops before switching or writing",
+  windows,
+  async (t) => {
+    for (const trial of ["mismatch", "uncertain", "cancel", "malformed"]) {
+      const f = crossApp(t);
+      f.options.text =
+        "自主操控，把 Example.exe 里蓝色卡片上的项目名填进记事本";
+      f.vision = true;
+      f.options.confirm = async () => "visual";
+      let reads = 0;
+      f.deps.infer = async (_, params) => {
+        if (!params.readSource)
+          return JSON.stringify({
+            action: "switch",
+            app: "记事本",
+            note: "WRONG-88",
+          });
+        reads++;
+        assert.equal(params.verification, true);
+        assert.equal(params.frames[0].data, "synthetic-1");
+        assert.deepEqual(Object.keys(JSON.parse(params.text)).sort(), [
+          "app",
+          "elements",
+          "goal",
+        ]);
+        assert.ok(!params.text.includes("WRONG-88"));
+        if (trial === "cancel") f.life.abort();
+        if (trial === "malformed") return '{"action":"click","node":0}';
+        if (trial === "uncertain") return '{"status":"uncertain"}';
+        return JSON.stringify({
+          status: "verified",
+          evidence: trial === "cancel" ? "WRONG-88" : "RIGHT-99",
+        });
+      };
+      if (trial === "cancel" || trial === "malformed")
+        await assert.rejects(f.run());
+      else assert.match(await f.run(), /来源.*未填写/);
+      assert.equal(reads, 1, trial);
+      assert.equal(f.activated, undefined);
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
+  "a direct transfer cannot leave the destination or substitute a different value",
+  windows,
+  async (t) => {
+    for (const proposal of [
+      { action: "switch", app: "Example.exe" },
+      { action: "type", node: 0, text: "WRONG-12" },
+    ]) {
+      const f = crossApp(t);
+      f.options.text =
+        "请你自主操控。先看看 Example.exe 蓝色卡片上的项目名，再把它填到记事本的项目名称框";
+      f.vision = true;
+      f.options.confirm = async (_, options) => {
+        assert.equal(options.offerVisual, true);
+        return "visual";
+      };
+      const open = f.deps.window;
+      f.deps.window = (client, target) => {
+        const view = open(client, target);
+        return {
+          ...view,
+          async observe(...args) {
+            const screen = await view.observe(...args);
+            if (target.app === "Notepad.exe")
+              screen.nodes = [
+                {
+                  id: "project",
+                  name: "Project name",
+                  role: "Edit",
+                  focused: true,
+                  typeable: true,
+                },
+              ];
+            return screen;
+          },
+        };
+      };
+      f.deps.infer = async (_, params) => {
+        if (params.readSource)
+          return JSON.stringify({ status: "verified", evidence: "MINT-17" });
+        if (!f.activated)
+          return JSON.stringify({
+            action: "switch",
+            app: "记事本",
+            note: "MINT-17",
+          });
+        assert.equal(params.transferStep, "fill");
+        return JSON.stringify(proposal);
+      };
+      assert.match(await f.run(), /跨窗填写不符/);
+      assert.equal(f.activated.app, "Notepad.exe");
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
+test(
+  "autonomous control shows the entire task and both executables once before accessing either app",
+  windows,
+  async (t) => {
+    const f = crossApp(t);
+    const goal = "把 Example.exe 里蓝色卡片上的项目名填进记事本";
+    f.options.text = "自主操控，" + goal;
+    f.vision = true;
+    f.options.confirm = async (message, options) => {
+      f.reviews.push(message);
+      assert.equal(f.observation, 0);
+      assert.equal(f.activated, undefined);
+      assert.equal(options.offerVisual, true);
+      assert.equal(options.rememberApp, undefined);
+      assert.ok(message.includes(goal));
+      assert.match(message, /Example.exe.*Notepad.exe/i);
+      return "visual";
+    };
+    const open = f.deps.window;
+    f.deps.window = (client, target, options) => {
+      assert.equal(options.autonomous, true);
+      const view = open(client, target);
+      return {
+        ...view,
+        async observe(...args) {
+          const result = await view.observe(...args);
+          if (target.app === "Notepad.exe")
+            result.nodes = [
+              {
+                id: "project",
+                name: "Project name",
+                role: "Edit",
+                focused: true,
+                typeable: !f.execute.length,
+              },
+            ];
+          return result;
+        },
+      };
+    };
+    f.deps.infer = async (_, params) => {
+      const data = JSON.parse(params.text);
+      assert.equal(data.goal, goal);
+      assert.equal(params.frames.length, 1);
+      assert.equal(
+        params.transferStep,
+        params.verification || data.app === "Example.exe"
+          ? undefined
+          : f.execute.length
+            ? "inspect"
+            : "fill",
+      );
+      if (params.readSource) {
+        assert.equal(f.activated, undefined);
+        assert.equal(params.frames[0].data, "synthetic-1");
+        return JSON.stringify({ status: "verified", evidence: "MAPLE-77" });
+      }
+      if (params.verification) {
+        assert.equal(params.sourceFrame?.data, "synthetic-1");
+        assert.equal(params.frames[0].data, "synthetic-3");
+        assert.equal(data.note, undefined);
+      } else assert.equal(params.sourceFrame, undefined);
+      if (data.app === "Example.exe")
+        return JSON.stringify({
+          action: "switch",
+          app: "记事本",
+          note: "MAPLE-77",
+        });
+      if (!params.verification) assert.equal(data.note, "MAPLE-77");
+      if (!f.execute.length)
+        return JSON.stringify({ action: "type", node: 0, text: data.note });
+      return JSON.stringify(
+        params.verification
+          ? { status: "verified", evidence: "表单显示项目名" }
+          : { action: "done", status: "completed", message: "已完成" },
+      );
+    };
+    assert.match(await f.run(), /表单显示项目名/);
+    assert.equal(f.reviews.length, 1);
+    assert.equal(f.execute.length, 1);
+    assert.equal(f.execute[0].text, "MAPLE-77");
+  },
+);
+test(
+  "a revoked source blocks a pending write as well as subsequent verification",
+  windows,
+  async (t) => {
+    for (const stage of ["beforeWrite", "beforeVerification"]) {
+      const f = crossApp(t);
+      f.options.text =
+        "自主操控，把 Example.exe 里蓝色卡片上的项目名填进记事本";
+      f.vision = true;
+      let revoked = false;
+      f.options.appGrants = {
+        identify: (path) => ({ id: path }),
+        allows: ({ id }) => !(revoked && id === example.path),
+      };
+      f.options.confirm = async (_, options) =>
+        options.offerVisual ? "visual" : assert.fail("unexpected review");
+      const open = f.deps.window;
+      f.deps.window = (client, target) => {
+        const view = open(client, target);
+        return {
+          ...view,
+          async observe(...args) {
+            const snapshot = await view.observe(...args);
+            if (target.app === "Notepad.exe")
+              snapshot.nodes = [
+                {
+                  id: "project",
+                  name: "Project name",
+                  role: "Edit",
+                  focused: true,
+                  typeable: !f.execute.length,
+                },
+              ];
+            return snapshot;
+          },
+        };
+      };
+      f.deps.infer = async (_, params) => {
+        if (params.readSource)
+          return JSON.stringify({ status: "verified", evidence: "MAPLE-77" });
+        if (params.verification) {
+          assert.ok(params.sourceFrame);
+          revoked = true;
+          await params.beforeSubmit();
+          assert.fail("source should not be sent");
+        }
+        if (f.execute.length)
+          return JSON.stringify({
+            action: "done",
+            status: "completed",
+            message: "ok",
+          });
+        if (f.activated && stage === "beforeWrite") revoked = true;
+        return JSON.stringify(
+          f.activated
+            ? { action: "type", node: 0, text: "MAPLE-77" }
+            : { action: "switch", app: "记事本", note: "MAPLE-77" },
+        );
+      };
+      await assert.rejects(f.run(), /变化|改变|更改|不一致/);
+      assert.equal(revoked, true);
+      assert.equal(f.execute.length, stage === "beforeWrite" ? 0 : 1);
+    }
+  },
+);
+test(
+  "autonomous tasks bind the reviewed windows and do not rely on permanent grants",
+  windows,
+  async (t) => {
+    for (const mode of [
+      "reject",
+      "abort",
+      "takeover",
+      "swapped",
+      "newTitle",
+      "blocked",
+      "changed",
+      "long",
+      "missing",
+      "two",
+    ]) {
+      const f = crossApp(t);
+      f.options.text =
+        "自主操控，把 Example.exe 里蓝色卡片上的项目名填进记事本";
+      if (mode === "long") f.options.text += "甲".repeat(130);
+      let altered = false;
+      const desktop = f.deps.desktop();
+      f.deps.desktop = () => ({
+        ...desktop,
+        locate(text, name) {
+          const found = desktop.locate(text, name);
+          if (name === "记事本") {
+            if (["missing", "two"].includes(mode))
+              return {
+                kind: "manual",
+                reason: mode === "missing" ? "missing" : "ambiguous",
+              };
+            if (altered && mode === "swapped")
+              found.target = { ...found.target, hwnd: 5n };
+            if (altered && mode === "newTitle")
+              found.target = { ...found.target, title: "another document" };
+          }
+          return found;
+        },
+      });
+      f.options.appGrants = {
+        identify: (path) => ({
+          path,
+          id: mode === "changed" && altered ? "new" : "old",
+        }),
+        allows: () => true,
+        remember: () => assert.fail("must not store task consent"),
+      };
+      f.options.confirm = async (message) => {
+        f.reviews.push(message);
+        altered = true;
+        if (mode === "abort") f.life.abort();
+        if (mode === "takeover") f.selected = { ...example, hwnd: 88n };
+        if (mode === "blocked") f.denied = true;
+        return mode !== "reject";
+      };
+      await assert.rejects(f.run());
+      assert.equal(f.observation, 0, mode);
+      assert.equal(f.activated, undefined, mode);
+      assert.equal(f.connections, 0, mode);
+      assert.equal(
+        f.reviews.length,
+        ["long", "missing", "two"].includes(mode) ? 0 : 1,
+        mode,
+      );
+    }
+  },
+);
+test(
+  "autonomous access never approves an unexpected MCP application or carries over to another task",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.options.text = "自主操控，点击下一页";
+    f.located = { kind: "found", target: example, foreground: true };
+    f.elicitedApp = "Other.exe";
+    await assert.rejects(f.run());
+    assert.equal(f.reviews.length, 1);
+    assert.deepEqual(f.execute, []);
+    f.elicitedApp = "Example";
+    f.outputs.push(done);
+    await f.run();
+    assert.equal(f.reviews.length, 2);
+    assert.ok(f.reviews.every((m) => m.startsWith("授权「自主操控」")));
+  },
+);
+test(
+  "autonomous controls-only access cannot escalate to screenshots or silently approve a send",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.vision = true;
+    f.options.text = "自主操控，点击发送";
+    f.located = { kind: "found", target: example, foreground: true };
+    f.outputs.push({ action: "click", node: 1 });
+    f.options.confirm = async (message, opts) => {
+      f.reviews.push(message);
+      if (f.reviews.length === 1) {
+        assert.equal(opts.offerVisual, true);
+        return true;
+      }
+      assert.match(message, /点击「发送」/);
+      return false;
+    };
+    await assert.rejects(f.run(), /已取消/);
+    assert.equal(f.reviews.length, 2);
+    assert.equal(f.captures, undefined);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "quoted application names cannot supply the autonomous destination",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.options.text = "自主操控，在「微信」点击搜索";
+    f.located = { kind: "found", target: example, foreground: true };
+    await assert.rejects(f.run(), /明确/);
+    assert.equal(f.reviews.length, 0);
+    assert.equal(f.observation, 0);
+  },
+);
+test(
+  "a model cannot switch into a window named only inside the text to type",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    f.options.text = "自主操控，输入「切到记事本」";
+    f.located = { kind: "found", target: example, foreground: true };
+    f.outputs.push({ action: "switch", app: "记事本" });
+    await assert.rejects(f.run(), /超出本次自主操控范围/);
+    assert.equal(f.reviews.length, 1);
+    assert.equal(f.activated, undefined);
+    assert.deepEqual(f.execute, []);
+  },
+);
+test(
+  "spoken transfer reads the source, carries only a note and verifies the destination after approval",
+  windows,
+  async (t) => {
+    const f = harness(t);
+    const goal = "把浏览器里当前项目的名字填进记事本";
+    const plan = voiceIntent(goal);
+    assert.equal(plan.kind, "control");
+    f.options.text = plan.text;
+    f.options.general = plan.general;
+    f.options.voiceGrants = createVoiceGrants();
+    f.vision = true;
+    const chrome = {
+      ...example,
+      app: "chrome.exe",
+      hwnd: 34n,
+      path: "C:\\Apps\\chrome.exe",
+    };
+    const editor = {
+      ...example,
+      app: "notepad.exe",
+      hwnd: 35n,
+      path: "C:\\Apps\\notepad.exe",
+    };
+    const desktop = f.deps.desktop();
+    const selected = [];
+    f.deps.desktop = () => ({
+      ...desktop,
+      locate(text, name) {
+        const selector = windowSelector(text, name);
+        assert.equal(selector.kind, "app");
+        selected.push(selector.name);
+        const target = selector.name === "浏览器" ? chrome : editor;
+        return { kind: "found", target, foreground: f.selected === target };
+      },
+    });
+    f.options.confirm = async (msg, opts) => {
+      f.reviews.push(msg);
+      return opts?.offerVisual ? "visual" : true;
+    };
+    const open = f.deps.window;
+    f.deps.window = (client, target) => {
+      const view = open(client, target);
+      return {
+        ...view,
+        async observe(...args) {
+          const screen = await view.observe(...args);
+          if (target === chrome) screen.nodes[0].name = "Sky sample";
+          else
+            screen.nodes = [
+              {
+                id: "doc",
+                role: "Edit",
+                name: "正文",
+                focused: true,
+                typeable: !f.execute.length,
+              },
+            ];
+          return screen;
+        },
+      };
+    };
+    const calls = [];
+    f.deps.infer = async (_, params) => {
+      await params.beforeSubmit();
+      const input = JSON.parse(params.text);
+      assert.equal(input.goal, goal);
+      assert.equal(params.frames.length, 1);
+      calls.push([input.app, params.frames[0].data, !!params.verification]);
+      if (calls.length === 1) {
+        assert.equal(input.note, undefined);
+        assert.equal(input.elements[0][2], "Sky sample");
+        return JSON.stringify({
+          action: "switch",
+          app: "记事本",
+          note: "Sky sample",
+        });
+      }
+      assert.equal(input.note, "Sky sample");
+      assert.equal(input.elements[0][2], "正文");
+      if (calls.length === 2)
+        return JSON.stringify({ action: "type", node: 0, text: input.note });
+      assert.equal(input.changed, true);
+      assert.equal(input.steps.length, 2);
+      return params.verification
+        ? JSON.stringify({
+            status: "verified",
+            evidence: "记事本正文中可见项目名",
+          })
+        : JSON.stringify({
+            action: "done",
+            status: "completed",
+            message: "规划器的自述",
+          });
+    };
+    const answer = await f.run();
+    assert.match(answer, /记事本正文中可见项目名/);
+    assert.doesNotMatch(answer, /规划器的自述/);
+    assert.deepEqual(selected, ["浏览器", "记事本"]);
+    assert.equal(f.manual, undefined);
+    assert.equal(f.reviews.length, 3);
+    assert.match(f.reviews[2], /正文.*Sky sample/);
+    assert.deepEqual(f.execute, [
+      { kind: "type", id: "doc", text: "Sky sample", app: "notepad.exe" },
+    ]);
+    assert.deepEqual(calls, [
+      ["chrome.exe", "synthetic-1", false],
+      ["notepad.exe", "synthetic-2", false],
+      ["notepad.exe", "synthetic-3", false],
+      ["notepad.exe", "synthetic-3", true],
+    ]);
   },
 );
 test(
@@ -1119,8 +2244,8 @@ test(
     f.located = { kind: "found", target: example, foreground: true };
     f.options.text =
       "在 Example.exe 点击搜索，然后切到记事本点击那个蓝色的按钮";
-    f.outputs.push({ action: "done", message: "请核对结果" });
-    await f.run();
+    f.outputs.push(done);
+    assert.match(await f.run(), /尚未核实/);
     assert.equal(f.submissions.length, 1);
     assert.equal(f.submissions[0].navigation, undefined);
     assert.equal(f.submissions[0].visual, true);
@@ -1418,7 +2543,7 @@ test(
       };
       f.outputs.push(
         { action: "point", x: 530, y: 500, label: "圆形图标" },
-        { action: "done", message: "已结束" },
+        done,
       );
       if (trial === "allow") {
         await f.run();
@@ -1436,7 +2561,112 @@ test(
 );
 const click = { action: "click", node: 1 },
   type = { action: "type", node: 0, text: "天气" },
-  done = { action: "done", message: "请核对结果" };
+  premature = { action: "done", message: "已完成" },
+  done = { action: "done", status: "uncertain", message: "请核对结果" };
+test(
+  "a planned Chrome search uses a focused controls-only read, then resumes visual planning",
+  windows,
+  async (t) => {
+    for (const change of [
+      "none",
+      "different text",
+      "different field",
+      "same view",
+    ]) {
+      const f = voiceWindow(t);
+      f.selected = {
+        ...f.selected,
+        app: "chrome.exe",
+        path: "C:\\Apps\\chrome.exe",
+      };
+      f.vision = true;
+      f.options.text = "在 Chrome 搜索 DSH-Sky，然后切到记事本输入项目名";
+      f.options.confirm = async (msg, opts) => {
+        f.reviews.push(msg);
+        return opts?.offerVisual ? "visual" : true;
+      };
+      const writes = [];
+      const backend = f.deps.backend,
+        open = f.deps.window;
+      f.deps.backend = (opts) => {
+        const rust = backend(opts);
+        return {
+          ...rust,
+          async request(data) {
+            if (data.op !== "nativeAction") return rust.request(data);
+            writes.push(data);
+            return { kind: "selected", dispatched: true };
+          },
+        };
+      };
+      const search = {
+        id: "q",
+        name: "搜索",
+        role: "Edit",
+        rect: [41, 55, 20, 20],
+      };
+      f.deps.window = (client, target) => {
+        const view = open(client, target);
+        return {
+          ...view,
+          async observe(signal, title, flags) {
+            const screen = await view.observe(signal, title, flags);
+            if (flags.visual && change === "same view") {
+              screen.nodes = [
+                {
+                  ...search,
+                  focused: true,
+                  typeable: false,
+                  box: [30, 40, 60, 22],
+                },
+              ];
+            } else if (!flags.visual && flags.useNative()) {
+              screen.nodes = [{ ...search, focused: true, typeable: true }];
+              if (change === "different field")
+                screen.nodes.push({
+                  id: "other",
+                  name: "正文",
+                  role: "Edit",
+                  focused: true,
+                  typeable: true,
+                });
+            }
+            return screen;
+          },
+          nativeCenter: (a) =>
+            a.id === search.id ? { x: 51, y: 65 } : undefined,
+          async act(a, signal, opts) {
+            assert.equal(a.kind, "type");
+            await client.beforeRun();
+            return opts.nativeAction(search);
+          },
+        };
+      };
+      f.outputs.push(
+        {
+          action: "type",
+          node: change === "different field" ? 1 : 0,
+          text: change === "different text" ? "other" : "DSH-Sky",
+        },
+        change === "same view"
+          ? { action: "done", status: "completed", message: "已完成" }
+          : done,
+      );
+      const allowed = change === "none" || change === "same view";
+      if (allowed) {
+        await assert.rejects(f.run(), { code: "DSH_SKY_TASK_UNVERIFIED" });
+        assert.deepEqual(
+          f.submissions.map((s) => s.frames),
+          [0, 1],
+        );
+        assert.equal(writes[0].text, "DSH-Sky");
+        assert.match(f.reviews[1], /搜索.*DSH-Sky/);
+      } else await assert.rejects(f.run());
+      assert.equal(writes.length, allowed ? 1 : 0);
+      assert.deepEqual(f.execute, []);
+    }
+  },
+);
 test(
   "Chrome sends only a verified search control and the requested text to one native write",
   windows,

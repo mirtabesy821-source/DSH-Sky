@@ -50,9 +50,10 @@ test(
     await command(seen);
     const final = await command({
       op: "propose",
-      reply: '{"action":"done","message":"请核对结果"}',
+      reply: '{"action":"done","status":"completed","message":"已完成"}',
     });
     assert.equal(final.kind, "done");
-    assert.equal(final.message, "请核对结果");
+    assert.equal(final.status, "verify");
+    assert.equal(final.message, undefined);
   },
 );

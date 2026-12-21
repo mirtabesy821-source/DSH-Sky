@@ -9,8 +9,9 @@ import { createDialogue } from "./dialogue.mjs";
 import { prepareCuaMcp } from "./cua-mcp.mjs";
 import { parseLaunch, launch, checkTarget, opensGitHub } from "./actions.mjs";
 import { createEngine } from "./engine.mjs";
-import { infer, resolveModel } from "./inference.mjs";
+import { infer, isControlRequest, resolveModel } from "./inference.mjs";
 import { labels, captureStates } from "./status.mjs";
+import { priceRequest, runPriceStudy, savePriceReport } from "./research.mjs";
 
 const states = new Set(Object.keys(labels));
 const modes = new Set([
@@ -94,6 +95,8 @@ export function createWake(
   prepare,
   consent,
   appGrants,
+  classify,
+  research,
 ) {
   let state = worker ? "starting" : "unsupported",
     closed = false,
@@ -251,6 +254,7 @@ export function createWake(
     {
       offerVisual = false,
       appGrant = false,
+      taskGrant = false,
       voiceGrant = false,
       rememberApp = false,
       avoidY,
@@ -266,7 +270,9 @@ export function createWake(
       return Promise.resolve(false);
     return new Promise((resolve) => {
       const approvalId =
-        task.mode === "unified" || rememberApp ? randomUUID() : undefined;
+        task.mode === "unified" || rememberApp || taskGrant
+          ? randomUUID()
+          : undefined;
       // Only a click in the worker can complete a confirmation. The web route
       // never accepts an approval, a program path or a click coordinate.
       const timer = setTimeout(
@@ -358,8 +364,40 @@ export function createWake(
       if (task.busy === op) task.busy = null;
     }
   }
+  async function investigate(
+    task,
+    text,
+    { signal = task.ctl.signal, beforeAction, review, caption } = {},
+  ) {
+    discardPrepared();
+    signal.throwIfAborted();
+    const chip = priceRequest(text);
+    if (!chip || !research || task.sharing)
+      throw Error("请结束共享后重新发起显卡比价。");
+    const prompt =
+      chip +
+      " 比价 · 只读中关村在线、宽泛采销和算力之光。型号和公开报价交给 DeepSeek，最多8轮，可能计费。报告保存到本机配置目录。";
+    const approve =
+      review ?? ((message, options) => confirm(task, message, options));
+    if ((await approve(prompt, { taskGrant: true })) !== true)
+      return "已取消比价。";
+    signal.throwIfAborted();
+    await beforeAction?.(signal);
+    signal.throwIfAborted();
+    return research({
+      text,
+      signal,
+      beforeAction,
+      caption:
+        caption ??
+        ((label) => {
+          if (task === job && !signal.aborted) palette("caption", label);
+        }),
+    });
+  }
   async function operate(task, text) {
     task.ctl.signal.throwIfAborted();
+    if (priceRequest(text)) return investigate(task, text);
     if (opensGitHub(text)) return ask(task, { text });
     let count = 0,
       total = 0,
@@ -400,7 +438,20 @@ export function createWake(
     task.deadline.unref();
     task.dialogue = createDialogue({
       signal,
+      isResearch: priceRequest,
       shared: () => task.sharing,
+      async reviewIntent(text, signal) {
+        const prompt = "要按这句话操作电脑吗？「" + text + "」";
+        // The ordinary native prompt holds 90 characters. Never authorize
+        // from a shortened transcript or use an application grant instead.
+        if (prompt.length > 90) return "ask";
+        const requested = await classify(text, signal);
+        signal.throwIfAborted();
+        if (requested === false) return "ask";
+        if (requested !== true)
+          throw Error("未收到有效的意图判断，未操作电脑。");
+        return (await confirm(task, prompt)) === true ? "control" : "decline";
+      },
       cancelApproval() {
         if (!approval || !approval.id) return false;
         approval(false);
@@ -420,6 +471,13 @@ export function createWake(
           return confirm(task, prompt, options);
         };
         const text = plan.text;
+        if (plan.research)
+          return investigate(task, text, {
+            signal,
+            beforeAction,
+            review,
+            caption,
+          });
         if (plan.kind === "control") {
           if (task.sharing) throw Error("请先结束共享。");
           return control({
@@ -625,7 +683,11 @@ export function createWake(
     } else if (mode === "send" || mode === "control") {
       void status(task, mode === "control" ? "operating" : "working")
         .then(() =>
-          mode === "control" ? operate(task, text) : ask(task, { text }),
+          mode === "control"
+            ? operate(task, text)
+            : priceRequest(text)
+              ? investigate(task, text)
+              : ask(task, { text }),
         )
         .then(
           (answer) => done(task, "reply", answer),
@@ -1067,6 +1129,16 @@ export function installWake(ctx) {
         prepareCuaMcp,
         createVoiceConsent(scope),
         appGrants,
+        (text, signal) => isControlRequest(scope, text, signal),
+        async (options) => {
+          const results = await runPriceStudy(scope, options);
+          await options.beforeAction?.(options.signal);
+          return savePriceReport(
+            scope.get("profileContext")?.dir,
+            results,
+            options.signal,
+          );
+        },
       );
       const unregister = [];
       function dispose() {

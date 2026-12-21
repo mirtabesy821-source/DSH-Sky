@@ -532,7 +532,20 @@ fn read_requests(tx: &SyncSender<Value>) {
         }
     }
 }
+// The host starts a fresh process after its per-task approval. No request
+// on stdin, including a model proposal, can opt the running task in.
+fn task_from_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Task, &'static str> {
+    match args.next() {
+        None => Ok(Task::new()),
+        Some(flag) if flag == "--autonomous" && args.next().is_none() => Ok(Task::autonomous()),
+        _ => Err("任务启动参数无效，已停止。"),
+    }
+}
+
 fn work() -> Result<(), &'static str> {
+    let mut task = task_from_args(std::env::args_os().skip(1))?;
     let (tx, rx) = sync_channel(1);
     let cancelled = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&cancelled);
@@ -540,7 +553,6 @@ fn work() -> Result<(), &'static str> {
         read_requests(&tx);
         stopped.store(true, Ordering::Release);
     });
-    let mut task = Task::new();
     let mut guard = Guard::default();
     let end = Instant::now() + Duration::from_secs(120);
     loop {
@@ -575,6 +587,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn autonomous_policy_is_selected_only_by_the_exact_process_argument() {
+        let run = |args: &[&str]| {
+            let mut task = task_from_args(args.iter().map(std::ffi::OsString::from))?;
+            task.step(
+                json!({"op":"start","goal":"浏览项目详情","general":true,"autonomous":true}),
+            )?;
+            task.step(json!({"op":"seen","app":"reader.exe","nodes":[
+                {"id":"a","role":"Button","name":"Overview"}
+            ]}))?;
+            task.step(json!({"op":"propose","reply":r#"{"action":"click","node":0}"#}))
+        };
+        assert_eq!(run(&[]).unwrap()["kind"], "confirm");
+        assert_eq!(run(&["--autonomous"]).unwrap()["action"]["kind"], "click");
+        assert!(run(&["--autonomous=true"]).is_err());
+        assert!(run(&["--autonomous", "--autonomous"]).is_err());
+        assert!(run(&["--autonomous", "more"]).is_err());
+    }
+
     #[test]
     fn native_selections_need_a_fresh_arm_for_exactly_the_requested_owner() {
         let foreground = Some(Activity {

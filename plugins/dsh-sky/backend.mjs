@@ -7,9 +7,9 @@ const filename = fileURLToPath(new URL("./dsh-sky.exe", import.meta.url));
 
 // One private pair of pipes per task. No TCP listener or inherited account
 // tokens. A spontaneous stop interrupts the host even mid-model or mid-MCP.
-export function createBackend({ signal, onStop }) {
+export function createBackend({ signal, onStop, autonomous = false }) {
   signal.throwIfAborted();
-  const child = spawn(filename, [], {
+  const child = spawn(filename, autonomous === true ? ["--autonomous"] : [], {
     cwd: dirname(filename),
     windowsHide: true,
     shell: false,

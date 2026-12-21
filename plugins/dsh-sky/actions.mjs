@@ -24,7 +24,13 @@ const catalog = [
   {
     id: "chrome",
     label: "Google Chrome",
-    names: ["Chrome", "谷歌浏览器", "谷歌 Chrome"],
+    names: [
+      "Chrome",
+      "Chrome浏览器",
+      "Chrome 浏览器",
+      "谷歌浏览器",
+      "谷歌 Chrome",
+    ],
     files: ["chrome.exe"],
   },
   {
@@ -69,6 +75,15 @@ const browsers = new Set([
   "vivaldi.exe",
 ]);
 const browser = (name) => ["浏览器", "browser"].includes(normalize(name));
+// The native browser shortcuts recognize only these two catalog entries.
+const browserScopes = new Set(
+  catalog
+    .filter(({ id }) => id === "chrome" || id === "edge")
+    .flatMap(({ label, names, files }) => [label, ...names, ...files])
+    .map((name) => name.toLowerCase()),
+);
+const browserTarget = (name) =>
+  name === "浏览器" || browserScopes.has(name.toLowerCase());
 const aliases = [
   ...catalog.flatMap((app) => [app.label, ...app.names]),
   "浏览器",
@@ -91,30 +106,142 @@ export function opensGitHub(text) {
 }
 const targetPrefix =
   /^(?:(?:切换到|切换至|切到|进入|打开|转到|使用|切至|回到|返回|在|用|去|到)\s*|(?:go to|switch to|open|in|on)\s+)/i;
+// A task on the site may inspect an open browser. It neither launches the
+// github.exe desktop app nor authorizes navigation to an arbitrary URL.
+const githubTask =
+  /^(?:去|到|在|前往|进入|打开|访问)\s*git\s*hub(?=\s|[，,；;]|上|里|中|的|官网|网站|搜索|查找|找到|查看|点击)/iu;
+const viewingTarget = /^查看.+(?:里|中|内|窗口)/u;
 const targetSuffix =
-  /^(?:$|\s|[，。、,；;!?？！：:]|里|中|内|上|下|的|窗口|搜索|查找|浏览器|查看|点击|输入|滚动|然后|和|与|并|执行)/;
-const quoted = /[「“"]([^」”"]+)[」”"]/gu;
-function appPrefix(input, allowStem) {
+  /^(?:$|\s|[，。、,；;!?？！：:]|里|中|内|上|下|的|窗口|搜索|搜一下|查找|找到|浏览器|查看|点击|单击|输入|写下|写入|填入|填写|键入|粘贴|滚动|然后|和|与|并|执行)/;
+const quoted =
+  /「[^「」]*」|“[^“”]*”|"[^"]*"|‘[^‘’]*’|'[^']*'|『[^『』]*』|《[^《》]*》|`[^`]*`|＂[^＂]*＂|＇[^＇]*＇/gu;
+// In “搜索框里输入：…” the literal starts at 输入, not at the field label.
+const dataVerb =
+  /(?:(?:搜索|查找|输入)[框栏][里中内]?\s*)?(?:输入|填写|填[进到入]|键入|写[下进到入]|搜索|搜一下|查找|打字|粘贴|复制到|整理到|录入到)/u;
+const literalLead =
+  /^(?:(?:以下|如下|下列|这段|这句)\s*(?:文本|文字|内容|字符)?\s*[：:]?|(?:文本|文字|内容|字符|关键词|搜索词)?\s*[：:])\s*/u;
+function hasPeer(rest) {
+  if (/^(?:和|与|或|以及|及|跟|还是|[、/／+|]|and\b|or\b)/i.test(rest))
+    return true;
+  return /^[，,；;]/.test(rest) && !!appToken(rest.slice(1), false);
+}
+
+// Mask literal values before looking for app names. After a text-entry or
+// search verb, only a separate, explicit direction can start a new scope.
+function switchText(text) {
+  const plain = text.replace(quoted, "\0").replace(/ +/g, " ");
+  if (
+    /[「」“”"‘’'『』《》`＂＇]|不要|不许|禁止|别(?:再|去|在|切|把|用|打开)|取消/u.test(
+      plain,
+    )
+  )
+    return "";
+  const transfer = transferWindows(plain);
+  if (transfer) return plain;
+  if (transfer === null) return "";
+  const clauses = plain.split(
+    /(?=[，,；;。]\s*(?:然后|再|接着|最后)?\s*(?:切换?[到至]|回到|返回|在|用|去|到))/u,
+  );
+  let command = "";
+  for (const clause of clauses) {
+    const verb = dataVerb.exec(clause);
+    if (!verb) {
+      command += clause;
+      continue;
+    }
+    const at = verb.index + verb[0].length;
+    command += clause.slice(0, at);
+    // A colon or "以下文本" introduces a literal that may contain commas
+    // and even whole instructions. Only a closing quote delimits that value.
+    const value = clause.slice(at).trim();
+    const lead = literalLead.exec(value);
+    if (lead && value.slice(lead[0].length) !== "\0") break;
+  }
+  return command;
+}
+function appToken(input, allowStem, transferSource = false) {
   const text = normalize(input);
   const stem = /^([a-z0-9_+-][a-z0-9_+.-]{0,59})/i.exec(text)?.[1];
+  const boundary = (suffix) =>
+    targetSuffix.test(suffix) || (transferSource && readObject.test(suffix));
   const exact =
     stem &&
-    targetSuffix.test(text.slice(stem.length)) &&
+    (boundary(text.slice(stem.length)) ||
+      (transferSource && visualObject.test(text.slice(stem.length)))) &&
     !text.slice(stem.length).trimStart().startsWith("浏览器");
   if (exact && stem.endsWith(".exe")) return stem;
   const alias = aliases.find(
-    (word) =>
-      text.startsWith(word) && targetSuffix.test(text.slice(word.length)),
+    (word) => text.startsWith(word) && boundary(text.slice(word.length)),
   );
-  if (!alias)
-    return allowStem && exact && /^[a-z][a-z0-9_-]{1,31}$/.test(stem)
-      ? stem
-      : undefined;
+  if (alias) return alias;
+  return allowStem && exact && /^[a-z][a-z0-9_-]{1,31}$/.test(stem)
+    ? stem
+    : undefined;
+}
+function appPrefix(input, allowStem) {
+  const alias = appToken(input, allowStem);
+  if (!alias || !aliases.includes(alias)) return alias;
   const app = byName(alias);
   if (!app) return "浏览器";
   if (app.id === "edge") return "Edge";
   if (app.id === "chrome") return "Chrome";
   return app.label;
+}
+
+// "把浏览器里的标题填进记事本" names the source and destination, in that
+// order. A quoted title or another word in the object is not an app grant.
+// Return undefined for other commands, null for an unsafe transfer. The
+// latter must not be reinterpreted as an ordinary single-window request.
+const transferVerb =
+  /填写到|写[进到入]|填[进到入]|复制到|粘贴到|整理到|输入到|录入到/u;
+const readObject =
+  /^(?:[里中内]\s*)?(?:找出|找到|查看|看看|看一下|看下|读取|提取)\s*/u;
+const visualObject =
+  /^\p{Script=Han}{0,10}(?:卡片?|面板|区域|方框)[里中内上的]/u;
+function transferWindows(command) {
+  const source =
+    /^(?:把|将|从|在|看看|看一下|看下|查看|看|读取|找出|找到)\s*(.+)$/u.exec(
+      command,
+    )?.[1];
+  if (!source) return;
+  const from = appToken(source, false, true);
+  if (!from) return;
+  // One read followed by one write. Never scan into input or search data
+  // looking for a later application, even when it sounds like an instruction.
+  const parts = source.slice(from.length).split(transferVerb);
+  if (parts.length === 1 || nextScope.test(parts[0])) return;
+  const object = parts[0]
+    .trim()
+    .replace(
+      /(?:[，,。；;]\s*)?(?:(?:然后|接着|最后)\s*)?再?\s*(?:(?:把|将)(?:它|其))?$/u,
+      "",
+    )
+    .trim();
+  if (!readObject.test(object)) {
+    if (command.startsWith("在")) return;
+    if (
+      !/^(?:里|中|内|上|的|窗口).+/u.test(object) &&
+      !visualObject.test(object)
+    )
+      return;
+  }
+  if (
+    parts.length !== 2 ||
+    hasPeer(object) ||
+    /[不别勿？?或和与、]|禁止|取消|还是|如果|假如|是否|怎么|能否|可能|也许|吗[。！!]?$/u.test(
+      source,
+    ) ||
+    /[，,。；;：:/\\]|输入(?!框)|键入|填写|写下|粘贴|打字|搜索(?!结果|框)|搜一下|查找/u.test(
+      object,
+    )
+  )
+    return null;
+  const destination = parts[1].trim();
+  if (/[，,；;：:/\\]|。./u.test(destination)) return null;
+  const to = appToken(destination, false);
+  if (to && !hasPeer(destination.slice(to.length).trimStart()))
+    return [source.slice(0, from.length), destination.slice(0, to.length)];
+  return null;
 }
 
 // Match switches only at a target boundary. A model cannot turn text to
@@ -127,29 +254,34 @@ function namedSwitch(text, name) {
     /[\\/:*?"<>|]/.test(name)
   )
     return false;
-  const command = normalize(text.replace(quoted, " ")),
+  const command = normalize(switchText(text)),
     key = normalize(name);
   if (!key) return false;
+  const transfer = transferWindows(command);
+  if (transfer) return transfer.includes(key);
+  if (viewingTarget.test(command) && taskTarget(command) === key) return true;
+  // Do not reinterpret a rejected "把…写到…" as an unrelated "到…" switch.
+  if (/^(?:把|将)/u.test(command)) return false;
   for (
     let pos = command.indexOf(key);
     pos >= 0;
     pos = command.indexOf(key, pos + 1)
   ) {
     const prefix = command.slice(0, pos).trimEnd();
+    const suffix = command.slice(pos + key.length);
+    if (suffix.trimStart().startsWith("浏览器") && !byName(key)) continue;
     if (
-      /(?:^|[、,，。:：;；]|和|与|切到|切换到|切换至|回到|返回|进入|打开|转到|使用|在|用|去|到|\b(?:go to|switch to|return to|open|in|on|and))$/.test(
+      /(?:^|[、,，。:：;；]|和|与|切换?[到至]|回到|返回|进入|打开|转到|使用|在|用|去|(?:^|[,，。;；]|然后|再|接着|最后)\s*到|\b(?:go to|switch to|return to|open|in|on|and))$/.test(
         prefix,
       ) &&
-      targetSuffix.test(command.slice(pos + key.length))
+      targetSuffix.test(suffix)
     )
       return true;
   }
   return false;
 }
 
-// Parse only a leading target. A name inside “输入微信” or a document
-// containing the word “Edge” is data, never a request to switch apps.
-export function windowSelector(goal, name) {
+function rawCommand(goal) {
   if (
     typeof goal !== "string" ||
     !goal.trim() ||
@@ -157,20 +289,298 @@ export function windowSelector(goal, name) {
     !goal.isWellFormed() ||
     /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(goal)
   )
-    return manual("unknown");
-  const command = goal.trim().replace(/^(?:请\s*)?(?:帮我\s*)?(?:先\s*)?/, "");
+    return "";
+  return goal.trim();
+}
+
+function windowCommand(goal) {
+  return rawCommand(goal).replace(
+    /^(?:(?:请你?|麻烦你?|你?(?:帮我|帮忙|替我|给我)|先)\s*)+/u,
+    "",
+  );
+}
+
+// A single page movement may name a browser before the page itself. Match
+// the full subject so that search terms, additional apps and prose stay out.
+function pageScrollTarget(command) {
+  if (/^[上下]滚[。.!！]*$/u.test(command)) return { kind: "current" };
+  const move =
+    /(?:往|向)[上下](?:滚动?|翻|滑动)(?:一(?:下|屏|页|个屏幕))?[。.!！]*$/u.exec(
+      command,
+    );
+  if (!move) return;
+  const subject = command
+    .slice(0, move.index)
+    .replace(/^[在用把将]\s*/u, "")
+    .trim();
+  if (!subject || /^这(?:一)?页$/u.test(subject)) return { kind: "current" };
+  const name = subject
+    .replace(/[里中内上]+$/u, "")
+    .trimEnd()
+    .replace(/(?:的\s*)?(?:当前|这个|本)?(?:网页|页面)$/u, "")
+    .trimEnd();
+  if (!name) return { kind: "current" };
+  if (browserTarget(name)) return { kind: "app", name };
+}
+
+export function isPageScroll(goal) {
+  return !!pageScrollTarget(windowCommand(goal));
+}
+
+function browserStep(goal) {
+  return rawCommand(goal)
+    .replace(/。$/u, "")
+    .replace(
+      /^在?(?:当前窗口|本窗口|这个窗口)[中内里]?\s*[，,]?\s*(?:依次|按顺序)?\s*/u,
+      "",
+    )
+    .replace(/^请?\s*(?:帮我)?\s*/u, "")
+    .replace(/^(?:完成|执行)(?:一个|以下|这个)(?:步骤|操作|任务)[：:]\s*/u, "")
+    .trim();
+}
+
+// Match browser_step and the unquoted branch of ordinal_click in task.rs.
+// Quoted labels stay literal even when they look like relative positions.
+export function isResultClick(goal) {
+  return resultPosition(goal) !== undefined;
+}
+export function resultPosition(goal) {
+  const command = browserStep(goal);
+  const click = /^(.*?)(?:点击|单击)\s*(.*)$/u.exec(command);
+  if (!click) return;
+  const scope = click[1]
+    .replace(/^[在用]/u, "")
+    .trim()
+    .replace(/[中里内]+$/u, "")
+    .trimEnd();
+  if (scope && !browserTarget(scope)) return;
+  const ordinal =
+    /^(搜索结果[里内中]?的?)?第(10|[1-9一二三四五六七八九十])[个条项](.*)$/u.exec(
+      click[2],
+    );
+  if (!ordinal) return;
+  const [, context, rank, suffix] = ordinal;
+  const endings = context
+    ? ["", "链接", "普通链接"]
+    : ["搜索结果", "搜索结果的链接", "链接"];
+  if (!endings.includes(suffix)) return;
+  return Number(rank) || "一二三四五六七八九十".indexOf(rank) + 1;
+}
+
+// Split after the closing quote, never at punctuation inside the query.
+// Keep unquoted data subject to the same limits as scoped_query in task.rs.
+function searchClauses(input) {
+  const text = input.trim();
+  const close = {
+    "「": "」",
+    "“": "”",
+    "‘": "’",
+    "『": "』",
+    '"': '"',
+    "'": "'",
+  }[text[0]];
+  let query, rest;
+  if (close) {
+    const end = text.indexOf(close, 1);
+    if (end < 0) return;
+    query = text.slice(1, end);
+    if (query.includes(text[0])) return;
+    rest = text.slice(end + 1).trimStart();
+  } else {
+    const end = text.search(/[，,；;]/u);
+    if (end < 0) return;
+    query = text.slice(0, end).trimEnd();
+    if (
+      !/^[\p{Alphabetic}\p{N} _.-]+$/u.test(query) ||
+      /然后|之后|接着|或|并|再|如果|点击|单击|提交|发送|回车|切换|按下|打开| (?:then|or|and) /i.test(
+        query,
+      )
+    )
+      return;
+    rest = text.slice(end);
+  }
+  if (!query.trim() || [...query].length > 64 || !/^[，,；;]/u.test(rest))
+    return;
+  const steps = rest
+    .slice(1)
+    .split(/[，,；;]/u)
+    .map((part) => part.trim().replace(/^(?:然后|再|接着|最后)\s*/u, ""));
+  return { query, steps };
+}
+
+// A hint for planning within the already selected window. Rust validates
+// the original command and each action independently.
+export function browserSearchPlan(goal, app) {
+  if (typeof app !== "string" || !/^(?:chrome|msedge)\.exe$/i.test(app)) return;
+  const command = browserStep(goal);
+  if (/不要|取消|禁止|别|不能|不许|或者|[？?]/u.test(command)) return;
+  const start = /^[在用](.*?)搜索(.*)$/u.exec(command);
+  if (!start) return;
+  let [, scope, input] = start;
+  if (input.startsWith("框")) {
+    scope = scope.trimEnd().replace(/[的在]+$/u, "");
+    const field = /^框\s*[中里内]*\s*(?:输入|搜索|填写)(.*)$/u.exec(input);
+    if (!field) return;
+    input = field[1];
+  }
+  scope = scope
+    .trim()
+    .replace(/[里中内]+$/u, "")
+    .trimEnd();
+  if (!browserTarget(scope) || !matchesApplication(scope, app)) return;
+  const clauses = searchClauses(input);
+  if (!clauses) return;
+  const { query, steps } = clauses;
+  const submit = /^(?:点击|单击)\s*(?:搜索按钮|搜索|search)$/i.test(steps[0]);
+  if (steps.length !== (submit ? 3 : 2)) return;
+  const result = steps.at(-2);
+  if (!/^(?:点击|单击)/u.test(result)) return;
+  const rank = resultPosition(result);
+  const move = steps.at(-1);
+  if (!rank || pageScrollTarget(move)?.kind !== "current") return;
+  const direction = /^下滚|[向往]下/u.test(move) ? -1 : 1;
+  const lines = /一(?:页|屏|个屏幕)/u.test(move) ? 3 * direction : direction;
+  return { query, rank, lines, submit };
+}
+
+// Rust appends a receipt only after dispatch. A focus click before the
+// single write is optional. Waits and model proposals are never receipts.
+export function browserSearchPhase(plan, app, steps) {
+  if (!plan || !Array.isArray(steps)) return;
+  const click = (i) =>
+    typeof steps[i] === "string" && steps[i].startsWith(app + " 点击 ");
+  let i = click(0) ? 1 : 0;
+  if (i === steps.length) return "entry";
+  if (typeof steps[i] !== "string" || !steps[i].startsWith(app + " 填写 "))
+    return;
+  i++;
+  if (plan.submit) {
+    if (i === steps.length) return "submit";
+    if (!click(i) || !/ 点击 (?:search|搜索)$/i.test(steps[i])) return;
+    i++;
+  }
+  if (i === steps.length) return "result";
+  if (!click(i)) return;
+  i++;
+  if (i === steps.length) return "scroll";
+  if (i + 1 === steps.length && steps[i] === app + " 滚动 " + plan.lines)
+    return "inspect";
+}
+
+const nextScope =
+  /(?:然后|再|接着|最后|[，,；;])\s*(?=切换?[到至]|回到|返回|在|用|去|到)/u;
+function taskTarget(clause) {
+  if (githubTask.test(clause)) return;
+  const text = viewingTarget.test(clause)
+    ? clause.slice(2).trim()
+    : clause.replace(targetPrefix, "");
+  const token = appToken(text, text !== clause);
+  if (!token || hasPeer(text.slice(token.length).trimStart())) return;
+  return text.slice(0, token.length);
+}
+
+// Limit the destination-only plan to a direct transfer ending in an app
+// or a single field. Further actions in the goal need the general planner.
+export function isDirectTransfer(goal) {
+  const command = switchText(windowCommand(goal));
+  const pair = transferWindows(command);
+  if (!pair) return false;
+  const end = command
+    .split(transferVerb)[1]
+    .trim()
+    .slice(pair[1].length)
+    .trim();
+  return /^(?:(?:里|中|内)?的?\s*(?:项目名(?:称)?|项目编号|名称|标题|正文|草稿|备注|文本|project (?:name|code|title)|name|title|body|draft|notes|text)(?:输入框|编辑框|文本框|字段|框)?)?[。.！!]?$/iu.test(
+    end,
+  );
+}
+
+// Only the planner's initial observation has a sequence. Keep discovery and
+// later switches subject to the same name, eligibility and uniqueness checks.
+export function firstTaskWindow(goal) {
+  const command = switchText(windowCommand(goal));
+  const transfer = transferWindows(command);
+  if (transfer) return transfer[0];
+  if (!targetPrefix.test(command) || !nextScope.test(command)) return;
+  const name = taskTarget(command);
+  if (name && namedSwitch(command, name)) return name;
+}
+
+function taskAppKey(name) {
+  if (browser(name)) return "浏览器";
+  const lower = name.toLowerCase();
+  const file = lower.endsWith(".exe") ? lower : lower + ".exe";
+  const app = byName(name) ?? catalog.find((item) => item.files.includes(file));
+  return app?.files[0] ?? file;
+}
+
+// Names for discovery only. The caller must still resolve each window and
+// check its identity, access policy and user consent before use.
+export function taskWindows(goal) {
+  const request = windowCommand(goal);
+  const page = pageScrollTarget(request);
+  if (page) return page.name ? [page.name] : [];
+  const command = switchText(request);
+  const transfer = transferWindows(command);
+  const targets = transfer ?? command.split(nextScope).map(taskTarget);
+  if (
+    !transfer &&
+    !firstTaskWindow(goal) &&
+    (targets.length !== 1 || windowSelector(goal).kind !== "app")
+  )
+    return [];
+  const names = new Map();
+  for (const name of targets) {
+    if (!name || windowSelector(goal, name).kind !== "app") break;
+    const key = taskAppKey(name);
+    if (!names.has(key)) names.set(key, name);
+  }
+  return [...names.values()];
+}
+
+// Parse only a leading target. A name inside “输入微信” or a document
+// containing the word “Edge” is data, never a request to switch apps.
+export function windowSelector(goal, name) {
+  const command = windowCommand(goal);
+  if (!command) return manual("unknown");
+  const page = pageScrollTarget(command);
+  if (page) {
+    if (name === undefined) return page;
+    return page.name &&
+      typeof name === "string" &&
+      normalize(name) === normalize(page.name)
+      ? { kind: "app", name }
+      : manual("unknown");
+  }
   if (opensGitHub(command)) return { kind: "current" };
+  if (githubTask.test(command)) {
+    if (name === undefined) return { kind: "app", name: "浏览器" };
+    if (typeof name === "string" && /^git\s*hub$/i.test(normalize(name)))
+      return manual("unknown");
+  }
+  const initial = command.replace(targetPrefix, "");
+  const first = appToken(initial, false);
+  if (
+    first &&
+    browserTarget(first) &&
+    hasPeer(initial.slice(first.length).trimStart())
+  )
+    return manual("ambiguous");
   if (name !== undefined)
     return namedSwitch(command, name)
       ? { kind: "app", name }
       : manual("unknown");
-  if (
-    /^(?:在\s*)?(?:当前(?:窗口|页面|应用)|这个窗口|本窗口|这里|搜索框|输入框|编辑框|列表中|页面中)/.test(
+  const here =
+    /^(?:(?:在|把|将|调大|调小|放大|缩小)\s*)?(?:(?:当前|这个|本)(?:窗口|应用)|(?:当前|这个|本)?(?:网页|页面|界面)|这页|这里|搜索框|输入框|编辑框|列表中)/u.exec(
       command,
-    )
-  )
+    );
+  if (here) {
+    if (hasPeer(command.slice(here[0].length).trimStart()))
+      return manual("ambiguous");
+    if (!switchText(command)) return manual("unknown");
     return { kind: "current" };
-  const viewing = /^查看.+(?:里|中|内|窗口)/.test(command);
+  }
+  const viewing = viewingTarget.test(command);
   const text = viewing
     ? command.slice(2).trim()
     : command.replace(targetPrefix, "");
@@ -184,13 +594,14 @@ export function windowSelector(goal, name) {
   ) {
     return { kind: "title", title: title[1] };
   }
-  const app = appPrefix(title?.[1] ?? text, text !== command);
+  if (title) return manual("unknown");
+  const app = appPrefix(text, text !== command);
   if (app) {
-    const parts = text
-      .replace(quoted, " ")
-      .split(
-        /(?:以及|然后|再切到|切换到|切换至|和|与|、|，|,|；|;|\s+在|\band\b)/iu,
-      );
+    const visible = switchText(text);
+    if (!visible) return manual("unknown");
+    const parts = visible.split(
+      /(?:以及|然后|再切到|切换到|切换至|和|与|、|，|,|；|;|\s+在|\band\b)/iu,
+    );
     if (
       parts.slice(1).some((part) => {
         const other = appPrefix(part.trim().replace(targetPrefix, ""), false);
@@ -202,7 +613,7 @@ export function windowSelector(goal, name) {
   }
   if (
     !viewing &&
-    /^(?:(?:向|往)?[上下左右]?(?:滚动|翻页|滑动)|点击|单击|点开|按下|查看|选择|搜索|查找|填写|输入|下一页|上一页|返回|刷新|(?:click|scroll|type|find|search|next|previous)\b)/iu.test(
+    /^(?:(?:向|往)?[上下左右]?(?:滚动|翻页|滑动)|点击|单击|点开|点一下|按下|查看|选择|搜索|查找|找到|找出|填写|输入|下一页|上一页|返回|刷新|(?:click|scroll|type|find|search|next|previous)\b)/iu.test(
       command,
     )
   )

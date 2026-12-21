@@ -7,8 +7,8 @@ const {
 } = require("../plugins/dsh-sky/cua-window.mjs");
 const { crc32, deflateSync } = require("node:zlib");
 
-// Generate opaque black pixels in memory. No real window or capture API.
-function png(width = 300, height = 180) {
+// Generate grayscale pixels in memory. No real window or capture API.
+function png(width = 300, height = 180, shade = 0) {
   const chunk = (name, bytes) => {
     const out = Buffer.alloc(12 + bytes.length);
     out.writeUInt32BE(bytes.length);
@@ -22,6 +22,10 @@ function png(width = 300, height = 180) {
   header.writeUInt32BE(height, 4);
   header[8] = 8;
   const pixels = Buffer.alloc((width + 1) * height);
+  for (let row = 0; row < height; row++) {
+    const start = row * (width + 1) + 1;
+    pixels.fill(shade, start, start + width);
+  }
   return Buffer.concat([
     Buffer.from("89504e470d0a1a0a", "hex"),
     chunk("IHDR", header),
@@ -185,6 +189,180 @@ function fixture(targetApp = target) {
   return { state, window, cua, mcp, client: createCuaWindow(mcp, target) };
 }
 
+test(
+  "a pixel-only change reaches planning and read-only verification through the CUA and model adapters",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const { runControl } = require("../plugins/dsh-sky/control.mjs");
+    const { createBackend } = require("../plugins/dsh-sky/backend.mjs");
+    const { infer, resolveModel } = require("../plugins/dsh-sky/inference.mjs");
+    const selected = {
+      ...target,
+      hwnd: 42n,
+      started: 1n,
+      tid: 2,
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 180,
+    };
+    const { state, mcp } = fixture(selected);
+    state.rows = [button];
+    const light = png(300, 180, 255);
+    const images = [];
+    const services = {
+      agentDefaultModel: {
+        currentSelection: () => ({
+          provider: "deepseek-account",
+          model: "fixture",
+        }),
+      },
+      cuaAccess: {
+        applications: async () => ({
+          persistentAvailable: true,
+          allowedApps: [],
+          blockedApps: [],
+        }),
+      },
+      deepseekAuth: { candidates: () => [{ configured: async () => true }] },
+      attachments: {
+        async admitPromptContent(content) {
+          const [image] = content.filter((c) => c.type === "image");
+          images.push(image.data);
+          return content;
+        },
+      },
+      llm: {
+        resolveModelInfo: async () => ({ inputModalities: ["text", "image"] }),
+        prepareCall: async (config) => ({
+          config,
+          inputModalities: ["text", "image"],
+          async *stream({ messages, system }) {
+            const content = messages.at(-1).content;
+            const context = JSON.parse(
+              content.find((c) => c.type === "text").text,
+            );
+            assert.equal(context.elements[0][2], "选项");
+            assert.equal(
+              context.changed,
+              images.length === 1 ? undefined : true,
+            );
+            assert.equal(content.filter((c) => c.type === "image").length, 1);
+            const verify = system.includes("只读核验员");
+            assert.equal(verify, images.length === 3);
+            const reply = verify
+              ? { status: "verified", evidence: "背景变亮" }
+              : images.length === 1
+                ? { action: "click", node: 0 }
+                : { action: "done", status: "completed", message: "规划完成" };
+            yield { type: "text-delta", index: 1, text: JSON.stringify(reply) };
+            yield { type: "finish", reason: { kind: "stop" } };
+          },
+        }),
+      },
+    };
+    const result = await runControl(
+      { get: (key) => services[key] },
+      {
+        text: "点击左上角的选项按钮让背景变亮",
+        signal,
+        caption: () => {},
+        confirm: async (_, opts) => (opts.offerVisual ? "visual" : true),
+      },
+      {
+        resolve: resolveModel,
+        infer,
+        window: createCuaWindow,
+        desktop: () => ({
+          current: () => selected,
+          locate: () => ({ kind: "found", target: selected, foreground: true }),
+        }),
+        backend(options) {
+          const rust = createBackend(options);
+          return {
+            ...rust,
+            request: async (data) =>
+              ["arm", "pause", "check"].includes(data.op)
+                ? { kind: "guarding" }
+                : rust.request(data),
+          };
+        },
+        mcp({ confirm, beforeRun }) {
+          let granted = false;
+          return {
+            ready: async () => {},
+            close: async () => {},
+            async run(code, signal) {
+              await beforeRun();
+              if (!granted) granted = await confirm("Example", target.app);
+              const result = await mcp.run(code, signal);
+              if (state.calls.length) {
+                state.shot.attachmentId = "sha256:" + "b".repeat(64);
+                state.image.data = light;
+              }
+              return result;
+            },
+          };
+        },
+        delay: async () => {},
+      },
+    );
+    assert.match(result, /背景变亮/);
+    assert.deepEqual(images, [frame.data, light, light]);
+    assert.equal(state.calls.length, 1);
+  },
+);
+
+test("an autonomous task rejects a same-title replacement before reading UIA or pixels", async () => {
+  for (const options of [{}, visual]) {
+    const selected = { ...target, hwnd: 42n };
+    const { state, mcp } = fixture(selected);
+    const client = createCuaWindow(mcp, selected, { autonomous: true });
+    await assert.rejects(client.observe(signal, target.title, options), /变化/);
+    assert.equal(state.reads.tree, 0);
+    assert.equal(state.captures, 0);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("autonomous windows require a valid native handle before any MCP request", () => {
+  const { state, mcp } = fixture();
+  for (const hwnd of [undefined, null, 0n, -1n, 123, "123"])
+    assert.throws(() =>
+      createCuaWindow(mcp, { ...target, hwnd }, { autonomous: true }),
+    );
+  assert.throws(() => createCuaWindow(mcp, target, { autonomous: 0 }));
+  assert.deepEqual(state.commands, []);
+});
+
+test("autonomous observations and dispatch retain the approved non-browser HWND", async () => {
+  const selected = { ...target, hwnd: 123n };
+  const { state, mcp } = fixture(selected);
+  const client = createCuaWindow(mcp, selected, { autonomous: true });
+  const result = await client.observe(signal, target.title, visual);
+  assert.equal(result.frame.data, frame.data);
+  state.windows[0].windowId = "456";
+  await assert.rejects(
+    client.act({ kind: "click", id: "1/2/-3" }, signal),
+    /变化/,
+  );
+  assert.equal(state.reads.tree, 1);
+  assert.deepEqual(state.calls, []);
+});
+
+test("a conflicting HWND in a returned observation never reaches the autonomous planner", async () => {
+  const selected = { ...target, hwnd: 123n };
+  const { mcp } = fixture(selected);
+  const run = mcp.run;
+  mcp.run = async (...args) => {
+    const blocks = await run(...args);
+    blocks[0].text = blocks[0].text.replace('"123"', '"456"');
+    return blocks;
+  };
+  const client = createCuaWindow(mcp, selected, { autonomous: true });
+  await assert.rejects(client.observe(signal), /变化/);
+});
+
 test("reuse one authorized PTC application object while refreshing windows, capabilities and UIA before every action", async () => {
   const { state, client } = fixture();
   await client.observe(signal);
@@ -199,7 +377,7 @@ test("reuse one authorized PTC application object while refreshing windows, capa
     find: 1,
     list: 1,
     open: 1,
-    windows: 8,
+    windows: 9, // Two per tree and one after the button capability lookup.
     tree: 4,
   });
   assert.equal(state.calls.length, 1);
@@ -1309,6 +1487,12 @@ const chrome = {
   title: "浏览器测试 - Google Chrome",
   pid: 501,
 };
+const edge = {
+  ...chrome,
+  app: "msedge.exe",
+  path: "C:\\Example\\msedge.exe",
+  title: "浏览器测试 - Microsoft Edge",
+};
 const gitHub =
   '- [7/11] Hyperlink "GitHub" patterns=["Invoke"] bounds=[4,25,65,24]';
 const preferred = { preferredName: "Github" };
@@ -1526,11 +1710,6 @@ test("Chrome without an AUMID requires a unique running executable ID shared by 
 });
 
 test("Chrome and Edge use the exact running shell ID from the selected HWND, never the stopped path or another profile", async () => {
-  const edge = {
-    ...chrome,
-    app: "msedge.exe",
-    path: "C:\\Example\\msedge.exe",
-  };
   for (const app of [chrome, edge]) {
     const h = chromeWindow(app);
     h.state.rows = [gitHub];
@@ -1540,6 +1719,54 @@ test("Chrome and Edge use the exact running shell ID from the selected HWND, nev
     assert.deepEqual(h.opened, [h.listed[1].id]);
     assert.deepEqual(h.state.calls, [["click", "7/11"]]);
     assert.equal(h.state.captures, 0);
+  }
+});
+
+test("a browser document and matching text cannot stand in for a late interactive target", async () => {
+  for (const app of [chrome, edge]) {
+    const { client, state, window } = chromeWindow(app);
+    state.rows = [
+      '- [7/10] Document "测试页" bounds=[0,20,300,150]',
+      '  - [7/12] Text "GitHub" bounds=[4,25,65,24]',
+    ];
+    const read = window.getAccessibilityTree;
+    window.getAccessibilityTree = async (opts) => {
+      if (state.reads.tree === 1) state.rows.push("  " + gitHub);
+      return read(opts);
+    };
+    const { nodes } = await client.observe(signal, app.title, preferred);
+    assert.ok(nodes.some((n) => n.role === "Hyperlink" && n.id === "7/11"));
+    assert.equal(state.reads.tree, 2);
+    state.rows.pop();
+    await client.observe(signal, app.title, preferred);
+    assert.equal(state.reads.tree, 3);
+    assert.equal(state.reads.open, 1);
+    assert.equal(state.captures, 0);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("browser actions stop if a capability lookup crosses a window change", async () => {
+  for (const app of [chrome, edge]) {
+    for (const [method, action] of [
+      ["Scroll.ScrollVertical", { kind: "scroll", id: "2/2", lines: -1 }],
+      ["Value.SetValue", { kind: "type", id: "2/1", text: "title" }],
+      ["Invoke.Invoke", { kind: "click", id: "1/2/-3" }],
+      [null, { kind: "click", id: "1/2/-3" }],
+    ]) {
+      const { client, window, state } = chromeWindow(app);
+      state.rows[1] = edit.replace("搜索", "项目名称");
+      state.rows.unshift('- [7/10] Document "网页" bounds=[0,20,300,150]');
+      await client.observe(signal);
+      window.listActions = async () => {
+        state.windows[0].windowId = "456";
+        return method ? [method] : [];
+      };
+      await assert.rejects(client.act(action, signal), /变化/);
+      await assert.rejects(client.act(action, signal));
+      assert.deepEqual(state.calls, []);
+      assert.equal(state.reads.tree, 2);
+    }
   }
 });
 
@@ -1717,6 +1944,254 @@ test("Chrome prioritizes named controls before the 100-node cut, preserving ambi
     });
     assert.deepEqual(state.calls, []);
     assert.equal(state.captures, Number(visual));
+  }
+});
+
+test("visible page controls survive browser tabs and clipped rows while scrolling stays bound to the document", async () => {
+  for (const app of [chrome, edge]) {
+    const { client, state } = chromeWindow(app);
+    state.rows = [
+      edit,
+      ...Array.from(
+        { length: 105 },
+        (_, i) => "- [8/" + i + '] TabItem "标签" bounds=[1,1,70,18]',
+      ),
+      '- [2/2] Document "项目" patterns=["Scroll"] bounds=[0,24,300,156]',
+      ...Array.from(
+        { length: 105 },
+        (_, i) => "  - [9/" + i + '] Hyperlink "上方条目" bounds=[4,3,62,12]',
+      ),
+      "  " + gitHub,
+      '  - [7/12] Text "项目名称" bounds=[4,50,65,24]',
+      '  - [7/13] Button "详情" bounds=[4,80,65,24]',
+    ];
+    const { nodes } = await client.observe(signal, app.title, {
+      visual: app === edge,
+    });
+    assert.equal(nodes.length, 100);
+    for (const id of ["7/11", "7/12", "7/13"])
+      assert.ok(
+        nodes.some((n) => n.id === id),
+        id,
+      );
+    assert.ok(nodes.some((n) => n.id === "2/1" && n.focused));
+    assert.ok(nodes.some((n) => n.id === "2/2" && n.scrollable));
+    assert.equal(state.reads.tree, 1);
+    const action = { kind: "scroll", id: "2/2", lines: -1 };
+    await client.act(action, signal);
+    await assert.rejects(client.act(action, signal));
+    assert.deepEqual(state.calls, [
+      ["performAction", "2/2", "Scroll.ScrollVertical", "SmallIncrement"],
+    ]);
+  }
+});
+
+const resultClick = { kind: "click", id: "7/11" };
+const linkCheck = { requireUniqueLink: true };
+const submitCheck = { requireSearchButton: true };
+const submitRow =
+  '- [7/11] Button "search" patterns=["Invoke"] bounds=[95,40,70,24]';
+
+test("a browser search submit distinguishes one visible button from the field and navigation links", async () => {
+  for (const [app, label] of [
+    [chrome, "sEaRcH"],
+    [edge, "搜索"],
+  ]) {
+    const { client, state, window } = chromeWindow(app);
+    state.rows = [
+      '- [7/10] Document "Search" bounds=[0,20,300,140]',
+      '  - [8/1] Hyperlink "' + label + '" bounds=[12,23,60,16]',
+      '  - [8/2] Edit "' + label + '" = "calendar" bounds=[12,40,80,24]',
+      "  " + submitRow.replace("search", label),
+      '  - [8/3] Hyperlink "' + label + '" bounds=[12,134,60,16]',
+    ];
+    window.listActions = async () => ["Invoke.Invoke"];
+    const options = { visual: true, preferredName: label };
+    await client.observe(signal, app.title, options);
+    await client.act(resultClick, signal, submitCheck);
+    await assert.rejects(client.act(resultClick, signal, submitCheck));
+    assert.deepEqual(state.calls, [["performAction", "7/11", "Invoke.Invoke"]]);
+    assert.equal(state.captures, 1);
+    await client.observe(signal, app.title, options);
+    await assert.rejects(client.act(resultClick, signal), {
+      code: "DSH_SKY_TARGET_AMBIGUOUS",
+    });
+    assert.equal(state.calls.length, 1);
+  }
+});
+
+test("a search submit requires an unambiguous visible search button in the authorized browser image", async () => {
+  for (const [
+    app,
+    rows,
+    options,
+    action = resultClick,
+    check = submitCheck,
+  ] of [
+    [
+      chrome,
+      [submitRow, submitRow.replace("7/11", "7/13").replace("search", "搜索")],
+      visual,
+    ],
+    [edge, [submitRow.replace("Button", "Hyperlink")], visual],
+    [chrome, [submitRow.replace("search", "Search history")], visual],
+    [edge, [submitRow.replace("search", "Search!")], visual],
+    [edge, [submitRow.replace("search", "Ｓｅａｒｃｈ")], visual],
+    [chrome, [submitRow.replace("[95,40", "[400,40")], visual],
+    [edge, [submitRow], { preferredName: "Search" }],
+    [chrome, [submitRow], visual, point],
+    [target, [submitRow], visual],
+    [edge, [submitRow], visual, resultClick, { requireSearchButton: 1 }],
+    [
+      chrome,
+      [submitRow],
+      visual,
+      resultClick,
+      { ...submitCheck, ...linkCheck },
+    ],
+  ]) {
+    const { client, state } = fixture(app);
+    state.rows = rows;
+    await client.observe(signal, app.title, options);
+    const reads = state.reads.tree;
+    state.rows = rows.slice(0, 1);
+    await assert.rejects(client.act(action, signal, check));
+    await assert.rejects(client.act(action, signal));
+    assert.equal(state.reads.tree, reads);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("a browser search button is rechecked against the complete raw tree before dispatch", async () => {
+  const doc = '- [7/10] Document "Search" bounds=[0,20,300,140]';
+  const base = [doc, "  " + submitRow];
+  for (const [rows, code] of [
+    [
+      [...base, '  - [7/13] Button disabled "SEARCH"'],
+      "DSH_SKY_TARGET_AMBIGUOUS",
+    ],
+    [
+      [
+        ...base,
+        ...Array.from(
+          { length: 620 },
+          (_, i) => "  - [8/" + i + '] Text "Info" bounds=[0,80,20,22]',
+        ),
+        '  - [7/13] Button "搜索" bounds=[95,80,70,24]',
+      ],
+      "DSH_SKY_TARGET_AMBIGUOUS",
+    ],
+    [[...base, "[Child list incomplete.]"]],
+    [[doc, "  " + submitRow.replace("[95,40", "[95,44")]],
+    [[doc.replace("[0,20", "[0,110"), "  " + submitRow]],
+  ]) {
+    const { client, state, window } = chromeWindow(edge);
+    window.getAccessibilityTree = async ({ maxElements }) =>
+      state.rows.slice(0, maxElements).join("\n");
+    state.rows = base;
+    await client.observe(signal, edge.title, visual);
+    state.rows = rows;
+    await assert.rejects(
+      client.act(resultClick, signal, submitCheck),
+      code ? { code } : /变化|安全操作/,
+    );
+    await assert.rejects(client.act(resultClick, signal, submitCheck));
+    assert.equal(state.captures, 1);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("a positional result needs a visible browser button or link in the last image", async () => {
+  for (const [app, row, options, action = resultClick] of [
+    [chrome, gitHub, preferred],
+    [edge, gitHub.replace("Hyperlink", "ListItem"), visual],
+    [chrome, gitHub.replace("[4,25", "[400,25"), visual],
+    [edge, gitHub.replace("[4,25", "[4,-50"), visual],
+    [chrome, gitHub, visual, point],
+    [target, gitHub, visual],
+  ]) {
+    const { state, client } = fixture(app);
+    state.rows = [row];
+    await client.observe(signal, app.title, options);
+    const reads = state.reads.tree;
+    await assert.rejects(client.act(action, signal, linkCheck));
+    await assert.rejects(client.act(action, signal));
+    assert.equal(state.reads.tree, reads);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("a positional click checks same-named links and buttons beyond both browser cutoffs", async () => {
+  for (const [app, initialCount, duplicate] of [
+    [chrome, 120, '- [6/1] Hyperlink "Git Hub" bounds=[20,80,70,20]'],
+    [edge, 620, '- [6/1] Button "ＧＩＴＨＵＢ" bounds=[20,80,70,20]'],
+    [chrome, 0, '- [6/1] Button disabled "Git-Hub"'],
+  ]) {
+    const { client, state, window } = chromeWindow(app);
+    state.rows = [
+      gitHub,
+      ...Array.from(
+        { length: initialCount },
+        (_, i) => "- [8/" + i + '] Button "标签" bounds=[1,1,70,18]',
+      ),
+    ];
+    if (initialCount) state.rows.push(duplicate);
+    window.getAccessibilityTree = async ({ maxElements }) =>
+      state.rows.slice(0, maxElements).join("\n");
+    const { nodes } = await client.observe(signal, app.title, visual);
+    assert.ok(nodes.some((n) => n.id === "7/11" && n.box));
+    assert.ok(!nodes.some((n) => n.id === "6/1"));
+    if (!initialCount) state.rows.push(duplicate);
+    await assert.rejects(client.act(resultClick, signal, linkCheck), {
+      code: "DSH_SKY_TARGET_AMBIGUOUS",
+    });
+    await assert.rejects(client.act(resultClick, signal, linkCheck));
+    assert.equal(state.captures, 1);
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test("a result cannot be clicked from an incomplete tree or after moving or clipping", async () => {
+  const page = '- [7/10] Document "网页" bounds=[0,20,300,140]';
+  for (const rows of [
+    [page, "  " + gitHub, "[Child list incomplete.]"],
+    [page, "  " + gitHub, "[One child could not be read.]"],
+    [page, "  " + gitHub, "[truncated: maxElements=10000, maxDepth=100]"],
+    [page, "  " + gitHub, '  - [bad] Hyperlink "GitHub"'],
+    [page, "  ".repeat(99) + gitHub],
+    [page, "  " + gitHub.replace("[4,25", "[4,32")],
+    [page.replace("[0,20", "[0,80"), "  " + gitHub],
+  ]) {
+    const { client, state } = chromeWindow();
+    state.rows = [page, "  " + gitHub];
+    await client.observe(signal, chrome.title, visual);
+    state.rows = rows;
+    await assert.rejects(client.act(resultClick, signal, linkCheck));
+    assert.deepEqual(state.calls, []);
+    assert.equal(state.captures, 1);
+  }
+});
+
+test("a unique result dispatches once and ordinary visual clicks keep their own policy", async () => {
+  for (const role of ["Button", "Hyperlink"]) {
+    const { client, state, window } = chromeWindow(edge);
+    state.rows = [
+      gitHub.replace("Hyperlink", role),
+      '  - [7/12] Text "GitHub" bounds=[4,25,30,20]',
+    ];
+    window.listActions = async () => ["Invoke.Invoke"];
+    await client.observe(signal, edge.title, visual);
+    await client.act(resultClick, signal, linkCheck);
+    await assert.rejects(client.act(resultClick, signal, linkCheck));
+    assert.deepEqual(state.calls, [
+      role === "Button"
+        ? ["performAction", "7/11", "Invoke.Invoke"]
+        : ["click", "7/11"],
+    ]);
+    state.rows.push("[Child list incomplete.]");
+    await client.observe(signal, edge.title, visual);
+    await client.act(resultClick, signal);
+    assert.equal(state.calls.length, 2);
   }
 });
 

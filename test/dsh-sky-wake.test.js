@@ -4,7 +4,13 @@ const { EventEmitter } = require("node:events");
 const { createWake, isDesktop } = require("../plugins/dsh-sky/wake.mjs");
 const { connectWake } = require("../plugins/dsh-sky/src/wake.js");
 
-function fixture(ask = async ({ text }) => text, control, prepare, appGrants) {
+function fixture(
+  ask = async ({ text }) => text,
+  control,
+  prepare,
+  appGrants,
+  research,
+) {
   const worker = new EventEmitter();
   const sent = [];
   let cleared = 0;
@@ -28,6 +34,8 @@ function fixture(ask = async ({ text }) => text, control, prepare, appGrants) {
     prepare,
     undefined,
     appGrants,
+    undefined,
+    research,
   );
   function fetch(
     path,
@@ -148,8 +156,8 @@ test("never install global shortcuts for a CLI, test or another app", () => {
     assert.equal(isDesktop({ ...p, ...patch }), false);
 });
 
-function start(t, ask, control, prepare) {
-  const f = fixture(ask, control, prepare);
+function start(t, ask, control, prepare, research) {
+  const f = fixture(ask, control, prepare, undefined, research);
   t.after(() => f.host.dispose());
   f.emit("ready");
   return f;
@@ -159,9 +167,9 @@ function connect(t, f, events) {
   t.after(() => channel.dispose());
   return channel;
 }
-async function openControl(t, control, voice = "local") {
+async function openControl(t, control, voice = "local", research) {
   const events = [],
-    f = start(t, undefined, control),
+    f = start(t, undefined, control, undefined, research),
     channel = connect(t, f, events);
   await flush();
   f.emit("wake");
@@ -273,6 +281,103 @@ test("typed native control is independent of speech and the ordinary ask route",
   action("approve");
   await flush();
   assert.equal(f.sent.at(-1).text, "完成");
+});
+test("price comparisons need a one-use review and cannot borrow a desktop or visual grant", async (t) => {
+  const runs = [];
+  const { f, action } = await openControl(
+    t,
+    () => assert.fail("desktop"),
+    "off",
+    async (opts) => {
+      runs.push(opts);
+      return "独立报告";
+    },
+  );
+  const text = "帮我对比目前市面上5090显卡的价格。";
+  action("send", text);
+  await flush();
+  const first = f.sent.at(-1);
+  assert.equal(first.value, "confirm");
+  assert.match(first.text, /RTX 5090.*中关村.*宽泛.*算力之光.*计费.*保存/);
+  assert.ok(first.approvalId);
+  assert.equal(first.offerVisual, undefined);
+  action("approve");
+  await flush();
+  assert.equal(runs.length, 0);
+  f.emit("action", {
+    action: "decline",
+    id: first.id,
+    approvalId: first.approvalId,
+  });
+  await flush();
+  assert.equal(runs.length, 0);
+  action("control", text);
+  await flush();
+  const second = f.sent.at(-1);
+  assert.notEqual(second.approvalId, first.approvalId);
+  f.emit("action", {
+    action: "approve",
+    id: first.id,
+    approvalId: first.approvalId,
+  });
+  await flush();
+  assert.equal(runs.length, 0);
+  f.emit("action", {
+    action: "approve",
+    id: second.id,
+    approvalId: second.approvalId,
+  });
+  await flush();
+  assert.deepEqual(
+    runs.map((r) => r.text),
+    [text],
+  );
+  assert.equal(f.sent.at(-1).text, "独立报告");
+});
+test("a task-wide review and each risky action have separate one-use identifiers", async (t) => {
+  const replies = [];
+  const { f, action } = await openControl(t, async ({ confirm }) => {
+    replies.push(
+      await confirm("自主操控任务", {
+        appGrant: true,
+        taskGrant: true,
+        offerVisual: true,
+      }),
+    );
+    replies.push(await confirm("发送？", { taskGrant: true }));
+    return "结束";
+  });
+  action("control", "自主操控，发送");
+  await flush();
+  const first = f.sent.at(-1);
+  assert.ok(first.approvalId);
+  assert.equal(first.rememberApp, undefined);
+  action("approve");
+  await flush();
+  assert.deepEqual(replies, []);
+  f.emit("action", {
+    id: first.id,
+    action: "approveVisual",
+    approvalId: first.approvalId,
+  });
+  await flush();
+  const high = f.sent.at(-1);
+  assert.ok(high.approvalId);
+  assert.notEqual(high.approvalId, first.approvalId);
+  f.emit("action", {
+    id: first.id,
+    action: "approve",
+    approvalId: first.approvalId,
+  });
+  await flush();
+  assert.deepEqual(replies, ["visual"]);
+  f.emit("action", {
+    id: high.id,
+    action: "decline",
+    approvalId: high.approvalId,
+  });
+  await flush();
+  assert.deepEqual(replies, ["visual", false]);
 });
 test("only a native visual grant is valid and it applies to a single app review", async (t) => {
   const replies = [];

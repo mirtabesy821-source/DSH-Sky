@@ -1633,6 +1633,11 @@ function installPreferences(ctx, React, css, active, revoke, revokeApp) {
         h(
           "p",
           null,
+          "说出或输入「自主操控，把浏览器里的项目名填进记事本」。每条任务先核对应用名单，普通操作只授权一次。高风险操作和坐标点击仍需单独确认。",
+        ),
+        h(
+          "p",
+          null,
           "自动定位已打开的窗口。若目标不明确，请在 4 秒内切到目标窗口。授权前核对应用、标题和任务。",
         ),
         h(

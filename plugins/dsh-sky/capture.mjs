@@ -418,6 +418,13 @@ function locateWindow(win, selector) {
 // bind a returning application to its original Win32 process and window.
 export function controlDesktop(anchor = process.argv[1], win = bind(anchor)) {
   return {
+    // Check for takeover without reading an unrelated window's title or contents.
+    foregroundHandle() {
+      if (!win.inputActive()) throw Error(locked);
+      const hwnd = BigInt(win.GetForegroundWindow());
+      if (!hwnd) throw Error(changed);
+      return hwnd;
+    },
     current: () =>
       physical(win, () => {
         const front = bindBrowser(win, foreground(win, undefined, true));

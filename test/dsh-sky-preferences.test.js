@@ -326,6 +326,7 @@ test("settings explain consent, data transfers and stopping without adding a sta
     if (node.type === "input") inputs.push(node.props.name);
   });
   const copy = f.text();
+  assert.match(copy, /自主操控，.*每条任务.*一次.*高风险/);
   assert.match(copy, /Ctrl \+ Alt \+ J.*停止/);
   assert.match(copy, /首次.*授权.*唤起.*开麦/);
   assert.match(copy, /转写服务.*语言.*重新确认/);

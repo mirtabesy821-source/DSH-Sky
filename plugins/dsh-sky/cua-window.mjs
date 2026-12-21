@@ -154,6 +154,7 @@ async function windowProgram(cua, inspect, input) {
       app.appHandle !== handle ||
       !matchesOwner(app) ||
       matches.length !== 1 ||
+      (input.taskHwnd && matches[0].windowId !== input.taskHwnd) ||
       !matchesOwner(matches[0]) ||
       !matches[0].isOnScreen ||
       matches[0].onCurrentSpace === false
@@ -194,7 +195,9 @@ async function windowProgram(cua, inspect, input) {
     return fail("changed");
   // A prefix can neither authorize a Select nor seed a native UIA binding.
   const seed = input.native === "seed";
-  const proof = seed || invokeOnly || (ribbon && !!input.action);
+  const browserClick = input.requireUniqueLink || input.requireSearchButton;
+  const proof =
+    seed || invokeOnly || browserClick || (ribbon && !!input.action);
   const maxElements = proof ? 10000 : ribbon && input.limit ? input.limit : 600;
   const maxDepth = proof ? 100 : 28;
   const tree = await window.getAccessibilityTree({
@@ -218,12 +221,25 @@ async function windowProgram(cua, inspect, input) {
   const browser = /\\(?:chrome|msedge)\.exe$/i.test(input.path);
   let searches = 0;
   const links = [];
+  const pageNodes = new Set();
+  const documents = [];
+  const viewport = {
+    left: binding[2],
+    top: binding[3],
+    right: binding[2] + binding[4],
+    bottom: binding[3] + binding[5],
+  };
   let lastTab = 0,
     tabCount = 0;
   const plainTab =
     /^(?:开始|插入|绘图|设计|布局|页面布局|引用|邮件|审阅|视图|公式|数据)$/;
   const key = (s) => s.normalize("NFKC").trim().toLowerCase();
   const preferred = input.preferredName && key(input.preferredName);
+  // As in Rust's result-click check, punctuation and spaces cannot make a
+  // second result unique. Count raw rows before filtering and ranking.
+  const linkKey = (name) => key(name).replace(/[^\p{Alphabetic}\p{N}]/gu, "");
+  const resultName = input.requireUniqueLink && linkKey(input.expected.name);
+  let resultMatches = 0;
   const navigation =
     /^(?:next|previous|back|forward|home|find|search|view|expand|collapse|refresh|zoom ?in|zoom ?out|上一页|下一页|返回|后退|前进|上一步|展开|收起|查找|搜索|首页|目录|查看|筛选|切换视图|放大|缩小|刷新)$/i;
   const dangerous =
@@ -261,11 +277,19 @@ async function windowProgram(cua, inspect, input) {
     const indent = line.search(/\S/);
     if (indent >= 2 * (maxDepth - 1)) incomplete = true;
     while (links.length && links.at(-1).indent >= indent) links.pop();
+    while (documents.length && documents.at(-1).indent >= indent)
+      documents.pop();
     const [, id, role, flags, rest] = row;
     if (seen.has(id)) return fail("changed");
     seen.add(id);
     const quoted = /^ ("(?:[^"\\]|\\.)*")/.exec(rest);
     const name = quoted ? JSON.parse(quoted[1]) : "";
+    if (
+      resultName &&
+      (role === "Button" || role === "Hyperlink") &&
+      linkKey(name) === resultName
+    )
+      resultMatches++;
     const search =
       browser &&
       role === "Edit" &&
@@ -302,6 +326,20 @@ async function windowProgram(cua, inspect, input) {
     )
       continue;
     const patterns = JSON.parse(details[1] ?? "[]");
+    // A scrolled page can expose hundreds of links above its visible area.
+    // Use document clipping for ranking and to veto a hidden result. Keep
+    // clipped siblings in duplicate, sensitive-control and point checks.
+    if (browser && (role === "Document" || documents.length)) {
+      const parent = documents.at(-1) ?? viewport;
+      const left = Math.max(parent.left, rect[0]);
+      const top = Math.max(parent.top, rect[1]);
+      const right = Math.min(parent.right, rect[0] + rect[2]);
+      const bottom = Math.min(parent.bottom, rect[1] + rect[3]);
+      if (role === "Document")
+        documents.push({ indent, left, top, right, bottom });
+      if (right > left && bottom > top) pageNodes.add(id);
+      else if (browserClick && id === input.expected.id) return fail("changed");
+    }
     // A pixel proposal must never sidestep the approval path for a known
     // control. Inspect all rows, even those filtered or omitted from the plan.
     if (
@@ -395,11 +433,11 @@ async function windowProgram(cua, inspect, input) {
       node.selected = flags.includes("selected=true");
     nodes.push(node);
   }
+  const complete = !incomplete && seen.size < maxElements;
   for (const n of nodes) {
     if (
       n.navigation &&
-      (((!ribbon || proof) && (incomplete || seen.size >= maxElements)) ||
-        names.get(key(n.name)) !== 1)
+      (((!ribbon || proof) && !complete) || names.get(key(n.name)) !== 1)
     )
       delete n.navigation;
   }
@@ -444,58 +482,73 @@ async function windowProgram(cua, inspect, input) {
   if (input.action) {
     const expected = input.expected;
     const node = nodes.find((n) => n.id === expected.id);
-    if (!node || JSON.stringify(node) !== JSON.stringify(expected))
+    if (!node) return fail("changed");
+    if (browserClick) {
+      if (!complete || !browser || input.action.kind !== "click")
+        return fail("unsafe");
+      if (input.requireSearchButton) {
+        // A search form can include matching navigation links and an Edit.
+        // Count both button labels in the original, unfiltered tree.
+        if (
+          node.role !== "Button" ||
+          !/^(?:搜索|search)$/i.test(node.name.trim())
+        )
+          return fail("unsafe");
+        if ((names.get("search") ?? 0) + (names.get("搜索") ?? 0) !== 1)
+          return fail("ambiguous");
+      } else {
+        if (!resultName) return fail("unsafe");
+        if (resultMatches !== 1) return fail("ambiguous");
+      }
+    }
+    if (JSON.stringify(node) !== JSON.stringify(expected))
       return fail("changed");
     // On Windows 0.3.0-rc.4, typeText, paste and scroll always send system
     // input. Use the target's UIA patterns only. No keystroke fallback.
     const action = input.action;
     if (
       (action.kind === "click" || invokeOnly) &&
+      !input.requireSearchButton &&
       namedTarget(node) &&
       nodes.some((n) => n !== node && namedTarget(n))
     )
       return fail("ambiguous");
-    let result;
-    if (ribbon && (invokeOnly || action.kind === "click")) {
-      if (
-        node.role !== "TabItem" ||
-        !node.navigation ||
-        !(await window.listActions(node.id)).includes("SelectionItem.Select")
-      )
-        return fail("unsafe");
+    const select = ribbon && (invokeOnly || action.kind === "click");
+    if (
+      (select || invokeOnly) &&
+      (node.navigation !== true ||
+        node.role !== (select ? "TabItem" : "Button"))
+    )
+      return fail("unsafe");
+    // listActions is a separate UIA round trip. Recheck the live window
+    // after it, including when a Button has no Invoke and needs a click.
+    let actions = [];
+    if (select || action.kind !== "click" || node.role === "Button") {
+      actions = await window.listActions(node.id);
       if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
         return fail("changed");
+      if (!Array.isArray(actions)) return fail("unsafe");
+    }
+    let result;
+    if (select) {
+      if (!actions.includes("SelectionItem.Select")) return fail("unsafe");
       result = await window.performAction(node.id, "SelectionItem.Select");
     } else if (invokeOnly) {
-      if (
-        node.role !== "Button" ||
-        node.navigation !== true ||
-        !(await window.listActions(node.id)).includes("Invoke.Invoke")
-      )
-        return fail("unsafe");
-      if (JSON.stringify(await currentBinding()) !== JSON.stringify(binding))
-        return fail("changed");
+      if (!actions.includes("Invoke.Invoke")) return fail("unsafe");
       result = await window.performAction(node.id, "Invoke.Invoke");
     } else if (action.kind === "click" && node.name.trim()) {
-      if (
-        node.role === "Button" &&
-        (await window.listActions(node.id)).includes("Invoke.Invoke")
-      ) {
+      if (node.role === "Button" && actions.includes("Invoke.Invoke")) {
         result = await window.performAction(node.id, "Invoke.Invoke");
       } else result = await window.click(node.id);
     } else if (action.kind === "type" && node.typeable) {
-      if (!(await window.listActions(node.id)).includes("Value.SetValue"))
-        return fail("unsafe");
+      if (!actions.includes("Value.SetValue")) return fail("unsafe");
       result = await window.performAction(
         node.id,
         "Value.SetValue",
         action.text,
       );
     } else if (action.kind === "scroll" && node.scrollable) {
-      if (
-        !(await window.listActions(node.id)).includes("Scroll.ScrollVertical")
-      )
-        return fail("unsafe");
+      if (!actions.includes("Scroll.ScrollVertical")) return fail("unsafe");
       const amount =
         (Math.abs(action.lines) >= 3 ? "Large" : "Small") +
         (action.lines > 0 ? "Decrement" : "Increment");
@@ -516,7 +569,6 @@ async function windowProgram(cua, inspect, input) {
   }
   retainApp();
   const visible = rankedNodes();
-  const complete = !incomplete && seen.size < maxElements;
   return reply({
     binding,
     nodes: visible,
@@ -543,16 +595,16 @@ async function windowProgram(cua, inspect, input) {
   function rankedNodes() {
     if (nodes.length > 100) {
       // Preserve native reading order within each group in large documents.
-      const rank = (n) =>
-        namedTarget(n)
-          ? -1
-          : n.focused
-            ? 0
-            : n.scrollable
-              ? 1
-              : /^(Text|Group|Pane|Image|Document|Window)$/.test(n.role)
-                ? 3
-                : 2;
+      const rank = (n) => {
+        if (namedTarget(n)) return -1;
+        if (n.focused) return 0;
+        const inPage = pageNodes.has(n.id);
+        if (n.scrollable) return inPage ? 1 : 2;
+        if (inPage && n.role === "Document") return 3;
+        if (inPage && interactive.test(n.role)) return 4;
+        if (inPage && n.role === "Text") return 5;
+        return /^(Text|Group|Pane|Image|Document|Window)$/.test(n.role) ? 7 : 6;
+      };
       nodes.sort((a, b) => rank(a) - rank(b));
     }
     return nodes.slice(0, 100);
@@ -660,7 +712,9 @@ function resultOf(blocks, expectFrame, args) {
     throw Error(unavailable);
   if (
     data.error === "ambiguous" &&
-    args.preferredName &&
+    (args.preferredName ||
+      args.requireUniqueLink ||
+      args.requireSearchButton) &&
     (args.action?.kind === "click" || args.action?.kind === "invokeOnly")
   )
     throw Object.assign(Error("存在多个同名控件，请说出更具体的目标。"), {
@@ -680,6 +734,8 @@ function resultOf(blocks, expectFrame, args) {
   if (data.error === "empty")
     throw Error("此窗口没有可安全使用的辅助功能控件。");
   if (data.error) throw Error(unavailable);
+  if (args.taskHwnd && !args.action && data.binding?.[1] !== args.taskHwnd)
+    throw Error(stale);
   const images = blocks.filter((b) => b.type === "image");
   if (
     images.length !== (expectFrame ? 1 : 0) ||
@@ -909,7 +965,20 @@ async function refreshRibbon(snapshot, read) {
   }));
 }
 
-export function createCuaWindow(mcp, target) {
+function browserReady(nodes, preferredName) {
+  if (!preferredName) return nodes.some((n) => n.role === "Document");
+  // Match the same actionable roles as namedTarget in the fixed MCP program.
+  const key = preferredName.normalize("NFKC").trim().toLowerCase();
+  return nodes.some(
+    (n) =>
+      n.name.normalize("NFKC").trim().toLowerCase() === key &&
+      /^(Button|SplitButton|Hyperlink|Edit|MenuItem|TabItem|ComboBox|RadioButton|CheckBox|ListItem|TreeItem|Slider|ScrollBar|Spinner|DataItem)$/i.test(
+        n.role,
+      ),
+  );
+}
+
+export function createCuaWindow(mcp, target, { autonomous = false } = {}) {
   const slot = "dshSkyApp_" + randomUUID();
   const { app, path, pid, title, appUserModelId } = target;
   const shellId = /^chrome\.exe$/i.test(app)
@@ -917,10 +986,14 @@ export function createCuaWindow(mcp, target) {
     : /^msedge\.exe$/i.test(app)
       ? /^MSEdge(?:[. _-][a-z0-9._ -]+)?$/i
       : undefined;
-  const hwnd =
-    shellId && typeof target.hwnd === "bigint" && target.hwnd > 0n
+  const nativeHwnd =
+    typeof target.hwnd === "bigint" && target.hwnd > 0n
       ? String(target.hwnd)
       : undefined;
+  // The browser HWND also controls Chromium profile discovery. Bind other
+  // autonomous windows without opting them into those browser-specific rules.
+  const hwnd = shellId ? nativeHwnd : undefined;
+  const taskHwnd = autonomous && !shellId ? nativeHwnd : undefined;
   if (
     !Number.isSafeInteger(pid) ||
     pid < 1 ||
@@ -928,7 +1001,8 @@ export function createCuaWindow(mcp, target) {
     !/^[A-Za-z]:\\[^:*?"<>|\x00-\x1f]+\.exe$/i.test(path) ||
     win32.normalize(path) !== path ||
     win32.basename(path) !== app ||
-    (shellId && !hwnd) ||
+    typeof autonomous !== "boolean" ||
+    ((shellId || autonomous) && !nativeHwnd) ||
     (appUserModelId !== undefined &&
       (!hwnd ||
         typeof appUserModelId !== "string" ||
@@ -952,6 +1026,8 @@ export function createCuaWindow(mcp, target) {
       action,
       expected,
       preferredName,
+      requireUniqueLink,
+      requireSearchButton,
       visual = false,
       allowEmpty = false,
       ribbon = false,
@@ -976,12 +1052,15 @@ export function createCuaWindow(mcp, target) {
       pid,
       appUserModelId,
       hwnd,
+      taskHwnd,
       searchNames: shellId ? searchNames : undefined,
       title: currentTitle,
       binding,
       action,
       expected,
       preferredName,
+      requireUniqueLink,
+      requireSearchButton,
       visual,
       allowEmpty: allowEmpty || !!browserRead,
       ribbon,
@@ -1002,18 +1081,12 @@ export function createCuaWindow(mcp, target) {
     busy = true;
     try {
       let result = await call();
-      // On first access Chromium can publish the toolbar before the page.
-      // Give its accessibility tree one bounded, cancellable chance to fill.
+      // Chromium can expose a document title or static text before its links.
+      // Wait only on this first, controls-only read of the original window.
       if (
         browserRead &&
         validObservation(result, true) &&
-        !result.nodes.some(
-          (n) =>
-            n.role === "Document" ||
-            (preferredName &&
-              n.name.normalize("NFKC").trim().toLowerCase() ===
-                preferredName.normalize("NFKC").trim().toLowerCase()),
-        )
+        !browserReady(result.nodes, preferredName)
       ) {
         await delay(350, undefined, { signal });
         args.binding = result.binding;
@@ -1139,6 +1212,7 @@ export function createCuaWindow(mcp, target) {
         title: currentTitle,
         nodes: data.nodes,
         shot: data.shot,
+        bounds: { ...bounds },
         ribbon,
         preferredName: ribbon ? undefined : preferredName,
         useNative,
@@ -1180,14 +1254,29 @@ export function createCuaWindow(mcp, target) {
     async act(
       action,
       signal,
-      { invokeOnly = false, nativeSelect, nativeAction } = {},
+      {
+        invokeOnly = false,
+        requireUniqueLink = false,
+        requireSearchButton = false,
+        nativeSelect,
+        nativeAction,
+      } = {},
     ) {
       // Consume before the first await. A timeout or an uncertain dispatch
       // must never permit retrying the same observation.
       const previous = pending;
       pending = undefined;
+      const browserClick = requireUniqueLink || requireSearchButton;
       if (
         typeof invokeOnly !== "boolean" ||
+        typeof requireUniqueLink !== "boolean" ||
+        typeof requireSearchButton !== "boolean" ||
+        (requireUniqueLink && requireSearchButton) ||
+        (browserClick &&
+          (!shellId ||
+            !previous?.shot ||
+            action?.kind !== "click" ||
+            Object.keys(action).length !== 2)) ||
         ((invokeOnly || native) && !navigationCenter(previous, action))
       )
         throw Error(unsafe);
@@ -1229,6 +1318,21 @@ export function createCuaWindow(mcp, target) {
       const node = previous?.nodes.find((n) => n.id === action?.id);
       if (!node) throw Error(stale);
       if (
+        browserClick &&
+        (!["Button", "Hyperlink"].includes(node.role) ||
+          !boxFor(node.rect, previous.bounds))
+      )
+        throw Error(unsafe);
+      if (requireSearchButton) {
+        const submit = (n) =>
+          n.role === "Button" && /^(?:搜索|search)$/i.test(n.name.trim());
+        if (
+          !submit(node) ||
+          previous.nodes.some((n) => n !== node && submit(n))
+        )
+          throw Error(unsafe);
+      }
+      if (
         shellId &&
         action.kind === "type" &&
         searchNames.includes(node.name.trim().toLowerCase())
@@ -1239,6 +1343,8 @@ export function createCuaWindow(mcp, target) {
         expected: node,
         ribbon: previous.ribbon,
         preferredName: previous.preferredName,
+        requireUniqueLink,
+        requireSearchButton,
       });
       if (result.dispatched !== true) throw Error(unavailable);
       if (result.foregroundChanged === true) {
